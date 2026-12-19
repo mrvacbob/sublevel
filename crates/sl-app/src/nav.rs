@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use sl_map::{CellId, Level, UNITS};
+use sl_map::{CellId, Level, SurfaceMode, UNITS};
 
 /// Keep the camera this far from floors, ceilings and solid walls (map units).
 pub const MARGIN: f64 = UNITS as f64 * 0.08;
@@ -24,9 +24,18 @@ fn side(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
 }
 
 /// Vertical opening between two cells, see `sl_map::Cell::opening`.
+/// For movement, a sky ceiling has no height: the fly camera may rise through it (staying in
+/// the cell's footprint) and cross portals between sky cells up there.
+fn ceiling_for_movement(c: &sl_map::Cell) -> f64 {
+    if c.ceiling.mode == SurfaceMode::Sky { f64::INFINITY } else { c.ceil_h as f64 }
+}
+
+/// Vertical opening between two cells for movement: `sl_map::Cell::opening`, except that sky
+/// ceilings do not limit it (see `ceiling_for_movement`).
 fn opening(level: &Level, a: CellId, b: CellId) -> (f64, f64) {
-    let (lo, hi) = level.cells[a as usize].opening(&level.cells[b as usize]);
-    (lo as f64, hi as f64)
+    let (ca, cb) = (&level.cells[a as usize], &level.cells[b as usize]);
+    let (lo, _) = ca.opening(cb);
+    (lo as f64, ceiling_for_movement(ca).min(ceiling_for_movement(cb)))
 }
 
 /// Move from `from` to `to` at eye height `h`, starting in `cell`. Crossing a portal edge whose
@@ -108,7 +117,7 @@ pub fn move_point(level: &Level, mut cell: CellId, from: [f64; 2], mut to: [f64;
 /// Clamp an eye height to a cell's vertical extent.
 pub fn clamp_height(level: &Level, cell: CellId, h: f64) -> f64 {
     let c = &level.cells[cell as usize];
-    let (lo, hi) = (c.floor_h as f64 + MARGIN, c.ceil_h as f64 - MARGIN);
+    let (lo, hi) = (c.floor_h as f64 + MARGIN, ceiling_for_movement(c) - MARGIN);
     if lo > hi { (lo + hi) * 0.5 } else { h.clamp(lo, hi) }
 }
 
@@ -211,5 +220,15 @@ mod tests {
         // Too high for the corridor opening (corridor ceiling 2.5): blocked.
         let (c, _) = move_point(&level, 0, [6.0 * u, 4.0 * u], [10.0 * u, 4.0 * u], 2.8 * u);
         assert_eq!(c, 0);
+        // Sky ceilings do not stop the fly camera: no height clamp, and portals between two sky
+        // cells stay passable above the ceilings.
+        let mut sky = level.clone();
+        for c in [0, 1] {
+            sky.cells[c].ceiling.mode = sl_map::SurfaceMode::Sky;
+        }
+        assert_eq!(clamp_height(&sky, 0, 10.0 * u), 10.0 * u);
+        assert!(clamp_height(&level, 0, 10.0 * u) < 3.0 * u);
+        let (c, _) = move_point(&sky, 0, [6.0 * u, 4.0 * u], [10.0 * u, 4.0 * u], 10.0 * u);
+        assert_eq!(c, 1);
     }
 }
