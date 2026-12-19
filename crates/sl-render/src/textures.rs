@@ -26,6 +26,9 @@ pub struct LevelTextures {
     /// Glow mask per image (same index as `images`), from the first material naming that
     /// texture with a `glow` path. Single channel: max(r, g, b) times alpha.
     pub glow: Vec<Option<Image>>,
+    /// Tangent-space normal map per image (same index as `images`), from the first material
+    /// naming that texture with a `normal` path. RGB as in the texture contract.
+    pub normal: Vec<Option<Image>>,
     /// Indexed by material id; `None` means flat colour.
     pub material_layer: Vec<Option<u32>>,
     /// Paths that were named but could not be read or decoded, with the reason.
@@ -41,35 +44,50 @@ impl LevelTextures {
     /// Load every material's texture relative to `base_dir` (the level file's directory).
     /// Missing or unreadable files fall back to flat colour and are listed in `missing`.
     pub fn load(level: &Level, base_dir: &Path) -> LevelTextures {
+        LevelTextures::load_mapped(level, base_dir, &|p| vec![p.to_string()])
+    }
+
+    /// Like [`LevelTextures::load`], but every path named by a material (texture, glow mask,
+    /// normal map) is first passed through `map`, which returns candidate paths to try in
+    /// order (e.g. the same file name in an alternative texture-set directory, then the
+    /// original). Glow masks and normal maps may have any size; they are resampled to the
+    /// layer size like the textures.
+    pub fn load_mapped(level: &Level, base_dir: &Path, map: &dyn Fn(&str) -> Vec<String>) -> LevelTextures {
         let mut out = LevelTextures::none(level);
         let mut by_path: HashMap<&str, Option<u32>> = HashMap::new();
+        let read = |rel: &str| -> Result<Image, String> {
+            let mut err = String::from("no candidate path");
+            for cand in map(rel) {
+                match std::fs::read(base_dir.join(&cand)).map_err(|e| e.to_string()).and_then(|b| decode_png(&b)) {
+                    Ok(img) => return Ok(img),
+                    Err(e) => err = e,
+                }
+            }
+            Err(err)
+        };
         for (m, mat) in level.materials.iter().enumerate() {
             let Some(rel) = mat.texture.as_deref() else { continue };
-            let layer = *by_path.entry(rel).or_insert_with(|| {
-                let path = base_dir.join(rel);
-                match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| decode_png(&b)) {
-                    Ok(img) => {
-                        let glow = mat.glow.as_deref().and_then(|g| {
-                            match std::fs::read(base_dir.join(g)).map_err(|e| e.to_string()).and_then(|b| decode_png(&b)) {
-                                Ok(m) if m.width == img.width && m.height == img.height => Some(m),
-                                Ok(_) => {
-                                    out.missing.push((g.to_string(), "glow mask size differs from its texture".into()));
-                                    None
-                                }
-                                Err(e) => {
-                                    out.missing.push((g.to_string(), e));
-                                    None
-                                }
+            let layer = *by_path.entry(rel).or_insert_with(|| match read(rel) {
+                Ok(img) => {
+                    let mut extra = |p: Option<&str>| {
+                        p.and_then(|g| match read(g) {
+                            Ok(m) => Some(m),
+                            Err(e) => {
+                                out.missing.push((g.to_string(), e));
+                                None
                             }
-                        });
-                        out.images.push(img);
-                        out.glow.push(glow);
-                        Some(out.images.len() as u32 - 1)
-                    }
-                    Err(e) => {
-                        out.missing.push((rel.to_string(), e));
-                        None
-                    }
+                        })
+                    };
+                    let glow = extra(mat.glow.as_deref());
+                    let normal = extra(mat.normal.as_deref());
+                    out.images.push(img);
+                    out.glow.push(glow);
+                    out.normal.push(normal);
+                    Some(out.images.len() as u32 - 1)
+                }
+                Err(e) => {
+                    out.missing.push((rel.to_string(), e));
+                    None
                 }
             });
             out.material_layer[m] = layer;
@@ -208,6 +226,59 @@ pub fn mask_chain(img: &Image, size: u32) -> Vec<Vec<u8>> {
                 let (x, y) = ((i % n) * 2, (i / n) * 2);
                 let at = |dx: u32, dy: u32| cur[((y + dy) * s + x + dx) as usize];
                 (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) * 0.25
+            })
+            .collect();
+        levels.push(encode(&next));
+        cur = next;
+        s = n;
+    }
+    levels
+}
+
+/// Mip chain of a tangent-space normal map resampled to `size`x`size`, two bytes per texel
+/// (x, y as unorm; z is rebuilt in the shader). Vectors are averaged and renormalised per level,
+/// so bumps flatten out with distance instead of aliasing.
+pub fn normal_chain(img: &Image, size: u32) -> Vec<Vec<u8>> {
+    let texel = |x: u32, y: u32| -> [f32; 3] {
+        let p = &img.rgba[((y * img.width + x) * 4) as usize..][..4];
+        [p[0] as f32 / 127.5 - 1.0, p[1] as f32 / 127.5 - 1.0, p[2] as f32 / 127.5 - 1.0]
+    };
+    let mut cur: Vec<[f32; 3]> = Vec::with_capacity((size * size) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let (x0, x1) = span(x, size, img.width);
+            let (y0, y1) = span(y, size, img.height);
+            let mut acc = [0.0f32; 3];
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let t = texel(sx, sy);
+                    for k in 0..3 {
+                        acc[k] += t[k];
+                    }
+                }
+            }
+            cur.push(acc);
+        }
+    }
+    let encode = |v: &[[f32; 3]]| -> Vec<u8> {
+        v.iter()
+            .flat_map(|n| {
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+                let e = |c: f32| ((c / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                [e(n[0]), e(n[1])]
+            })
+            .collect()
+    };
+    let mut levels = vec![encode(&cur)];
+    let mut s = size;
+    while s > 1 {
+        let n = s / 2;
+        let next: Vec<[f32; 3]> = (0..n * n)
+            .map(|i| {
+                let (x, y) = ((i % n) * 2, (i / n) * 2);
+                let at = |dx: u32, dy: u32| cur[((y + dy) * s + x + dx) as usize];
+                let (a, b, c, d) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
+                std::array::from_fn(|k| a[k] + b[k] + c[k] + d[k])
             })
             .collect();
         levels.push(encode(&next));

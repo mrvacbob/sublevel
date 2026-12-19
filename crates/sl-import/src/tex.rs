@@ -80,6 +80,10 @@ pub struct Rendered {
     pub rgba: Vec<u8>,
     /// Auto-extracted glow mask (lamps, screens), if the texture has a non-trivial one.
     pub glow: Option<Glow>,
+    /// What it was rendered from.
+    pub key: TexKey,
+    /// Bitmap index within the collection (what replacement-texture packs are keyed by).
+    pub bitmap: usize,
 }
 
 /// A glow mask exported next to its texture as `<name>_glow.png`.
@@ -163,7 +167,18 @@ impl TextureSource {
             let px: Vec<u8> = mask.iter().flat_map(|&m| [m, m, m, 255]).collect();
             Glow { path: format!("textures/{name}_glow.png"), png: encode_png(w, h, &px), mask }
         });
-        Ok(Rendered { path: format!("textures/{name}.png"), png: encode_png(w, h, &rgba), name, average, width: w, height: h, rgba, glow })
+        Ok(Rendered {
+            path: format!("textures/{name}.png"),
+            png: encode_png(w, h, &rgba),
+            name,
+            average,
+            width: w,
+            height: h,
+            rgba,
+            glow,
+            key,
+            bitmap: bi,
+        })
     }
 }
 
@@ -175,7 +190,9 @@ impl TextureSource {
 /// must also stand out from its surroundings: its mean value (max channel) has to be at least
 /// 0.25 above that of the non-candidate texels within three texels of it, so lamps in dark fixtures
 /// qualify and highlights on snow or marble (which fade into mid tones) don't. Indexing wraps,
-/// since textures tile. Returns 0/255 per texel, or `None` when nothing qualifies.
+/// since textures tile. Long thin diagonal blobs (hazard stripes, scratches) are rejected; at
+/// least four similar small blobs (a grid of little lamps) are accepted under the size limit.
+/// Returns 0/255 per texel, or `None` when nothing qualifies.
 pub fn glow_mask(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
     let n = w * h;
     if n == 0 {
@@ -219,6 +236,10 @@ pub fn glow_mask(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
     let mut members = Vec::new();
     let mut stamp = vec![usize::MAX; n];
     let mut any = false;
+    // Unwrapped position of each texel relative to its blob's first texel (blobs may wrap).
+    let mut off = vec![(0i32, 0i32); n];
+    // Small blobs that stand out but are under `min_blob`: kept if they come as a grid.
+    let mut small: Vec<Vec<usize>> = Vec::new();
     for start in 0..n {
         if !opened[start] || label[start] != u32::MAX {
             continue;
@@ -226,13 +247,16 @@ pub fn glow_mask(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
         members.clear();
         label[start] = start as u32;
         stack.push(start);
+        off[start] = (0, 0);
         while let Some(i) = stack.pop() {
             members.push(i);
             let (x, y) = (i % w, i / w);
-            for (nx, ny) in [(x + 1, y), (x + w - 1, y), (x, y + 1), (x, y + h - 1)] {
+            let (ox, oy) = off[i];
+            for (nx, ny, dx, dy) in [(x + 1, y, 1, 0), (x + w - 1, y, -1, 0), (x, y + 1, 0, 1), (x, y + h - 1, 0, -1)] {
                 let j = (ny % h) * w + nx % w;
                 if opened[j] && label[j] == u32::MAX {
                     label[j] = start as u32;
+                    off[j] = (ox + dx, oy + dy);
                     stack.push(j);
                 }
             }
@@ -255,10 +279,61 @@ pub fn glow_mask(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
             }
             rn == 0 || inside / members.len() as f32 - ring / rn as f32 >= 0.25
         };
-        if members.len() >= min_blob && members.len() <= max_blob && stands_out() {
+        // Long thin diagonal blobs are hazard stripes or scratches, not lamps (lamp tubes are
+        // axis-aligned): reject by second moments of the unwrapped blob.
+        let diagonal_streak = || {
+            let m = members.len() as f32;
+            let (mut sx, mut sy) = (0.0f32, 0.0f32);
+            for &i in &members {
+                sx += off[i].0 as f32;
+                sy += off[i].1 as f32;
+            }
+            let (cx, cy) = (sx / m, sy / m);
+            let (mut xx, mut yy, mut xy) = (0.0f32, 0.0f32, 0.0f32);
+            for &i in &members {
+                let (dx, dy) = (off[i].0 as f32 - cx, off[i].1 as f32 - cy);
+                xx += dx * dx;
+                yy += dy * dy;
+                xy += dx * dy;
+            }
+            let tr = xx + yy;
+            let d = ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt();
+            let (l1, l2) = ((tr + d) * 0.5, ((tr - d) * 0.5).max(1e-3));
+            let angle = (0.5 * (2.0 * xy).atan2(xx - yy)).to_degrees().abs();
+            l1 / l2 > 4.0 && (20.0..70.0).contains(&angle)
+        };
+        if members.len() > max_blob || members.len() < 4 || diagonal_streak() || !stands_out() {
+            continue;
+        }
+        if members.len() >= min_blob {
             any = true;
             for &i in &members {
                 mask[i] = 255;
+            }
+        } else {
+            // Compact (fills at least half its bounding box) and clearly brighter than its ring.
+            let (x0, x1) = (members.iter().map(|&i| off[i].0).min().unwrap_or(0), members.iter().map(|&i| off[i].0).max().unwrap_or(0));
+            let (y0, y1) = (members.iter().map(|&i| off[i].1).min().unwrap_or(0), members.iter().map(|&i| off[i].1).max().unwrap_or(0));
+            let bbox = ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
+            let mean_v = members.iter().map(|&i| value[i]).sum::<f32>() / members.len() as f32;
+            if members.len() * 2 >= bbox && mean_v > 0.8 {
+                small.push(members.clone());
+            }
+        }
+    }
+    // A grid of small lamps (at least 4 blobs of similar size) is accepted below `min_blob`.
+    if small.len() >= 4 {
+        let mut sizes: Vec<usize> = small.iter().map(|b| b.len()).collect();
+        sizes.sort_unstable();
+        let med = sizes[sizes.len() / 2];
+        let alike: Vec<&Vec<usize>> = small.iter().filter(|b| b.len() * 2 >= med && b.len() <= med * 2).collect();
+        // A lamp grid is a handful of round-ish blobs; dozens of specks are noise or sparkle.
+        if (4..=24).contains(&alike.len()) && alike.len() * 3 >= small.len() * 2 {
+            any = true;
+            for b in alike {
+                for &i in b {
+                    mask[i] = 255;
+                }
             }
         }
     }
@@ -321,6 +396,53 @@ pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
     chunk(&mut out, b"IDAT", &z);
     chunk(&mut out, b"IEND", &[]);
     out
+}
+
+/// Compressed 8-bit RGBA PNG (for the larger enhanced textures).
+pub fn encode_png_z(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, width as u32, height as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        match enc.write_header().and_then(|mut w| w.write_image_data(rgba)) {
+            Ok(()) => {}
+            Err(_) => return encode_png(width, height, rgba),
+        }
+    }
+    out
+}
+
+/// Decode a PNG (any colour type, 8 or 16 bit) to RGBA8. Errors are returned, never panics.
+pub fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = dec.read_info().map_err(|e| e.to_string())?;
+    let size = reader.output_buffer_size().ok_or("image too large")?;
+    if size > 512 << 20 {
+        return Err("image too large".into());
+    }
+    let mut buf = vec![0; size];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    if w == 0 || h == 0 {
+        return Err("empty image".into());
+    }
+    let n = w * h;
+    let src = &buf[..info.buffer_size()];
+    let mut rgba = Vec::with_capacity(n * 4);
+    match info.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(src.get(..n * 4).ok_or("short image data")?),
+        png::ColorType::Rgb => src.chunks_exact(3).take(n).for_each(|p| rgba.extend_from_slice(&[p[0], p[1], p[2], 255])),
+        png::ColorType::GrayscaleAlpha => src.chunks_exact(2).take(n).for_each(|p| rgba.extend_from_slice(&[p[0], p[0], p[0], p[1]])),
+        png::ColorType::Grayscale => src.iter().take(n).for_each(|&g| rgba.extend_from_slice(&[g, g, g, 255])),
+        png::ColorType::Indexed => return Err("indexed PNG was not expanded".into()),
+    }
+    if rgba.len() != n * 4 {
+        return Err("short image data".into());
+    }
+    Ok((w, h, rgba))
 }
 
 /// Glow review sheet: pairs of tiles (texture, then its glow mask drawn as white over the texture

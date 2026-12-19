@@ -81,7 +81,7 @@ impl Materials {
             format!("tex_c{}_b{}", (desc >> 8) & 31, desc & 255)
         };
         let color = if desc == UNONE { [0.35, 0.35, 0.35] } else { name_color(&name) };
-        self.get(&name.clone(), || Material { name, color, texture: None, emissive: [0.0; 3], glow: None })
+        self.get(&name.clone(), || Material { name, color, texture: None, emissive: [0.0; 3], glow: None, ..Default::default() })
     }
 }
 
@@ -198,6 +198,7 @@ impl Ctx<'_> {
                     texture: Some(r.path.clone()),
                     emissive: [0.0; 3],
                     glow: r.glow.as_ref().map(|g| g.path.clone()),
+                    ..Default::default()
                 });
                 if !self.rep.textures.iter().any(|t| t.name == r.name) {
                     self.rep.textures.push(r);

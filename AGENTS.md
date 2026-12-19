@@ -49,3 +49,8 @@ End with: what works, what you looked at to check it, what's stubbed, any format
   as the texture: grayscale, or RGBA read as max(r, g, b) times alpha. Masked texels are self-lit (lamps, screens): the
   renderer adds emissive at about 2x their albedo, outside light banding and distance dimming, so they bloom. sl-import
   writes `<name>_glow.png` masks automatically for textures with lamp-like blobs; skies never get one.
+- Optional `Material.kind` / `roughness` / `metalness` / `normal` (all may be absent): kind is one of `bare_metal`,
+  `painted_metal`, `stone`, `concrete`, `organic`, `glass`, `liquid`, `screen`, `other`; `normal` is a tangent-space
+  normal map PNG (OpenGL convention: red +u, green up the image, blue out; any size, same uv layout as the texture).
+  `sl-import --enhance` writes 4x-upscaled textures to `textures_enh/` (normal maps `<name>_n.png`) and points
+  materials there; the original exports stay in `textures/`, and the viewer can switch sets at run time.

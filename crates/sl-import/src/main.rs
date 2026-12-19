@@ -98,6 +98,7 @@ fn run() -> Result<bool, String> {
     let (mut list, mut all, mut level_n) = (false, false, None);
     let (mut out, mut svg_out, mut shapes_path, mut sheet) = (None, None, None, None);
     let mut glow_sheet_out: Option<PathBuf> = None;
+    let mut post = sl_import::pipeline::Options::default();
     let mut opts = Options::default();
     let mut i = 1;
     while i < args.len() {
@@ -117,6 +118,10 @@ fn run() -> Result<bool, String> {
             "--shapes" => shapes_path = Some(PathBuf::from(val("--shapes")?)),
             "--contact-sheet" => sheet = Some(PathBuf::from(val("--contact-sheet")?)),
             "--glow-sheet" => glow_sheet_out = Some(PathBuf::from(val("--glow-sheet")?)),
+            "--enhance" => post.enhance = true,
+            "--remake" => post.remake = Some(PathBuf::from(val("--remake")?)),
+            "--material-sheet" => post.sheet = Some(PathBuf::from(val("--material-sheet")?)),
+            "--jobs" => post.jobs = val("--jobs")?.parse::<usize>().map_err(|e| format!("--jobs: {e}"))?,
             other => return Err(format!("unknown argument {other}")),
         }
         i += 1;
@@ -137,6 +142,9 @@ fn run() -> Result<bool, String> {
         return Ok(true);
     }
     let mut clean = true;
+    // Level JSON is written after scenario-wide texture post-processing, which may patch it.
+    let mut pending: Vec<(PathBuf, sl_map::Level)> = Vec::new();
+    let out_dir: PathBuf;
     if all {
         let dir = out.unwrap_or_else(|| PathBuf::from("import-cache").join(slug(&file.header.file_name)));
         for index in 0..file.len() {
@@ -146,8 +154,8 @@ fn run() -> Result<bool, String> {
             match import_level(&file, index, &opts) {
                 Ok((level, rep)) => {
                     clean &= summarize(index, &level, &rep);
-                    write_file(&dir.join(format!("{index:03}_{}.json", slug(&level.name))), &level.to_json())?;
                     written.write(&dir, &rep)?;
+                    pending.push((dir.join(format!("{index:03}_{}.json", slug(&level.name))), level));
                 }
                 Err(e) => {
                     println!("level {index}: FAILED: {e}");
@@ -155,21 +163,36 @@ fn run() -> Result<bool, String> {
                 }
             }
         }
-        println!("wrote levels to {}; {} textures", dir.display(), written.all.len());
+        println!("converted levels for {}; {} textures", dir.display(), written.all.len());
+        out_dir = dir;
     } else if let Some(n) = level_n {
         let (level, rep) = import_level(&file, n, &opts).map_err(|e| format!("level {n}: {e}"))?;
         let path = out.unwrap_or_else(|| PathBuf::from("import-cache").join(format!("{n:03}_{}.json", slug(&level.name))));
         clean = summarize(n, &level, &rep);
-        write_file(&path, &level.to_json())?;
         written.write(path.parent().unwrap_or(Path::new(".")), &rep)?;
-        println!("wrote {}", path.display());
         if let Some(sp) = svg_out {
             write_file(&sp, &svg::to_svg(&level))?;
             println!("wrote {}", sp.display());
         }
+        out_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        pending.push((path, level));
     } else {
         return Err("need --list, --level N or --all".into());
     }
+    if post.enhance || post.remake.is_some() {
+        let mut levels: Vec<sl_map::Level> = pending.iter().map(|(_, l)| l.clone()).collect();
+        let s = sl_import::pipeline::process(&out_dir, &mut levels, &written.all, &post)?;
+        for l in &s.lines {
+            println!("{l}");
+        }
+        for ((_, l), new) in pending.iter_mut().zip(levels) {
+            *l = new;
+        }
+    }
+    for (path, level) in &pending {
+        write_file(path, &level.to_json())?;
+    }
+    println!("wrote {} level file(s) to {}", pending.len(), out_dir.display());
     if let Some(sp) = sheet {
         let mut items = written.all.clone();
         items.sort_by(|a, b| a.name.cmp(&b.name));

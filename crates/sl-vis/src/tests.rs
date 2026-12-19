@@ -52,6 +52,7 @@ fn doorway() -> Level {
                 texture: None,
                 emissive: [0.; 3],
                 glow: None,
+                ..Default::default()
             })
             .collect(),
         lights: vec![],

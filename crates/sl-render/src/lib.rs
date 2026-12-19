@@ -226,6 +226,9 @@ pub struct Look {
     pub bloom_threshold: f32,
     /// Seconds, drives light animation and animated surfaces.
     pub time: f32,
+    /// Material shading: normal maps (`Material.normal`) and a roughness / metalness highlight
+    /// (`Material.roughness`, `metalness`, `kind`) from the warm key and the camera fill.
+    pub materials: bool,
     /// Display headroom over SDR white for extended-range outputs (ignored for SDR formats).
     pub hdr_headroom: f32,
     /// Bright bands: light above `bright_threshold` is quantized into `BRIGHT_STEPS` hard steps
@@ -271,6 +274,7 @@ impl Default for Look {
             bloom_threshold: 0.95,
             time: 0.0,
             hdr_headroom: 1.0,
+            materials: true,
             bright_bands: false,
             bright_threshold: 0.92,
             bright_top: 1.55,
@@ -345,6 +349,24 @@ struct Globals {
     look4: [f32; 4],
     bright_tint: [f32; 4],
     inv_view_proj: [[f32; 4]; 4],
+    look5: [f32; 4],
+}
+
+/// What the scene pass writes. Everything but `Shaded` is for capture sets: flat, unlit
+/// channels a person or a model can read (see `Renderer::render_debug`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebugOutput {
+    Shaded = 0,
+    /// Texture (or flat colour) times nothing: no light, no fog.
+    Albedo = 1,
+    /// Emissive and glow-mask contribution only.
+    Emissive = 2,
+    /// World-space normal including normal maps, as n * 0.5 + 0.5.
+    Normal = 3,
+    /// Linear view distance in world units in red (read back from a float target).
+    Depth = 4,
+    /// Cell id as a flat colour.
+    CellId = 5,
 }
 
 #[repr(C)]
@@ -360,6 +382,7 @@ struct TonemapParams {
 
 struct Targets {
     size: (u32, u32),
+    hdr_tex: wgpu::Texture,
     hdr_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     tonemap_bg: wgpu::BindGroup,
@@ -403,6 +426,7 @@ pub struct Renderer {
     bloom: Bloom,
     texture_layers: (u32, u32),
     targets: Option<Targets>,
+    debug_output: DebugOutput,
     pub look: Look,
 }
 
@@ -526,6 +550,47 @@ fn sky_material_layer(level: &Level, material_layer: &[Option<u32>]) -> Option<u
     })
 }
 
+/// Upload normal maps as an Rg8 array with the albedo array's layer layout and size. Layers
+/// without a normal map stay zero, which the shader reads as "flat". With no normal maps at all
+/// it is a single 1x1 zero layer.
+fn upload_normals(device: &wgpu::Device, queue: &wgpu::Queue, textures: &LevelTextures, (layers, size): (u32, u32)) -> wgpu::Texture {
+    let any = textures.normal.iter().take(layers as usize).any(|g| g.is_some());
+    let (size, layers) = if any { (size, layers) } else { (1, 1) };
+    let mips = 32 - size.leading_zeros();
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("normal maps"),
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: layers.max(1) },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+    });
+    if !any {
+        return tex;
+    }
+    for (l, img) in textures.normal.iter().take(layers as usize).enumerate() {
+        let Some(img) = img else { continue };
+        for (m, data) in textures::normal_chain(img, size).iter().enumerate() {
+            let s = (size >> m).max(1);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: m as u32,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: l as u32 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(2 * s), rows_per_image: Some(s) },
+                wgpu::Extent3d { width: s, height: s, depth_or_array_layers: 1 },
+            );
+        }
+    }
+    tex
+}
+
 /// Upload glow masks as an R8 array with the same layer layout and size as the albedo array.
 /// Layers without a mask stay zero (wgpu zero-initialises textures). With no masks at all it is
 /// a single 1x1 zero layer.
@@ -579,6 +644,7 @@ impl Renderer {
     ) -> Renderer {
         let (tex, material_layer, texture_layers) = upload_textures(device, queue, textures);
         let glow_tex = upload_glow(device, queue, textures, texture_layers);
+        let normal_tex = upload_normals(device, queue, textures, texture_layers);
         let mesh = LevelMesh::build_textured(level, &material_layer);
 
         let scene_shader = device.create_shader_module(wgpu::include_wgsl!("scene.wgsl"));
@@ -593,6 +659,7 @@ impl Renderer {
                 texture_entry(2, true, wgpu::TextureViewDimension::D2Array),
                 sampler_entry(3),
                 texture_entry(4, true, wgpu::TextureViewDimension::D2Array),
+                texture_entry(5, true, wgpu::TextureViewDimension::D2Array),
             ],
         });
         let tonemap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -644,6 +711,10 @@ impl Renderer {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
+        let normal_view = normal_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout: &globals_bgl,
@@ -653,6 +724,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&tex_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&material_sampler) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&glow_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&normal_view) },
             ],
         });
         let tonemap_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -695,7 +767,8 @@ impl Renderer {
 
         let attrs = wgpu::vertex_attr_array![
             0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x3,
-            4 => Float32x3, 5 => Uint32, 6 => Uint32, 7 => Uint32
+            4 => Float32x3, 5 => Uint32, 6 => Uint32, 7 => Uint32,
+            8 => Float32x4, 9 => Uint32, 10 => Uint32
         ];
         let scene_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("scene"),
@@ -818,6 +891,7 @@ impl Renderer {
             bloom,
             texture_layers,
             targets: None,
+            debug_output: DebugOutput::Shaded,
             look: Look::default(),
         }
     }
@@ -863,6 +937,18 @@ impl Renderer {
         self.texture_layers
     }
 
+    /// Select what the next [`Renderer::render`] calls write. With anything but
+    /// [`DebugOutput::Shaded`], `render` stops after the scene pass (no bloom, no tonemap,
+    /// `output` untouched) and the raw values are in [`Renderer::hdr_texture`] (Rgba16Float).
+    pub fn set_debug_output(&mut self, d: DebugOutput) {
+        self.debug_output = d;
+    }
+
+    /// The HDR scene target of the last frame (Rgba16Float, COPY_SRC), once rendered.
+    pub fn hdr_texture(&self) -> Option<&wgpu::Texture> {
+        self.targets.as_ref().map(|t| &t.hdr_tex)
+    }
+
     /// (Re)create the HDR, depth and bloom targets if the size changed. Called by `render`.
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         let (width, height) = (width.max(1), height.max(1));
@@ -870,23 +956,26 @@ impl Renderer {
             return;
         }
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-        let mk = |label, format, usage| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                })
-                .create_view(&Default::default())
+        let mk_tex = |label, format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
         };
-        let hdr_view = mk("hdr", HDR_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
-        let depth_view = mk("depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let hdr_tex = mk_tex(
+            "hdr",
+            HDR_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        );
+        let hdr_view = hdr_tex.create_view(&Default::default());
+        let depth_view = mk_tex("depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default());
 
         let (bw, bh) = ((width / 2).max(1), (height / 2).max(1));
         let mips = (31 - bw.min(bh).max(1).leading_zeros()).saturating_sub(2).clamp(1, BLOOM_MAX_MIPS);
@@ -934,7 +1023,7 @@ impl Renderer {
             ],
         });
         self.targets =
-            Some(Targets { size: (width, height), hdr_view, depth_view, tonemap_bg, bloom_views, bloom_src_bgs, hdr_src_bg });
+            Some(Targets { size: (width, height), hdr_tex, hdr_view, depth_view, tonemap_bg, bloom_views, bloom_src_bgs, hdr_src_bg });
     }
 
     /// Record the frame into `encoder`: draw `visible` cells (in order, each clipped to its
@@ -996,6 +1085,7 @@ impl Renderer {
             look2: [on(look.bright_bands), look.bright_threshold, BRIGHT_STEPS as f32, look.bright_top],
             look3: [look.headlight_falloff, on(look.shadow_style), on(look.glow && look.textures), look.glow_gain],
             look4: [look.desat_amount, look.desat_start, look.dim_floor, 0.0],
+            look5: [on(look.materials && look.textures), self.debug_output as u32 as f32, 0.0, 0.0],
             bright_tint: [look.bright_tint[0], look.bright_tint[1], look.bright_tint[2], self.sky_layer.map_or(-1.0, |l| l as f32)],
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
@@ -1025,7 +1115,13 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: 1.0 }),
+                        // Debug outputs clear alpha to 0 so captures can tell background from geometry.
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: r as f64,
+                            g: g as f64,
+                            b: b as f64,
+                            a: if self.debug_output == DebugOutput::Shaded { 1.0 } else { 0.0 },
+                        }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1047,12 +1143,16 @@ impl Renderer {
                 pass.set_scissor_rect(x, y, w, h);
                 pass.draw_indexed(range, 0, 0..1);
             }
-            if self.sky_layer.is_some() && look.textures {
+            let backdrop_ok = matches!(self.debug_output, DebugOutput::Shaded | DebugOutput::Albedo);
+            if self.sky_layer.is_some() && look.textures && backdrop_ok {
                 pass.set_pipeline(&self.backdrop_pipeline);
                 pass.set_bind_group(1, &self.clip_bg, &[0]);
                 pass.set_scissor_rect(0, 0, t.size.0, t.size.1);
                 pass.draw(0..3, 0..1);
             }
+        }
+        if self.debug_output != DebugOutput::Shaded {
+            return;
         }
         if look.bloom != BloomMode::Off {
             let fullscreen = |encoder: &mut wgpu::CommandEncoder,

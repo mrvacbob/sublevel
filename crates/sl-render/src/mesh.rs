@@ -45,6 +45,30 @@ pub struct Vertex {
     pub info: u32,
     /// Owning cell, for cell-ID captures and debugging.
     pub cell: u32,
+    /// Tangent frame for normal maps: xyz is the world direction of +u, w the sign such that
+    /// the +v direction (down the image) is `cross(normal, tangent) * w`.
+    pub tangent: [f32; 4],
+    /// Material shading parameters, see [`pack_pbr`].
+    pub pbr: u32,
+    /// Index into `Level::materials` (`u32::MAX` if none), for captures.
+    pub material: u32,
+}
+
+/// Kind names in `Material.kind`, in the order the shader indexes them (0 = unknown / other).
+pub const KINDS: [&str; 9] = ["other", "bare_metal", "painted_metal", "stone", "concrete", "organic", "glass", "liquid", "screen"];
+
+/// `Vertex::pbr` bit set when the material carries any of kind / roughness / metalness.
+pub const PBR_PRESENT: u32 = 1 << 20;
+
+/// Pack a material's optional shading fields: bits 0..8 roughness, 8..16 metalness, 16..20
+/// kind index in [`KINDS`], bit 20 [`PBR_PRESENT`]. Missing roughness defaults to 0.8 and
+/// missing metalness to 0 (a dull dielectric, close to the classic look).
+pub fn pack_pbr(m: &sl_map::Material) -> u32 {
+    let present = m.kind.is_some() || m.roughness.is_some() || m.metalness.is_some();
+    let r = (m.roughness.unwrap_or(0.8).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let mt = (m.metalness.unwrap_or(0.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let k = m.kind.as_deref().and_then(|k| KINDS.iter().position(|&n| n == k)).unwrap_or(0) as u32;
+    r | (mt << 8) | (k << 16) | if present { PBR_PRESENT } else { 0 }
 }
 
 /// What kind of surface a quad came from. Kept per cell for tests and tooling.
@@ -102,6 +126,8 @@ pub fn surface_color(level: &Level, surface: Option<&Surface>) -> [f32; 3] {
 /// Per-surface vertex attributes other than position, normal and uv.
 #[derive(Clone, Copy)]
 struct Attr {
+    pbr: u32,
+    material: u32,
     color: [f32; 3],
     emissive: [f32; 3],
     light: u32,
@@ -133,7 +159,7 @@ impl LevelMesh {
     }
 
     fn attr(level: &Level, layers: &[Option<u32>], s: Option<&Surface>, alpha_test: bool) -> Attr {
-        let none = Attr { color: FALLBACK_COLOR, emissive: [0.0; 3], light: NO_LIGHT, info: NO_LAYER, offset: Vec2::ZERO };
+        let none = Attr { pbr: 0, material: u32::MAX, color: FALLBACK_COLOR, emissive: [0.0; 3], light: NO_LIGHT, info: NO_LAYER, offset: Vec2::ZERO };
         let Some(s) = s else { return none };
         let Some(mat) = level.materials.get(s.material as usize) else { return none };
         let layer = layers.get(s.material as usize).copied().flatten().map_or(NO_LAYER, |l| l.min(NO_LAYER - 1));
@@ -144,7 +170,7 @@ impl LevelMesh {
         };
         let light = s.light.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT);
         let info = layer | (mode << INFO_MODE_SHIFT) | if alpha_test { INFO_ALPHA_TEST } else { 0 };
-        Attr { color: mat.color, emissive: mat.emissive, light, info, offset: Vec2::new(s.offset[0] as f32, s.offset[1] as f32) }
+        Attr { pbr: pack_pbr(mat), material: s.material, color: mat.color, emissive: mat.emissive, light, info, offset: Vec2::new(s.offset[0] as f32, s.offset[1] as f32) }
     }
 
     fn add_cell(&mut self, level: &Level, layers: &[Option<u32>], id: CellId, cell: &Cell, parts: &mut Vec<(SurfaceKind, u32)>) {
@@ -167,14 +193,14 @@ impl LevelMesh {
         // Floor: CCW from above, so a fan is front-facing from above.
         let at = Self::attr(level, layers, Some(&cell.floor), false);
         let ring: Vec<(Vec3, [f32; 2])> = pts.iter().map(|&p| (map_to_world(p.x as f64, p.y as f64, f), flat_uv(p, &at))).collect();
-        self.polygon(&ring, Vec3::Y, &at, id);
+        self.polygon(&ring, Vec3::Y, [1.0, 0.0, 0.0, 1.0], &at, id);
         parts.push((SurfaceKind::Floor, u32::MAX));
 
         // Ceiling: reversed winding, facing down.
         let at = Self::attr(level, layers, Some(&cell.ceiling), false);
         let ring: Vec<(Vec3, [f32; 2])> =
             pts.iter().rev().map(|&p| (map_to_world(p.x as f64, p.y as f64, c), flat_uv(p, &at))).collect();
-        self.polygon(&ring, -Vec3::Y, &at, id);
+        self.polygon(&ring, -Vec3::Y, [1.0, 0.0, 0.0, -1.0], &at, id);
         parts.push((SurfaceKind::Ceiling, u32::MAX));
 
         for (i, edge) in cell.edges.iter().enumerate().take(n) {
@@ -216,7 +242,7 @@ impl LevelMesh {
         }
     }
 
-    fn polygon(&mut self, ring: &[(Vec3, [f32; 2])], normal: Vec3, at: &Attr, cell: CellId) {
+    fn polygon(&mut self, ring: &[(Vec3, [f32; 2])], normal: Vec3, tangent: [f32; 4], at: &Attr, cell: CellId) {
         let base = self.vertices.len() as u32;
         for &(p, uv) in ring {
             self.vertices.push(Vertex {
@@ -228,6 +254,9 @@ impl LevelMesh {
                 light: at.light,
                 info: at.info,
                 cell,
+                tangent,
+                pbr: at.pbr,
+                material: at.material,
             });
         }
         for k in 1..ring.len() as u32 - 1 {
@@ -254,7 +283,9 @@ impl LevelMesh {
         // Seen from inside, facing the wall, `a` is on the right and `b` on the left; this order
         // is counter-clockwise from that side.
         let ring = [(w(b, lo), uv(0.0, lo)), (w(a, lo), uv(len, lo)), (w(a, hi), uv(len, hi)), (w(b, hi), uv(0.0, hi))];
-        self.polygon(&ring, normal, at, cell);
+        // +u runs from b toward a; +v runs down, and cross(normal, t) is up, so w = -1.
+        let t = (w(a, lo) - w(b, lo)).normalize_or_zero();
+        self.polygon(&ring, normal, [t.x, t.y, t.z, -1.0], at, cell);
         true
     }
 }
