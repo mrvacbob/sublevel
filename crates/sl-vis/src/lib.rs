@@ -112,6 +112,15 @@ impl<'a> View<'a> {
                 return vec![];
             }
         }
+        // Clipping can leave two vertices a rounding error apart. The edge between them has an
+        // arbitrary direction, and as a window edge its half-plane would reject everything.
+        poly.dedup_by(|a, b| a.distance_squared(*b) < 1e-12);
+        if poly.len() > 1 && poly[0].distance_squared(poly[poly.len() - 1]) < 1e-12 {
+            poly.pop();
+        }
+        if poly.len() < 3 {
+            return vec![];
+        }
         let area: f64 = poly
             .windows(2)
             .map(|ab| (ab[0] - poly[0]).perp_dot(ab[1] - poly[0]))
