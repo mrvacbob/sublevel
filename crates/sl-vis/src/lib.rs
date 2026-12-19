@@ -136,40 +136,109 @@ impl<'a> View<'a> {
             ((b - a).perp_dot(self.eye.truncate() - a) > 0.).then_some((a, b, e))
         })
     }
-    fn visit(&self, entry: Visible, depth: usize, out: &mut Vec<Visible>) {
-        let c = &self.level.cells[entry.cell as usize];
-        let index = out.len();
-        out.push(entry);
-        if depth >= 128 {
-            return;
+}
+
+fn bounds(poly: &[DVec2]) -> (DVec2, DVec2) {
+    poly.iter()
+        .fold((poly[0], poly[0]), |(lo, hi), &p| (lo.min(p), hi.max(p)))
+}
+
+#[derive(Default)]
+struct Windows {
+    indices: [usize; 4],
+    len: usize,
+}
+
+impl Windows {
+    // Return only new or expanded windows for the next depth.
+    fn insert(&mut self, entry: Visible, out: &mut Vec<Visible>) -> Option<usize> {
+        let (lo, hi) = bounds(&entry.clip);
+        let mut nearest = 0;
+        let mut distance = f64::INFINITY;
+        for &i in &self.indices[..self.len] {
+            let poly = &out[i].clip;
+            let (min, max) = bounds(poly);
+            if min.cmple(lo).all()
+                && max.cmpge(hi).all()
+                && poly
+                    .iter()
+                    .zip(poly.iter().cycle().skip(1))
+                    .all(|(&a, &b)| entry.clip.iter().all(|&p| (b - a).perp_dot(p - a) >= 0.))
+            {
+                return None;
+            }
+            let gap = (lo - max).max(min - hi).max(DVec2::ZERO).length_squared();
+            if gap < distance {
+                distance = gap;
+                nearest = i;
+            }
         }
-        for (a, b, e) in self.exits(c) {
-            let Some(cell) = e.neighbor else { continue };
-            let (lo, hi) = c.opening(&self.level.cells[cell as usize]);
-            if hi <= lo {
-                continue;
-            }
-            let clip = self.project(&wall(a, b, lo, hi), &out[index].clip);
-            if !clip.is_empty() {
-                self.visit(Visible { cell, clip }, depth + 1, out)
-            }
+        // Keep separated doorways independent until all four slots are used.
+        if distance > 1e-16 && self.len < self.indices.len() {
+            let i = out.len();
+            self.indices[self.len] = i;
+            self.len += 1;
+            out.push(entry);
+            Some(i)
+        } else {
+            // A clockwise bounding rectangle covers both clips, including any gap.
+            let poly = &mut out[nearest].clip;
+            let (min, max) = bounds(poly);
+            let a = min.min(lo);
+            let b = max.max(hi);
+            poly.clear();
+            poly.extend([a, DVec2::new(b.x, a.y), b, DVec2::new(a.x, b.y)]);
+            Some(nearest)
         }
     }
 }
 
 pub fn visible(level: &Level, camera: Camera, width: u32, height: u32) -> Vec<Visible> {
+    if camera.cell as usize >= level.cells.len() {
+        return vec![];
+    }
+    let view = View::new(level, camera, width, height);
+    let size = DVec2::new(width as f64, height as f64);
+    let clip = vec![DVec2::ZERO, DVec2::X * size.x, size, DVec2::Y * size.y];
+    let mut windows = Vec::new();
+    windows.resize_with(level.cells.len(), Windows::default);
     let mut out = vec![];
-    if level.cells.get(camera.cell as usize).is_some() {
-        let size = DVec2::new(width as f64, height as f64);
-        let clip = vec![DVec2::ZERO, DVec2::X * size.x, size, DVec2::Y * size.y];
-        View::new(level, camera, width, height).visit(
-            Visible {
-                cell: camera.cell,
-                clip,
-            },
-            0,
-            &mut out,
-        );
+    windows[camera.cell as usize].insert(
+        Visible {
+            cell: camera.cell,
+            clip,
+        },
+        &mut out,
+    );
+    let mut frontier = vec![0];
+    let mut arrivals = vec![];
+    // Finish each depth before modifying its clips, preserving the old path limit.
+    for _ in 0..128 {
+        for i in frontier.drain(..) {
+            let entry = &out[i];
+            let c = &level.cells[entry.cell as usize];
+            for (a, b, e) in view.exits(c) {
+                let Some(cell) = e.neighbor else { continue };
+                let (lo, hi) = c.opening(&level.cells[cell as usize]);
+                if hi <= lo {
+                    continue;
+                }
+                let clip = view.project(&wall(a, b, lo, hi), &entry.clip);
+                if !clip.is_empty() {
+                    arrivals.push(Visible { cell, clip })
+                }
+            }
+        }
+        for entry in arrivals.drain(..) {
+            if let Some(i) = windows[entry.cell as usize].insert(entry, &mut out) {
+                frontier.push(i);
+            }
+        }
+        if frontier.is_empty() {
+            break;
+        }
+        frontier.sort_unstable();
+        frontier.dedup();
     }
     out
 }
