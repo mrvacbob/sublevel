@@ -1,6 +1,6 @@
-//! Interactive fly-through window.
+//! Interactive window. F toggles walk/fly. Space jumps in walk mode.
 //!
-//! Click to capture the mouse. WASD move, Space/E up, C/Q down, Shift faster, Esc releases the
+//! Click to capture the mouse. WASD move, Space/E up and C/Q down in fly mode, Shift faster, Esc releases the
 //! mouse (or quits if already released). Tab cycles portal / BFS / all-cells visibility (only
 //! portal is correct where cells overlap; the others are for debugging), [ and ] change the BFS
 //! depth, P prints `--screenshot` arguments for the current view (including the look flags).
@@ -50,6 +50,10 @@ pub struct Options {
 
 struct App {
     level: Level,
+    walker: sl_sim::Walker,
+    walking: bool,
+    accumulator: f64,
+    jump: bool,
     textures: LevelTextures,
     opts: Options,
     start: Instant,
@@ -76,6 +80,10 @@ pub fn run(level: Level, textures: LevelTextures, opts: Options, pose: Pose, vis
         _ => 8,
     };
     let mut app = App {
+        walker: sl_sim::Walker::new(&level, pose.cell, pose.pos),
+        walking: true,
+        accumulator: 0.0,
+        jump: false,
         level,
         textures,
         opts,
@@ -169,6 +177,21 @@ impl App {
 
         // Map-space basis: yaw 0 faces +X, increasing toward +Y.
         let (sy, cy) = (self.pose.yaw as f64).sin_cos();
+        if self.walking {
+            let direction = glam::DVec2::new(cy * fwd + sy * strafe, sy * fwd - cy * strafe);
+            self.accumulator += dt;
+            let mut dirty = false;
+            while self.accumulator >= sl_sim::DT {
+                dirty |= self.walker.tick(&mut self.level, direction, std::mem::take(&mut self.jump), fast > 1.0);
+                self.accumulator -= sl_sim::DT;
+            }
+            self.pose.cell = self.walker.cell;
+            self.pose.pos = self.walker.eye();
+            if dirty && let Some(g) = &mut self.gfx {
+                g.renderer.refresh_geometry(&g.gpu.device, &self.level);
+            }
+            return;
+        }
         let (sp, cp) = (self.pose.pitch as f64).sin_cos();
         let f = [cy * cp, sy * cp, sp];
         let r = [sy, -cy, 0.0];
@@ -212,8 +235,9 @@ impl App {
             };
             let l = &g.renderer.look;
             g.window.set_title(&format!(
-                "Sublevel - {} - cell {} - {:.2} ms - {} ({} draws) - pos {:.0},{:.0},{:.0} - bands {} bloom {} desat {} tex {} shadow {} glow {}{}",
+                "Sublevel - {} - {} - cell {} - {:.2} ms - {} ({} draws) - pos {:.0},{:.0},{:.0} - bands {} bloom {} desat {} tex {} shadow {} glow {}{}",
                 self.level.name,
+                if self.walking { "walk" } else { "fly" },
                 self.pose.cell,
                 self.frame_ms,
                 vis,
@@ -273,6 +297,14 @@ impl App {
                             self.set_grab(false);
                         } else {
                             el.exit();
+                        }
+                    }
+                    KeyCode::Space if self.walking => self.jump = true,
+                    KeyCode::KeyF => {
+                        self.walking = !self.walking;
+                        self.jump = false;
+                        if self.walking {
+                            self.walker.place(&self.level, self.pose.cell, self.pose.pos);
                         }
                     }
                     KeyCode::Tab => {
