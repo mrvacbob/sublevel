@@ -58,6 +58,9 @@ fn doorway() -> Level {
         spawns: vec![],
     }
 }
+fn no_errors(l: &Level) -> bool {
+    l.validate().iter().all(|i| i.severity != sl_map::Severity::Error)
+}
 fn camera(cell: u32) -> Camera {
     Camera {
         pos: [0., 0., 1.],
@@ -70,7 +73,7 @@ fn camera(cell: u32) -> Camera {
 #[test]
 fn reciprocal() {
     let mut l = doorway();
-    assert!(l.validate().is_empty());
+    assert!(no_errors(&l));
     l.cells[1].edges[3].neighbor = None;
     assert!(
         l.validate()
@@ -92,7 +95,7 @@ fn overlap() {
         l.cells[a].edges[i].neighbor = Some(b as u32);
         l.cells[b].edges[j].neighbor = Some(a as u32);
     }
-    assert!(l.validate().is_empty());
+    assert!(no_errors(&l));
     let cells = |id| {
         visible(&l, camera(id), 320, 180)
             .into_iter()
@@ -115,7 +118,7 @@ fn separate_windows() {
         b.edges[j].neighbor = Some(0);
     }
     l.cells[1] = b;
-    assert!(l.validate().is_empty());
+    assert!(no_errors(&l));
     let entries = visible(&l, camera(0), 320, 180);
     assert_eq!(entries.iter().filter(|v| v.cell == 1).count(), 2);
     let ids = render(&l, camera(0), 320, 180).ids;

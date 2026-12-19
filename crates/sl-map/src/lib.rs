@@ -64,7 +64,8 @@ pub struct Cell {
 #[serde(deny_unknown_fields)]
 pub struct Edge {
     /// The cell across this edge, if it is a portal. The neighbour must list a matching
-    /// reversed edge pointing back. `None` is a solid wall.
+    /// reversed edge pointing back. `None` is a solid wall. What can be seen or walked through
+    /// is the shared vertical opening of the two cells, see [`Cell::opening`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neighbor: Option<CellId>,
     /// Solid edge: the whole wall. Portal edge: an optional see-through middle (grating, glass).
@@ -182,7 +183,8 @@ pub struct Platform {
 pub struct Spawn {
     pub kind: String,
     pub cell: CellId,
-    /// x, y, height above the cell floor; map units.
+    /// `[x, y, h]` in map units. `h` is the height of the feet above the cell's `floor_h`
+    /// (0 = standing on the floor), not an absolute height and not eye height.
     pub pos: [i32; 3],
     /// Radians, 0 faces +X, increasing toward +Y.
     #[serde(default)]
@@ -199,5 +201,14 @@ impl Level {
     }
 }
 
+impl Cell {
+    /// The shared vertical opening `(lo, hi)` of this cell and the neighbour across a portal:
+    /// the higher floor to the lower ceiling. Empty (`hi <= lo`) means the portal is closed,
+    /// e.g. a door at rest or a step taller than the neighbour's headroom.
+    pub fn opening(&self, neighbor: &Cell) -> (i32, i32) {
+        (self.floor_h.max(neighbor.floor_h), self.ceil_h.min(neighbor.ceil_h))
+    }
+}
+
 mod validate;
-pub use validate::{Issue, Severity};
+pub use validate::{Issue, Severity, cell_contains};
