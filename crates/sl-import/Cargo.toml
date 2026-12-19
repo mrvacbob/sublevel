@@ -1,0 +1,7 @@
+[package]
+name = "sl-import"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sl-map = { workspace = true }

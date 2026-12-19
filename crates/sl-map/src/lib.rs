@@ -1,0 +1,200 @@
+//! Sublevel native map format. These types *are* the format spec (v1).
+//!
+//! Conventions
+//! - Horizontal coordinates and heights are integers, `UNITS` (1024) per world unit.
+//!   One world unit is roughly a tall doorway's half-height; a player is ~0.8 WU tall.
+//! - +X right, +Y forward on the map plane, heights go up. Renderers map (x, y, h) -> (x, h, -y)
+//!   or whatever they like, but the map itself is 2D + heights.
+//! - A level is a set of convex cells. Cell vertices wind counter-clockwise seen from above.
+//!   Edge `i` of a cell runs from `verts[i]` to `verts[(i + 1) % n]`.
+//! - Cells may overlap in XY, and even in XYZ. Space is defined by connectivity through
+//!   portals, never by position alone. Anything positioned in the world carries a `CellId`.
+//! - On-disk form is JSON via serde (`Level::from_json` / `to_json`). Unknown fields are
+//!   rejected so typos surface early; additions bump `FORMAT_VERSION`.
+
+use serde::{Deserialize, Serialize};
+
+pub const FORMAT_VERSION: u32 = 1;
+pub const UNITS: i32 = 1024;
+
+pub type CellId = u32;
+pub type VertexId = u32;
+pub type MaterialId = u32;
+pub type LightId = u32;
+pub type MediumId = u32;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Level {
+    pub version: u32,
+    pub name: String,
+    pub vertices: Vec<[i32; 2]>,
+    pub cells: Vec<Cell>,
+    #[serde(default)]
+    pub materials: Vec<Material>,
+    #[serde(default)]
+    pub lights: Vec<Light>,
+    #[serde(default)]
+    pub media: Vec<Medium>,
+    #[serde(default)]
+    pub spawns: Vec<Spawn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cell {
+    /// Convex, counter-clockwise, 3..=8 vertices.
+    pub verts: Vec<VertexId>,
+    /// One per vertex; `edges[i]` is the edge leaving `verts[i]`.
+    pub edges: Vec<Edge>,
+    pub floor_h: i32,
+    pub ceil_h: i32,
+    pub floor: Surface,
+    pub ceiling: Surface,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub medium: Option<MediumId>,
+    /// A moving floor and/or ceiling (door, lift). `floor_h`/`ceil_h` hold the rest state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<Platform>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edge {
+    /// The cell across this edge, if it is a portal. The neighbour must list a matching
+    /// reversed edge pointing back. `None` is a solid wall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbor: Option<CellId>,
+    /// Solid edge: the whole wall. Portal edge: an optional see-through middle (grating, glass).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall: Option<Surface>,
+    /// Portal edge: wall between this cell's ceiling and a lower neighbour ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper: Option<Surface>,
+    /// Portal edge: wall between this cell's floor and a higher neighbour floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower: Option<Surface>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Surface {
+    pub material: MaterialId,
+    /// Texture origin offset in map units.
+    #[serde(default)]
+    pub offset: [i32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<LightId>,
+    #[serde(default)]
+    pub mode: SurfaceMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceMode {
+    #[default]
+    Normal,
+    /// Drawn as sky/backdrop, ignoring perspective.
+    Sky,
+    /// Texture scrolls or wobbles; renderer's choice of how.
+    Animated,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Material {
+    pub name: String,
+    /// Fallback flat colour, linear RGB 0..1. Always present so maps render with no textures.
+    pub color: [f32; 3],
+    /// Path or cache key of an albedo texture, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture: Option<String>,
+    /// Linear RGB radiance multiplier; non-zero makes the surface an emitter.
+    #[serde(default)]
+    pub emissive: [f32; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Light {
+    /// Authored brightness 0..1 at rest. A composition control, not a physical quantity.
+    pub intensity: f32,
+    #[serde(default = "white")]
+    pub color: [f32; 3],
+    /// Optional animation between `intensity` and `alt_intensity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim: Option<LightAnim>,
+}
+
+fn white() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightAnim {
+    pub kind: LightAnimKind,
+    pub alt_intensity: f32,
+    /// Seconds for one full cycle.
+    pub period: f32,
+    #[serde(default)]
+    pub phase: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightAnimKind {
+    Smooth,
+    Blink,
+    Flicker,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Medium {
+    pub kind: String,
+    /// Surface height in map units.
+    pub height: i32,
+    pub color: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<MaterialId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Platform {
+    /// Floor travels between `floor_h` (rest) and this, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_to: Option<i32>,
+    /// Ceiling travels between `ceil_h` (rest) and this, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ceil_to: Option<i32>,
+    /// Map units per second.
+    pub speed: i32,
+    #[serde(default)]
+    pub is_door: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spawn {
+    pub kind: String,
+    pub cell: CellId,
+    /// x, y, height above the cell floor; map units.
+    pub pos: [i32; 3],
+    /// Radians, 0 faces +X, increasing toward +Y.
+    #[serde(default)]
+    pub yaw: f32,
+}
+
+impl Level {
+    pub fn from_json(s: &str) -> Result<Level, serde_json::Error> {
+        serde_json::from_str(s)
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("level serialises")
+    }
+}
