@@ -12,10 +12,25 @@
 use crate::enhance::{downsample, Img};
 use crate::tex::{decode_png, Orient, TexKey};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Longest edge of a written remake texture, so it shares the renderer's 512 layer size.
 pub const MAX_SIZE: usize = 512;
+/// Largest replacement image accepted (either edge), and largest MML file read.
+const MAX_INPUT: usize = 4096;
+const MAX_MML_BYTES: u64 = 16 << 20;
+
+/// `rel` (from an MML file in `base`) as a path inside the plugin directory `root`: refused if
+/// absolute or climbing with `..`, or if links resolve it outside `root`. Missing files give
+/// `None` too, which callers treat as "no image".
+fn inside(root: &Path, base: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = Path::new(rel);
+    if !rel.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+        return None;
+    }
+    let p = base.join(rel).canonicalize().ok()?;
+    p.starts_with(root).then_some(p)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Entry {
@@ -70,8 +85,9 @@ fn attrs(tag: &str) -> HashMap<String, String> {
 impl Plugin {
     /// Read every `.mml` file in `dir` or up to two levels below it.
     pub fn load(dir: &Path) -> Result<Plugin, String> {
+        let root = dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut files = Vec::new();
-        let mut dirs = vec![(dir.to_path_buf(), 0)];
+        let mut dirs = vec![(root.clone(), 0)];
         while let Some((d, depth)) = dirs.pop() {
             for e in std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?.flatten() {
                 let p = e.path();
@@ -87,6 +103,9 @@ impl Plugin {
         files.sort();
         let mut plugin = Plugin::default();
         for (f, base) in files {
+            if std::fs::metadata(&f).map_err(|e| format!("{}: {e}", f.display()))?.len() > MAX_MML_BYTES {
+                return Err(format!("{}: MML file too large", f.display()));
+            }
             let text = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
             let text = String::from_utf8_lossy(&text);
             let mut rest: &str = &text;
@@ -98,7 +117,7 @@ impl Plugin {
                 let (Some(c), Some(b)) = (a.get("coll").and_then(|v| v.parse().ok()), a.get("bitmap").and_then(|v| v.parse().ok())) else {
                     continue;
                 };
-                let path = |k: &str| a.get(k).filter(|v| !v.is_empty()).map(|v| base.join(v.replace('\\', "/")));
+                let path = |k: &str| a.get(k).filter(|v| !v.is_empty()).and_then(|v| inside(&root, &base, &v.replace('\\', "/")));
                 let entry = Entry {
                     clut: a.get("clut").and_then(|v| v.parse().ok()).filter(|&c: &i32| c >= 0),
                     color: path("normal_image"),
@@ -122,12 +141,23 @@ impl Plugin {
 fn load_img(p: &Path) -> Result<Img, String> {
     let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
     let (w, h, rgba) = decode_png(&bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+    if w.max(h) > MAX_INPUT {
+        return Err(format!("{}: {w}x{h} is larger than {MAX_INPUT}", p.display()));
+    }
     Ok(Img::from_rgba8(w, h, &rgba))
 }
 
 /// Scale down by powers of two until the longest edge is at most `MAX_SIZE`.
 fn fit(mut img: Img, normal: bool) -> Img {
-    while img.w.max(img.h) > MAX_SIZE && img.w % 2 == 0 && img.h % 2 == 0 {
+    while img.w.max(img.h) > MAX_SIZE {
+        if img.w % 2 == 1 || img.h % 2 == 1 {
+            // Odd edge: drop the last column / row so the halving stays exact.
+            let (w, h) = (img.w & !1, img.h & !1);
+            if w == 0 || h == 0 {
+                break;
+            }
+            img = Img { w, h, px: (0..w * h).map(|i| img.px[(i / w) * img.w + i % w]).collect() };
+        }
         img = if normal { downsample_plain(&img) } else { downsample(&img, 2) };
     }
     img

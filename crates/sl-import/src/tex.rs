@@ -419,6 +419,10 @@ pub fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = dec.read_info().map_err(|e| e.to_string())?;
+    let (iw, ih) = (reader.info().width, reader.info().height);
+    if iw.max(ih) > 16384 {
+        return Err(format!("image too large ({iw}x{ih})"));
+    }
     let size = reader.output_buffer_size().ok_or("image too large")?;
     if size > 512 << 20 {
         return Err("image too large".into());
