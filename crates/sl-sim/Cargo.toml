@@ -5,3 +5,4 @@ edition = "2024"
 
 [dependencies]
 sl-map = { workspace = true }
+glam.workspace = true

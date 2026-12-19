@@ -1612,6 +1612,7 @@ dependencies = [
  "pollster",
  "sl-map",
  "sl-render",
+ "sl-sim",
  "sl-vis",
  "wgpu",
  "winit",
@@ -1647,6 +1648,7 @@ dependencies = [
 name = "sl-sim"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "sl-map",
 ]
 

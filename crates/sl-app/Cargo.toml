@@ -12,3 +12,4 @@ winit = { workspace = true }
 glam = { workspace = true }
 pollster = { workspace = true }
 png = { workspace = true }
+sl-sim.workspace = true

@@ -397,6 +397,7 @@ pub struct Renderer {
     clip_data: Vec<f32>,
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
+    material_layer: Vec<Option<u32>>,
     cell_ranges: Vec<Range<u32>>,
     lights: Vec<Light>,
     light_data: Vec<[f32; 4]>,
@@ -568,6 +569,31 @@ fn upload_glow(device: &wgpu::Device, queue: &wgpu::Queue, textures: &LevelTextu
 }
 
 impl Renderer {
+    fn geometry_buffers(device: &wgpu::Device, mesh: &LevelMesh) -> (wgpu::Buffer, wgpu::Buffer) {
+        // Avoid zero-sized buffers for empty levels.
+        let verts: &[u8] = if mesh.vertices.is_empty() { &[0; 128] } else { bytemuck::cast_slice(&mesh.vertices) };
+        let idx: &[u8] = if mesh.indices.is_empty() { &[0; 16] } else { bytemuck::cast_slice(&mesh.indices) };
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("level vertices"),
+            contents: verts,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("level indices"),
+            contents: idx,
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        (vbuf, ibuf)
+    }
+
+    /// Refresh moving floors, ceilings and adjoining walls without reloading textures.
+    pub fn refresh_geometry(&mut self, device: &wgpu::Device, level: &Level) {
+        let mesh = LevelMesh::build_textured(level, &self.material_layer);
+        (self.vbuf, self.ibuf) = Self::geometry_buffers(device, &mesh);
+        self.cell_ranges = mesh.cells.into_iter().map(|c| c.indices).collect();
+    }
+
     /// `output_format` is the format of the view passed to [`Renderer::render`] (swapchain or
     /// offscreen texture). sRGB, non-sRGB and `Rgba16Float` (extended-range, linear) all work.
     pub fn new(
@@ -781,19 +807,7 @@ impl Renderer {
             bgl: bloom_bgl,
         };
 
-        // Avoid zero-sized buffers for empty levels.
-        let verts: &[u8] = if mesh.vertices.is_empty() { &[0; 128] } else { bytemuck::cast_slice(&mesh.vertices) };
-        let idx: &[u8] = if mesh.indices.is_empty() { &[0; 16] } else { bytemuck::cast_slice(&mesh.indices) };
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("level vertices"),
-            contents: verts,
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("level indices"),
-            contents: idx,
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let (vbuf, ibuf) = Self::geometry_buffers(device, &mesh);
 
         Renderer {
             output_format,
@@ -812,6 +826,7 @@ impl Renderer {
             clip_data: Vec::new(),
             vbuf,
             ibuf,
+            material_layer,
             cell_ranges: mesh.cells.into_iter().map(|c| c.indices).collect(),
             lights: level.lights.iter().take(MAX_LIGHTS).cloned().collect(),
             light_data: Vec::new(),
