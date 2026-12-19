@@ -1,0 +1,620 @@
+//! Raw level records -> native `sl_map::Level`.
+//!
+//! Coordinates: the source has +Y pointing down the page; we negate Y so the result keeps the
+//! original handedness under the native "+Y forward" convention. Polygons come out
+//! counter-clockwise, with edge data permuted to match when a polygon has to be reversed.
+
+use crate::raw::{RawLevel, RawObject, RawPoly, RawSide, Tex, NONE, UNONE};
+use sl_map::{
+    Cell, Edge, Level, Light, LightAnim, LightAnimKind, Material, Medium, Platform, Spawn, Surface,
+    SurfaceMode, FORMAT_VERSION,
+};
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Leave doors closed at rest instead of open.
+    pub closed_doors: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Report {
+    /// Polygons that could not be converted: (source index, reason).
+    pub skipped: Vec<(usize, String)>,
+    /// Counts of anything odd that was repaired or approximated.
+    pub counts: BTreeMap<&'static str, usize>,
+    pub notes: Vec<String>,
+}
+
+impl Report {
+    fn bump(&mut self, key: &'static str) {
+        *self.counts.entry(key).or_insert(0) += 1;
+    }
+}
+
+// Static platform flag bits.
+const PF_INITIALLY_ACTIVE: u32 = 1 << 0;
+const PF_INITIALLY_EXTENDED: u32 = 1 << 1;
+const PF_FLOOR_TO_CEILING: u32 = 1 << 5;
+const PF_FROM_FLOOR: u32 = 1 << 6;
+const PF_FROM_CEILING: u32 = 1 << 7;
+const PF_NATIVE_HEIGHTS: u32 = 1 << 17;
+const PF_IS_DOOR: u32 = 1 << 26;
+
+const TICKS_PER_SECOND: i32 = 30;
+const POLY_IS_PLATFORM: i16 = 5;
+const OBJ_PLAYER: i16 = 3;
+
+const LANDSCAPE_XFERS: [i16; 2] = [9, 21];
+
+struct Materials {
+    list: Vec<Material>,
+    by_key: HashMap<String, u32>,
+}
+
+impl Materials {
+    fn get(&mut self, desc: u16) -> u32 {
+        let name = if desc == UNONE {
+            "tex_none".to_string()
+        } else {
+            format!("tex_c{}_b{}", (desc >> 8) & 31, desc & 255)
+        };
+        if let Some(&id) = self.by_key.get(&name) {
+            return id;
+        }
+        let id = self.list.len() as u32;
+        let color = if desc == UNONE { [0.35, 0.35, 0.35] } else { name_color(&name) };
+        self.list.push(Material { name: name.clone(), color, texture: None, emissive: [0.0; 3] });
+        self.by_key.insert(name, id);
+        id
+    }
+}
+
+/// Stable muted colour from a name (FNV-1a hash -> HSV).
+pub fn name_color(name: &str) -> [f32; 3] {
+    let mut h: u32 = 0x811c9dc5;
+    for b in name.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    let hue = (h & 0xffff) as f32 / 65536.0;
+    let sat = 0.20 + ((h >> 16) & 0xff) as f32 / 255.0 * 0.20;
+    let val = 0.45 + ((h >> 24) & 0xff) as f32 / 255.0 * 0.25;
+    let i = (hue * 6.0).floor();
+    let f = hue * 6.0 - i;
+    let p = val * (1.0 - sat);
+    let q = val * (1.0 - sat * f);
+    let t = val * (1.0 - sat * (1.0 - f));
+    match (i as i32) % 6 {
+        0 => [val, t, p],
+        1 => [q, val, p],
+        2 => [p, val, t],
+        3 => [p, q, val],
+        4 => [t, p, val],
+        _ => [val, p, q],
+    }
+}
+
+fn mode_for(xfer: i16) -> SurfaceMode {
+    if LANDSCAPE_XFERS.contains(&xfer) {
+        SurfaceMode::Sky
+    } else if matches!(xfer, 4..=6 | 15..=22) {
+        SurfaceMode::Animated
+    } else {
+        SurfaceMode::Normal
+    }
+}
+
+struct Ctx<'a> {
+    raw: &'a RawLevel,
+    mats: Materials,
+    rep: Report,
+}
+
+impl Ctx<'_> {
+    fn light(&mut self, idx: i16) -> Option<u32> {
+        if idx == NONE {
+            None
+        } else if (idx as usize) < self.raw.lights.len() && idx >= 0 {
+            Some(idx as u32)
+        } else {
+            self.rep.bump("light_index_out_of_range");
+            None
+        }
+    }
+
+    fn surface(&mut self, tex: u16, offset: [i16; 2], light: i16, xfer: i16) -> Surface {
+        Surface {
+            material: self.mats.get(tex),
+            offset: [offset[0] as i32, offset[1] as i32],
+            light: self.light(light),
+            mode: mode_for(xfer),
+        }
+    }
+
+    fn from_tex(&mut self, t: Tex, light: i16, xfer: i16) -> Surface {
+        self.surface(t.texture, [t.x0, t.y0], light, xfer)
+    }
+
+    /// Primary texture, falling back to the secondary if the primary is unset.
+    fn primary(&mut self, s: &RawSide) -> Surface {
+        if s.primary.texture == UNONE && s.secondary.texture != UNONE {
+            self.from_tex(s.secondary, s.secondary_light, s.secondary_xfer)
+        } else {
+            self.from_tex(s.primary, s.primary_light, s.primary_xfer)
+        }
+    }
+
+    fn secondary(&mut self, s: &RawSide) -> Surface {
+        if s.secondary.texture == UNONE {
+            self.primary(s)
+        } else {
+            self.from_tex(s.secondary, s.secondary_light, s.secondary_xfer)
+        }
+    }
+
+    fn none_surface(&mut self) -> Surface {
+        self.surface(UNONE, [0, 0], NONE, 0)
+    }
+}
+
+fn area2(pts: &[[i64; 2]]) -> i64 {
+    let n = pts.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum()
+}
+
+fn is_convex_ccw(pts: &[[i64; 2]]) -> bool {
+    let n = pts.len();
+    (0..n).all(|i| {
+        let (a, b, c) = (pts[i], pts[(i + 1) % n], pts[(i + 2) % n]);
+        (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]) >= 0
+    })
+}
+
+/// Default (flags, speed) for a platform type when the level has no record for it.
+fn default_platform(ptype: i16) -> (u32, i16) {
+    let door = PF_FLOOR_TO_CEILING | PF_INITIALLY_EXTENDED | PF_IS_DOOR;
+    let lift = PF_INITIALLY_ACTIVE | PF_INITIALLY_EXTENDED | PF_FROM_FLOOR;
+    match ptype {
+        0 | 6 => (door | PF_FROM_CEILING, 34),
+        1 | 2 => (door | PF_FROM_FLOOR | PF_FROM_CEILING, 17),
+        5 => (door | PF_FROM_CEILING, 17),
+        3 | 4 | 7 | 8 => (lift, 17),
+        _ => (door | PF_FROM_FLOOR | PF_FROM_CEILING, 17),
+    }
+}
+
+struct Poly {
+    /// Valid, convertible polygon.
+    ok: bool,
+    /// Reverse the vertex order to make it counter-clockwise.
+    reverse: bool,
+    cell: u32,
+}
+
+pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
+    let mut cx = Ctx {
+        raw,
+        mats: Materials { list: Vec::new(), by_key: HashMap::new() },
+        rep: Report::default(),
+    };
+    let np = raw.polys.len();
+
+    // Phase 1: validate each polygon's indices, winding and convexity.
+    let mut polys: Vec<Poly> = Vec::with_capacity(np);
+    for (pi, p) in raw.polys.iter().enumerate() {
+        let (ok, reverse) = match check_poly(raw, p) {
+            Ok(rev) => (true, rev),
+            Err(why) => {
+                cx.rep.skipped.push((pi, why));
+                (false, false)
+            }
+        };
+        polys.push(Poly { ok, reverse, cell: 0 });
+    }
+    let mut next = 0;
+    for p in polys.iter_mut().filter(|p| p.ok) {
+        p.cell = next;
+        next += 1;
+    }
+
+    // Edges are matched by endpoint pair; the stored line indexes are only trusted when they
+    // agree with the endpoints (a few shipped maps have polygons whose line lists are scrambled).
+    let mut pair_lines: HashMap<(i16, i16), usize> = HashMap::new();
+    for (li, l) in raw.lines.iter().enumerate() {
+        pair_lines.entry((l.ep[0].min(l.ep[1]), l.ep[0].max(l.ep[1]))).or_insert(li);
+    }
+    let mut pair_users: HashMap<(i16, i16), Vec<usize>> = HashMap::new();
+    let mut edge_line: Vec<[Option<usize>; 8]> = vec![[None; 8]; np];
+    for (pi, p) in raw.polys.iter().enumerate().filter(|(i, _)| polys[*i].ok) {
+        let n = p.nverts as usize;
+        for e in 0..n {
+            let (a, b) = (p.ep[e], p.ep[(e + 1) % n]);
+            let key = (a.min(b), a.max(b));
+            pair_users.entry(key).or_default().push(pi);
+            let stored = usize::try_from(p.lines[e]).ok().filter(|&li| {
+                raw.lines.get(li).is_some_and(|l| (l.ep[0].min(l.ep[1]), l.ep[0].max(l.ep[1])) == key)
+            });
+            edge_line[pi][e] = if stored.is_some() {
+                stored
+            } else {
+                cx.rep.bump("edge_line_index_disagrees_with_endpoints");
+                pair_lines.get(&key).copied()
+            };
+        }
+    }
+    let neighbor_of = |pi: usize, e: usize, cx: &mut Ctx| -> Option<usize> {
+        let p = &raw.polys[pi];
+        let n = p.nverts as usize;
+        let (a, b) = (p.ep[e], p.ep[(e + 1) % n]);
+        let others: Vec<usize> = pair_users[&(a.min(b), a.max(b))].iter().copied().filter(|&q| q != pi).collect();
+        match others.len() {
+            0 => None,
+            1 => Some(others[0]),
+            _ => {
+                cx.rep.bump("edge_shared_by_3_or_more");
+                None
+            }
+        }
+    };
+    let adjacent: Vec<Vec<usize>> = (0..np)
+        .map(|pi| {
+            if !polys[pi].ok {
+                return Vec::new();
+            }
+            let n = raw.polys[pi].nverts as usize;
+            let mut v = Vec::new();
+            for e in 0..n {
+                let (a, b) = (raw.polys[pi].ep[e], raw.polys[pi].ep[(e + 1) % n]);
+                v.extend(pair_users[&(a.min(b), a.max(b))].iter().copied().filter(|&q| q != pi));
+            }
+            v
+        })
+        .collect();
+
+    // Lights and media.
+    let lights: Vec<Light> = raw
+        .lights
+        .iter()
+        .map(|l| {
+            let anim = (l.anim != 0 && (l.rest - l.alt).abs() > 1e-3).then(|| LightAnim {
+                kind: match l.anim {
+                    1 => LightAnimKind::Smooth,
+                    2 => LightAnimKind::Blink,
+                    _ => LightAnimKind::Flicker,
+                },
+                alt_intensity: l.alt,
+                period: l.period_ticks.max(3) as f32 / TICKS_PER_SECOND as f32,
+                phase: 0.0,
+            });
+            Light { intensity: l.rest, color: [1.0; 3], anim }
+        })
+        .collect();
+    let media: Vec<Medium> = raw
+        .media
+        .iter()
+        .map(|m| {
+            let height = match raw.lights.get(m.light_index.max(0) as usize) {
+                Some(l) if m.light_index >= 0 => {
+                    (m.low as f32 + (m.high as f32 - m.low as f32) * l.rest).round() as i32
+                }
+                _ => m.height as i32,
+            };
+            let (kind, color) = match m.kind {
+                0 => ("water", [0.10, 0.25, 0.50]),
+                1 => ("lava", [0.80, 0.25, 0.05]),
+                2 => ("goo", [0.35, 0.50, 0.15]),
+                3 => ("sewage", [0.35, 0.30, 0.12]),
+                4 => ("jjaro", [0.30, 0.45, 0.50]),
+                _ => ("liquid", [0.30, 0.30, 0.40]),
+            };
+            Medium { kind: kind.to_string(), height, color, material: None }
+        })
+        .collect();
+
+    // Vertices actually used, compacted.
+    let mut vmap: HashMap<i16, u32> = HashMap::new();
+    let mut vertices: Vec<[i32; 2]> = Vec::new();
+    let mut vid = |ep: i16, vmap: &mut HashMap<i16, u32>| -> u32 {
+        *vmap.entry(ep).or_insert_with(|| {
+            let pt = raw.points[ep as usize];
+            vertices.push([pt[0] as i32, -(pt[1] as i32)]);
+            (vertices.len() - 1) as u32
+        })
+    };
+
+    // Phase 2: cells.
+    let mut cells: Vec<Cell> = Vec::with_capacity(next as usize);
+    for (pi, p) in raw.polys.iter().enumerate().filter(|(i, _)| polys[*i].ok) {
+        let n = p.nverts as usize;
+        let verts: Vec<u32> = (0..n).map(|i| vid(p.ep[i], &mut vmap)).collect();
+        let mut edges: Vec<Edge> = Vec::with_capacity(n);
+        for e in 0..n {
+            // The side facing this polygon: clockwise side if the edge runs with the line.
+            let side = edge_line[pi][e].and_then(|li| {
+                let line = &raw.lines[li];
+                let idx = if line.ep == [p.ep[e], p.ep[(e + 1) % n]] { line.cw_side } else { line.ccw_side };
+                usize::try_from(idx).ok().and_then(|i| raw.sides.get(i)).copied()
+            });
+            if side.is_none() {
+                cx.rep.bump("edges_without_side");
+            }
+            let nb = neighbor_of(pi, e, &mut cx).map(|q| polys[q].cell);
+            let mut edge = Edge::default();
+            match (nb, side) {
+                (None, Some(s)) => edge.wall = Some(cx.primary(&s)),
+                (None, None) => edge.wall = Some(cx.none_surface()),
+                (Some(c), s) => {
+                    edge.neighbor = Some(c);
+                    match s {
+                        Some(s) => {
+                            edge.upper = Some(if s.stype == 2 { cx.secondary(&s) } else { cx.primary(&s) });
+                            edge.lower = Some(match s.stype {
+                                2 => cx.primary(&s),
+                                4 => cx.secondary(&s),
+                                _ => cx.primary(&s),
+                            });
+                            if s.transparent.texture != UNONE {
+                                edge.wall = Some(cx.from_tex(s.transparent, s.transparent_light, s.transparent_xfer));
+                            }
+                        }
+                        None => {
+                            edge.upper = Some(cx.none_surface());
+                            edge.lower = Some(cx.none_surface());
+                        }
+                    }
+                }
+            }
+            edges.push(edge);
+        }
+
+        // Heights and platform.
+        let (mut floor_h, mut ceil_h) = (p.floor_h as i32, p.ceil_h as i32);
+        let mut platform = None;
+        if p.ptype == POLY_IS_PLATFORM {
+            match platform_for(&mut cx, pi, p, &adjacent[pi], opts) {
+                Some((f, c, plat)) => {
+                    floor_h = f;
+                    ceil_h = c;
+                    platform = Some(plat);
+                }
+                None => cx.rep.bump("platform_that_does_not_move"),
+            }
+        }
+        if ceil_h <= floor_h {
+            cx.rep.bump("cell_with_no_headroom_fixed");
+            cx.rep.notes.push(format!(
+                "polygon {pi} has ceiling {ceil_h} <= floor {floor_h} (type {}, platform: {}); ceiling raised by 1",
+                p.ptype,
+                platform.is_some()
+            ));
+            ceil_h = floor_h + 1;
+        }
+
+        let medium = (p.media_index >= 0 && (p.media_index as usize) < media.len()).then_some(p.media_index as u32);
+        if p.media_index >= 0 && medium.is_none() {
+            cx.rep.bump("media_index_out_of_range");
+        }
+        let floor = cx.surface(p.floor_tex, p.floor_origin, p.floor_light, p.floor_xfer);
+        let ceiling = cx.surface(p.ceil_tex, p.ceil_origin, p.ceil_light, p.ceil_xfer);
+        let mut verts = verts;
+        if polys[pi].reverse {
+            cx.rep.bump("polygons_reversed_to_ccw");
+            // Edge k of the reversed polygon runs v[n-1-k] -> v[n-2-k], the old edge n-2-k.
+            verts.reverse();
+            edges = (0..n).map(|k| edges[(2 * n - 2 - k) % n].clone()).collect();
+        }
+        let mut tags = Vec::new();
+        if platform.as_ref().is_some_and(|p| p.is_door) {
+            tags.push("door".to_string());
+        }
+        cells.push(Cell { verts, edges, floor_h, ceil_h, floor, ceiling, medium, platform, tags });
+    }
+
+    // Spawn.
+    let mut level = Level {
+        version: FORMAT_VERSION,
+        name: if raw.name.is_empty() { "imported".to_string() } else { raw.name.clone() },
+        vertices,
+        cells,
+        materials: Vec::new(),
+        lights,
+        media,
+        spawns: Vec::new(),
+    };
+    if let Some(sp) = make_spawn(&mut cx, &level, &polys) {
+        level.spawns.push(sp);
+    }
+    level.materials = std::mem::take(&mut cx.mats.list);
+
+    (level, cx.rep)
+}
+
+fn check_poly(raw: &RawLevel, p: &RawPoly) -> Result<bool, String> {
+    let n = p.nverts as usize;
+    if !(3..=8).contains(&n) {
+        return Err(format!("{n} vertices (need 3..=8)"));
+    }
+    let mut pts = Vec::with_capacity(n);
+    for i in 0..n {
+        let ep = p.ep[i];
+        let pt = raw
+            .points
+            .get(usize::try_from(ep).map_err(|_| "negative endpoint index".to_string())?)
+            .ok_or("endpoint index out of range")?;
+        pts.push([pt[0] as i64, -(pt[1] as i64)]);
+    }
+    let mut seen = p.ep[..n].to_vec();
+    seen.sort_unstable();
+    seen.dedup();
+    if seen.len() != n {
+        return Err("repeated endpoint".into());
+    }
+    let a = area2(&pts);
+    if a == 0 {
+        return Err("zero area".into());
+    }
+    let reverse = a < 0;
+    if reverse {
+        pts.reverse();
+    }
+    if !is_convex_ccw(&pts) {
+        return Err("not convex".into());
+    }
+    Ok(reverse)
+}
+
+/// Rest floor/ceiling plus the moving-part description for a platform polygon.
+fn platform_for(cx: &mut Ctx, pi: usize, p: &RawPoly, adj: &[usize], opts: &Options) -> Option<(i32, i32, Platform)> {
+    let raw = cx.raw;
+    let rec = raw.plats.iter().find(|r| r.polygon as usize == pi && r.polygon >= 0);
+    let (flags, speed, user_min, user_max, ptype) = match rec {
+        Some(r) => (r.flags, r.speed, r.min_height, r.max_height, r.ptype),
+        None => {
+            cx.rep.bump("platform_without_record_defaulted");
+            let (f, s) = default_platform(1);
+            (f, s, NONE, NONE, 1)
+        }
+    };
+    let mut flags = flags;
+    if raw.data_version == 0 && matches!(ptype, 0 | 3) {
+        flags |= PF_IS_DOOR;
+    }
+    let (fh, ch) = (p.floor_h as i32, p.ceil_h as i32);
+
+    // Heights of adjacent polygons, via shared lines.
+    let (mut lo_f, mut hi_f, mut lo_c, mut hi_c) = (fh, fh, ch, ch);
+    for &qi in adj {
+        let q = &raw.polys[qi];
+        lo_f = lo_f.min(q.floor_h as i32);
+        hi_f = hi_f.max(q.floor_h as i32);
+        lo_c = lo_c.min(q.ceil_h as i32);
+        hi_c = hi_c.max(q.ceil_h as i32);
+    }
+    if flags & PF_FLOOR_TO_CEILING != 0 {
+        hi_f = hi_f.max(ch);
+        lo_c = lo_c.min(fh);
+    }
+    let from_floor = flags & PF_FROM_FLOOR != 0;
+    let from_ceil = flags & PF_FROM_CEILING != 0;
+    let user = |v: i16, d: i32| if v == NONE { d } else { v as i32 };
+
+    // (min_floor, max_floor, min_ceil, max_ceil)
+    let (min_f, max_f, min_c, max_c);
+    if from_floor && from_ceil {
+        min_f = user(user_min, lo_f);
+        max_c = user(user_max, hi_c);
+        max_f = (min_f + max_c) / 2;
+        min_c = max_f;
+    } else if from_floor {
+        if flags & PF_NATIVE_HEIGHTS != 0 {
+            if fh < lo_f || flags & PF_FLOOR_TO_CEILING != 0 {
+                lo_f = fh;
+            } else {
+                hi_f = fh;
+            }
+        }
+        min_f = user(user_min, lo_f);
+        max_f = user(user_max, hi_f);
+        min_c = ch;
+        max_c = ch;
+    } else if from_ceil {
+        if flags & PF_NATIVE_HEIGHTS != 0 {
+            if ch > hi_c || flags & PF_FLOOR_TO_CEILING != 0 {
+                hi_c = ch;
+            } else {
+                lo_c = ch;
+            }
+        }
+        min_c = user(user_min, lo_c);
+        max_c = user(user_max, hi_c);
+        min_f = fh;
+        max_f = fh;
+    } else {
+        return None;
+    }
+
+    let extended = flags & PF_INITIALLY_EXTENDED != 0;
+    let is_door = flags & PF_IS_DOOR != 0;
+    // "Extended" is closed for doors; for lifts it is the raised floor.
+    let ext = (if from_floor { max_f } else { fh }, if from_ceil { min_c } else { ch });
+    let con = (if from_floor { min_f } else { fh }, if from_ceil { max_c } else { ch });
+    let (mut rest, mut other) = if is_door && !opts.closed_doors {
+        (con, ext)
+    } else if extended {
+        (ext, con)
+    } else {
+        (con, ext)
+    };
+    if rest.1 <= rest.0 && other.1 > other.0 && !is_door {
+        // A lift whose initial state fills the room: rest at the other end instead.
+        cx.rep.bump("platform_rest_swapped_for_headroom");
+        std::mem::swap(&mut rest, &mut other);
+    }
+    let plat = Platform {
+        floor_to: from_floor.then_some(other.0),
+        ceil_to: from_ceil.then_some(other.1),
+        speed: speed as i32 * TICKS_PER_SECOND,
+        is_door,
+    };
+    Some((rest.0, rest.1, plat))
+}
+
+fn inside(level: &Level, cell: usize, x: i64, y: i64) -> bool {
+    let c = &level.cells[cell];
+    let n = c.verts.len();
+    (0..n).all(|i| {
+        let a = level.vertices[c.verts[i] as usize];
+        let b = level.vertices[c.verts[(i + 1) % n] as usize];
+        (b[0] as i64 - a[0] as i64) * (y - a[1] as i64) - (b[1] as i64 - a[1] as i64) * (x - a[0] as i64) >= 0
+    })
+}
+
+fn make_spawn(cx: &mut Ctx, level: &Level, polys: &[Poly]) -> Option<Spawn> {
+    if level.cells.is_empty() {
+        return None;
+    }
+    let pick: Option<&RawObject> = cx.raw.objects.iter().find(|o| o.otype == OBJ_PLAYER);
+    let (x, y, yaw, hint) = match pick {
+        Some(o) => (
+            o.x as i64,
+            -(o.y as i64),
+            -(o.facing.rem_euclid(512) as f32) * std::f32::consts::TAU / 512.0,
+            (o.polygon >= 0 && (o.polygon as usize) < polys.len() && polys[o.polygon as usize].ok)
+                .then(|| polys[o.polygon as usize].cell as usize),
+        ),
+        None => {
+            cx.rep.notes.push("no player start found; spawning at the first cell's centre".into());
+            let c = &level.cells[0];
+            let (sx, sy) = c.verts.iter().fold((0i64, 0i64), |a, &v| {
+                (a.0 + level.vertices[v as usize][0] as i64, a.1 + level.vertices[v as usize][1] as i64)
+            });
+            let n = c.verts.len() as i64;
+            (sx / n, sy / n, 0.0, Some(0))
+        }
+    };
+    let cell = match hint.filter(|&c| inside(level, c, x, y)) {
+        Some(c) => c,
+        None => match (0..level.cells.len()).find(|&c| inside(level, c, x, y)) {
+            Some(c) => {
+                cx.rep.bump("spawn_cell_corrected");
+                c
+            }
+            None => {
+                cx.rep.bump("spawn_not_inside_any_cell");
+                hint.unwrap_or(0)
+            }
+        },
+    };
+    Some(Spawn { kind: "player".into(), cell: cell as u32, pos: [x as i32, y as i32, 0], yaw })
+}
+
+/// Verify the spawn sits inside its cell (used by the sanity check).
+pub fn spawn_inside(level: &Level, s: &Spawn) -> bool {
+    (s.cell as usize) < level.cells.len() && inside(level, s.cell as usize, s.pos[0] as i64, s.pos[1] as i64)
+}

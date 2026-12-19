@@ -1,0 +1,139 @@
+use sl_import::{check, import_level, list_levels, svg, Options, Report, WadFile};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage: sl-import <map file> --list\n\
+         \x20      sl-import <map file> --level N [--out file.json] [--svg file.svg] [--closed-doors]\n\
+         \x20      sl-import <map file> --all [--out dir] [--closed-doors]"
+    );
+    ExitCode::from(2)
+}
+
+fn slug(s: &str) -> String {
+    let t: String = s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+    t.trim_matches('_').to_string()
+}
+
+fn summarize(index: usize, level: &sl_map::Level, rep: &Report) -> bool {
+    let c = check::check(level);
+    println!(
+        "level {index} '{}': {} cells, {} vertices, {} materials, {} lights, {} media; {} portal edges, {} wall edges, {} platforms ({} doors)",
+        level.name, c.cells, level.vertices.len(), level.materials.len(), level.lights.len(), level.media.len(),
+        c.portal_edges, c.wall_edges, c.platforms, c.doors
+    );
+    println!(
+        "  floor heights {}..{}, ceiling heights {}..{} (map units); spawn inside its cell: {}",
+        c.floor_range.0, c.floor_range.1, c.ceil_range.0, c.ceil_range.1,
+        c.spawn_inside.map_or("n/a".to_string(), |b| b.to_string())
+    );
+    for (i, why) in rep.skipped.iter().take(10) {
+        println!("  SKIPPED polygon {i}: {why}");
+    }
+    if rep.skipped.len() > 10 {
+        println!("  ... and {} more skipped polygons", rep.skipped.len() - 10);
+    }
+    for (k, v) in &rep.counts {
+        println!("  note: {k}: {v}");
+    }
+    for n in &rep.notes {
+        println!("  note: {n}");
+    }
+    for p in &c.problems {
+        println!("  PROBLEM: {p}");
+    }
+    c.problems.is_empty() && rep.skipped.is_empty()
+}
+
+fn wad_is_empty(file: &WadFile, index: usize) -> bool {
+    sl_import::raw::summary(file, index).is_ok_and(|(_, polys)| polys == 0)
+}
+
+fn write_file(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn run() -> Result<bool, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(map) = args.first().filter(|a| !a.starts_with("--")) else { return Err("missing map file".into()) };
+    let (mut list, mut all, mut level_n) = (false, false, None);
+    let (mut out, mut svg_out) = (None, None);
+    let mut opts = Options::default();
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].clone();
+        let mut val = |what: &str| -> Result<String, String> {
+            i += 1;
+            args.get(i).cloned().ok_or(format!("{what} needs a value"))
+        };
+        match flag.as_str() {
+            "--list" => list = true,
+            "--all" => all = true,
+            "--closed-doors" => opts.closed_doors = true,
+            "--level" => level_n = Some(val("--level")?.parse::<usize>().map_err(|e| format!("--level: {e}"))?),
+            "--out" => out = Some(PathBuf::from(val("--out")?)),
+            "--svg" => svg_out = Some(PathBuf::from(val("--svg")?)),
+            other => return Err(format!("unknown argument {other}")),
+        }
+        i += 1;
+    }
+    let bytes = std::fs::read(map).map_err(|e| format!("{map}: {e}"))?;
+    let file = WadFile::parse(bytes).map_err(|e| format!("{map}: {e}"))?;
+
+    if list {
+        for l in list_levels(&file) {
+            println!("{:3}  {:3} polygons  {}", l.index, l.polygons, l.name);
+        }
+        return Ok(true);
+    }
+    let mut clean = true;
+    if all {
+        let dir = out.unwrap_or_else(|| PathBuf::from("import-cache").join(slug(&file.header.file_name)));
+        for index in 0..file.len() {
+            if wad_is_empty(&file, index) {
+                continue;
+            }
+            match import_level(&file, index, &opts) {
+                Ok((level, rep)) => {
+                    clean &= summarize(index, &level, &rep);
+                    write_file(&dir.join(format!("{index:03}_{}.json", slug(&level.name))), &level.to_json())?;
+                }
+                Err(e) => {
+                    println!("level {index}: FAILED: {e}");
+                    clean = false;
+                }
+            }
+        }
+        println!("wrote levels to {}", dir.display());
+    } else if let Some(n) = level_n {
+        let (level, rep) = import_level(&file, n, &opts).map_err(|e| format!("level {n}: {e}"))?;
+        let path = out.unwrap_or_else(|| PathBuf::from("import-cache").join(format!("{n:03}_{}.json", slug(&level.name))));
+        clean = summarize(n, &level, &rep);
+        write_file(&path, &level.to_json())?;
+        println!("wrote {}", path.display());
+        if let Some(sp) = svg_out {
+            write_file(&sp, &svg::to_svg(&level))?;
+            println!("wrote {}", sp.display());
+        }
+    } else {
+        return Err("need --list, --level N or --all".into());
+    }
+    Ok(clean)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            if e.starts_with("missing") || e.starts_with("unknown") || e.starts_with("need") {
+                return usage();
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
