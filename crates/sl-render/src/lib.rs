@@ -8,21 +8,25 @@
 //! everything with a depth buffer" wrong, so choosing that list is the caller's job. A cell
 //! may appear several times with different regions (seen through several portals).
 //!
-//! Shading goes to an Rgba16Float target and is tonemapped to the output view, so later lighting
-//! work has headroom.
+//! Shading goes to an Rgba16Float target (lighting model in `scene.wgsl`: authored per-surface
+//! light, banded, with ambient floor, headlight, distance recede and warm key; emissive above
+//! 1.0), is bloomed, and tonemapped to the output view: ACES for SDR, plus an EDR shoulder for
+//! extended-range `Rgba16Float` outputs.
 //!
 //! Nothing here blocks: no `poll(Wait)`, no buffer mapping. Readback lives with the caller.
 
 pub mod mesh;
+pub mod textures;
 
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use sl_map::{CellId, Level, UNITS};
+use sl_map::{CellId, Level, Light, LightAnimKind, UNITS};
 use wgpu::util::DeviceExt;
 
 pub use mesh::{LevelMesh, Vertex, map_to_world, world_to_map};
+pub use textures::LevelTextures;
 
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -137,6 +141,43 @@ impl Camera {
     }
 }
 
+/// Bloom presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BloomMode {
+    Off,
+    /// Classic soft glow.
+    Smooth,
+    /// Glow snapped to three flat levels (cel-style halos).
+    Banded,
+}
+
+impl BloomMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            BloomMode::Off => "off",
+            BloomMode::Smooth => "smooth",
+            BloomMode::Banded => "bands",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<BloomMode> {
+        match s {
+            "off" => Some(BloomMode::Off),
+            "smooth" => Some(BloomMode::Smooth),
+            "bands" | "banded" => Some(BloomMode::Banded),
+            _ => None,
+        }
+    }
+
+    pub fn next(self) -> BloomMode {
+        match self {
+            BloomMode::Off => BloomMode::Smooth,
+            BloomMode::Smooth => BloomMode::Banded,
+            BloomMode::Banded => BloomMode::Off,
+        }
+    }
+}
+
 /// Look parameters that are not part of the camera.
 #[derive(Debug, Clone, Copy)]
 pub struct Look {
@@ -145,13 +186,108 @@ pub struct Look {
     pub haze_density: f32,
     pub exposure: f32,
     pub clear: [f32; 3],
+    /// Light bands: 0 = smooth, otherwise the number of steps between black and full light.
+    pub bands: u32,
+    /// Light floor after banding so intensity 0 is not pure black.
+    pub ambient: f32,
+    /// Camera-centred fill light ("miner's light") so dark areas show stepped falloff.
+    pub headlight: f32,
+    /// World units at which the headlight reaches zero.
+    pub headlight_range: f32,
+    /// Distance-based desaturation and dimming of architecture.
+    pub recede: bool,
+    /// World units over which architecture recedes fully.
+    pub recede_distance: f32,
+    /// Warm key tint on bright surfaces (linear RGB multiplier) and how much of it to apply.
+    pub warm_key: [f32; 3],
+    pub warm_strength: f32,
+    pub textures: bool,
+    pub bloom: BloomMode,
+    pub bloom_strength: f32,
+    /// Bloom starts at this HDR value (max channel), with a soft knee.
+    pub bloom_threshold: f32,
+    /// Seconds, drives light animation and animated surfaces.
+    pub time: f32,
+    /// Display headroom over SDR white for extended-range outputs (ignored for SDR formats).
+    pub hdr_headroom: f32,
 }
 
 impl Default for Look {
     fn default() -> Self {
-        Look { haze_color: [0.035, 0.04, 0.05], haze_density: 0.04, exposure: 1.0, clear: [0.01, 0.01, 0.015] }
+        Look {
+            haze_color: [0.03, 0.035, 0.045],
+            haze_density: 0.03,
+            exposure: 1.0,
+            clear: [0.01, 0.01, 0.015],
+            bands: 4,
+            ambient: 0.03,
+            headlight: 0.75,
+            headlight_range: 10.0,
+            recede: true,
+            recede_distance: 28.0,
+            warm_key: [1.12, 0.96, 0.72],
+            warm_strength: 0.6,
+            textures: true,
+            bloom: BloomMode::Smooth,
+            bloom_strength: 0.9,
+            bloom_threshold: 1.0,
+            time: 0.0,
+            hdr_headroom: 1.0,
+        }
     }
 }
+
+/// CPU mirror of the shader's light banding (`band` in scene.wgsl): `x` quantized to `n` steps
+/// evenly spaced in sqrt space, rounding to nearest, with a smoothed step `w` band units wide.
+/// Above the top band level `((n-1)/n)^2` the input passes through, so only the dark range steps.
+/// `n == 0` returns `x` unchanged.
+pub fn band(x: f32, n: u32, w: f32) -> f32 {
+    if n == 0 {
+        return x;
+    }
+    let n = n as f32;
+    let cap = ((n - 1.0) / n).powi(2);
+    let k = x.clamp(0.0, cap).sqrt() * n + 0.5;
+    let i = k.floor();
+    let e = w.clamp(1e-3, 0.5);
+    let t = ((k - i - (1.0 - e)) / e).clamp(0.0, 1.0);
+    let q = (i + t * t * (3.0 - 2.0 * t)) / n;
+    q * q + (x - cap).max(0.0)
+}
+
+/// Animated intensity of `light` at `time` seconds.
+pub fn light_intensity(light: &Light, time: f32) -> f32 {
+    let Some(a) = &light.anim else { return light.intensity };
+    let period = a.period.max(1e-3);
+    let ph = time / period + a.phase;
+    let t = match a.kind {
+        // 0 at intensity, 1 at alt_intensity.
+        LightAnimKind::Smooth => 0.5 - 0.5 * (ph * std::f32::consts::TAU).cos(),
+        LightAnimKind::Blink => {
+            if ph.rem_euclid(1.0) < 0.5 {
+                0.0
+            } else {
+                1.0
+            }
+        }
+        LightAnimKind::Flicker => {
+            // Eight random steps per period; mostly on, with dips toward alt_intensity.
+            let step = (ph * 8.0).floor() as i64 as u64;
+            let mut h = step.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (a.phase.to_bits() as u64);
+            h ^= h >> 29;
+            h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h ^= h >> 32;
+            let r = (h & 0xFFFF) as f32 / 65535.0;
+            if r < 0.35 { 1.0 - r / 0.35 * 0.4 } else { 0.0 }
+        }
+    };
+    light.intensity + (a.alt_intensity - light.intensity) * t
+}
+
+/// Most lights the shader indexes (one vec4 each, a 16 KiB uniform). Surfaces naming a light
+/// beyond this get full intensity.
+pub const MAX_LIGHTS: usize = 1024;
+const BLOOM_MAX_MIPS: u32 = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -159,6 +295,9 @@ struct Globals {
     view_proj: [[f32; 4]; 4],
     cam_pos: [f32; 4],
     haze: [f32; 4],
+    look0: [f32; 4],
+    look1: [f32; 4],
+    warm: [f32; 4],
 }
 
 #[repr(C)]
@@ -166,7 +305,10 @@ struct Globals {
 struct TonemapParams {
     exposure: f32,
     encode_srgb: f32,
-    _pad: [f32; 2],
+    bloom_mode: f32,
+    bloom_strength: f32,
+    headroom: f32,
+    _pad: [f32; 3],
 }
 
 struct Targets {
@@ -174,6 +316,20 @@ struct Targets {
     hdr_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     tonemap_bg: wgpu::BindGroup,
+    /// Bloom mip views (half resolution down), and a bind group sampling each as a source.
+    bloom_views: Vec<wgpu::TextureView>,
+    bloom_src_bgs: Vec<wgpu::BindGroup>,
+    /// Bind group sampling the HDR target, for the prefilter pass.
+    hdr_src_bg: wgpu::BindGroup,
+}
+
+struct Bloom {
+    bgl: wgpu::BindGroupLayout,
+    params: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    prefilter: wgpu::RenderPipeline,
+    down: wgpu::RenderPipeline,
+    up: wgpu::RenderPipeline,
 }
 
 pub struct Renderer {
@@ -182,6 +338,7 @@ pub struct Renderer {
     tonemap_pipeline: wgpu::RenderPipeline,
     tonemap_bgl: wgpu::BindGroupLayout,
     globals_buf: wgpu::Buffer,
+    lights_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     tonemap_buf: wgpu::Buffer,
     clip_bgl: wgpu::BindGroupLayout,
@@ -191,55 +348,163 @@ pub struct Renderer {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     cell_ranges: Vec<Range<u32>>,
+    lights: Vec<Light>,
+    light_data: Vec<[f32; 4]>,
+    bloom: Bloom,
+    texture_layers: (u32, u32),
     targets: Option<Targets>,
     pub look: Look,
 }
 
+fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+        count: None,
+    }
+}
+
+fn texture_entry(binding: u32, filterable: bool, dim: wgpu::TextureViewDimension) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension: dim,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fullscreen_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    fs: &str,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState { module, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Upload `textures` as one 2D array with full mip chains. Returns the texture, the layer each
+/// material uses (layers past the device limit fall back to flat colour), and (layers, size).
+fn upload_textures(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    textures: &LevelTextures,
+) -> (wgpu::Texture, Vec<Option<u32>>, (u32, u32)) {
+    let limits = device.limits();
+    let max_layers = limits.max_texture_array_layers.min(mesh::NO_LAYER);
+    let layers = (textures.images.len() as u32).min(max_layers);
+    let size = if layers == 0 { 1 } else { textures.layer_size(limits.max_texture_dimension_2d) };
+    let mips = 32 - size.leading_zeros();
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("material textures"),
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: layers.max(1) },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+    });
+    let upload = |layer: u32, levels: &[Vec<u8>]| {
+        for (m, data) in levels.iter().enumerate() {
+            let s = (size >> m).max(1);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: m as u32,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * s), rows_per_image: Some(s) },
+                wgpu::Extent3d { width: s, height: s, depth_or_array_layers: 1 },
+            );
+        }
+    };
+    if layers == 0 {
+        upload(0, &[vec![255, 255, 255, 255]]);
+    }
+    for (l, img) in textures.images.iter().take(layers as usize).enumerate() {
+        upload(l as u32, &textures::mip_chain(img, size));
+    }
+    let material_layer = textures.material_layer.iter().map(|l| l.filter(|&l| l < layers)).collect();
+    (tex, material_layer, (layers, size))
+}
+
 impl Renderer {
     /// `output_format` is the format of the view passed to [`Renderer::render`] (swapchain or
-    /// offscreen texture). sRGB and non-sRGB formats both work.
-    pub fn new(device: &wgpu::Device, level: &Level, output_format: wgpu::TextureFormat) -> Renderer {
-        let mesh = LevelMesh::build(level);
+    /// offscreen texture). sRGB, non-sRGB and `Rgba16Float` (extended-range, linear) all work.
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        level: &Level,
+        textures: &LevelTextures,
+        output_format: wgpu::TextureFormat,
+    ) -> Renderer {
+        let (tex, material_layer, texture_layers) = upload_textures(device, queue, textures);
+        let mesh = LevelMesh::build_textured(level, &material_layer);
 
         let scene_shader = device.create_shader_module(wgpu::include_wgsl!("scene.wgsl"));
         let tonemap_shader = device.create_shader_module(wgpu::include_wgsl!("tonemap.wgsl"));
+        let bloom_shader = device.create_shader_module(wgpu::include_wgsl!("bloom.wgsl"));
 
         let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                uniform_entry(1, wgpu::ShaderStages::FRAGMENT),
+                texture_entry(2, true, wgpu::TextureViewDimension::D2Array),
+                sampler_entry(3),
+            ],
         });
         let tonemap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tonemap"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                texture_entry(0, false, wgpu::TextureViewDimension::D2),
+                uniform_entry(1, wgpu::ShaderStages::FRAGMENT),
+                texture_entry(2, true, wgpu::TextureViewDimension::D2),
+                sampler_entry(3),
+            ],
+        });
+        let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bloom"),
+            entries: &[
+                texture_entry(0, true, wgpu::TextureViewDimension::D2),
+                sampler_entry(1),
+                uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
             ],
         });
 
@@ -249,10 +514,36 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lights"),
+            size: (MAX_LIGHTS * 16) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("material"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 16,
+            ..Default::default()
+        });
+        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout: &globals_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: lights_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&tex_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&material_sampler) },
+            ],
         });
         let tonemap_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tonemap params"),
@@ -286,8 +577,16 @@ impl Renderer {
             bind_group_layouts: &[Some(&tonemap_bgl)],
             immediate_size: 0,
         });
+        let bloom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bloom"),
+            bind_group_layouts: &[Some(&bloom_bgl)],
+            immediate_size: 0,
+        });
 
-        let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Uint32];
+        let attrs = wgpu::vertex_attr_array![
+            0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x3,
+            4 => Float32x3, 5 => Uint32, 6 => Uint32, 7 => Uint32
+        ];
         let scene_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("scene"),
             layout: Some(&scene_layout),
@@ -319,43 +618,38 @@ impl Renderer {
                 module: &scene_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
             cache: None,
         });
-        let tonemap_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("tonemap"),
-            layout: Some(&tonemap_layout),
-            vertex: wgpu::VertexState {
-                module: &tonemap_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &tonemap_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: output_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+        let tonemap_pipeline =
+            fullscreen_pipeline(device, "tonemap", &tonemap_layout, &tonemap_shader, "fs_main", output_format, None);
+        let additive = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent::REPLACE,
+        };
+        let bloom = Bloom {
+            prefilter: fullscreen_pipeline(device, "bloom prefilter", &bloom_layout, &bloom_shader, "fs_prefilter", HDR_FORMAT, None),
+            down: fullscreen_pipeline(device, "bloom down", &bloom_layout, &bloom_shader, "fs_down", HDR_FORMAT, None),
+            up: fullscreen_pipeline(device, "bloom up", &bloom_layout, &bloom_shader, "fs_up", HDR_FORMAT, Some(additive)),
+            params: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bloom params"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             }),
-            multiview_mask: None,
-            cache: None,
-        });
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("bloom"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
+            bgl: bloom_bgl,
+        };
 
         // Avoid zero-sized buffers for empty levels.
-        let verts: &[u8] = if mesh.vertices.is_empty() { &[0; 64] } else { bytemuck::cast_slice(&mesh.vertices) };
+        let verts: &[u8] = if mesh.vertices.is_empty() { &[0; 128] } else { bytemuck::cast_slice(&mesh.vertices) };
         let idx: &[u8] = if mesh.indices.is_empty() { &[0; 16] } else { bytemuck::cast_slice(&mesh.indices) };
         let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("level vertices"),
@@ -374,6 +668,7 @@ impl Renderer {
             tonemap_pipeline,
             tonemap_bgl,
             globals_buf,
+            lights_buf,
             globals_bg,
             tonemap_buf,
             clip_bgl,
@@ -383,6 +678,10 @@ impl Renderer {
             vbuf,
             ibuf,
             cell_ranges: mesh.cells.into_iter().map(|c| c.indices).collect(),
+            lights: level.lights.iter().take(MAX_LIGHTS).cloned().collect(),
+            light_data: Vec::new(),
+            bloom,
+            texture_layers,
             targets: None,
             look: Look::default(),
         }
@@ -414,11 +713,22 @@ impl Renderer {
         self.output_format
     }
 
+    /// Whether the output is extended-range (linear `Rgba16Float`, values above 1.0 shown
+    /// brighter than SDR white).
+    pub fn hdr_output(&self) -> bool {
+        self.output_format == wgpu::TextureFormat::Rgba16Float
+    }
+
     pub fn cell_count(&self) -> usize {
         self.cell_ranges.len()
     }
 
-    /// (Re)create the HDR and depth targets if the size changed. Called by `render` as needed.
+    /// (texture array layers, layer edge in texels).
+    pub fn texture_layers(&self) -> (u32, u32) {
+        self.texture_layers
+    }
+
+    /// (Re)create the HDR, depth and bloom targets if the size changed. Called by `render`.
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         let (width, height) = (width.max(1), height.max(1));
         if self.targets.as_ref().is_some_and(|t| t.size == (width, height)) {
@@ -440,26 +750,61 @@ impl Renderer {
                 })
                 .create_view(&Default::default())
         };
-        let hdr_view = mk(
-            "hdr",
-            HDR_FORMAT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
+        let hdr_view = mk("hdr", HDR_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
         let depth_view = mk("depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
+
+        let (bw, bh) = ((width / 2).max(1), (height / 2).max(1));
+        let mips = (31 - bw.min(bh).max(1).leading_zeros()).saturating_sub(2).clamp(1, BLOOM_MAX_MIPS);
+        let bloom_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bloom"),
+            size: wgpu::Extent3d { width: bw, height: bh, depth_or_array_layers: 1 },
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let bloom_views: Vec<wgpu::TextureView> = (0..mips)
+            .map(|m| {
+                bloom_tex.create_view(&wgpu::TextureViewDescriptor {
+                    base_mip_level: m,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let src_bg = |view: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bloom source"),
+                layout: &self.bloom.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.bloom.sampler) },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.bloom.params.as_entire_binding() },
+                ],
+            })
+        };
+        let bloom_src_bgs = bloom_views.iter().map(src_bg).collect();
+        let hdr_src_bg = src_bg(&hdr_view);
         let tonemap_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tonemap"),
             layout: &self.tonemap_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&hdr_view) },
                 wgpu::BindGroupEntry { binding: 1, resource: self.tonemap_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&bloom_views[0]) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.bloom.sampler) },
             ],
         });
-        self.targets = Some(Targets { size: (width, height), hdr_view, depth_view, tonemap_bg });
+        self.targets =
+            Some(Targets { size: (width, height), hdr_view, depth_view, tonemap_bg, bloom_views, bloom_src_bgs, hdr_src_bg });
     }
 
     /// Record the frame into `encoder`: draw `visible` cells (in order, each clipped to its
-    /// region) into the HDR target, then tonemap into `output` (which must have `output_format`
-    /// and the given size). Unknown cell ids are ignored. The caller submits.
+    /// region) into the HDR target, bloom it, then tonemap into `output` (which must have
+    /// `output_format` and the given size). Unknown cell ids are ignored. The caller submits.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -491,24 +836,46 @@ impl Renderer {
         if !self.clip_data.is_empty() {
             queue.write_buffer(&self.clip_buf, 0, bytemuck::cast_slice(&self.clip_data));
         }
+        let look = self.look;
+        self.light_data.clear();
+        self.light_data.extend(self.lights.iter().map(|l| {
+            let [r, g, b] = l.color;
+            [r, g, b, light_intensity(l, look.time)]
+        }));
+        if !self.light_data.is_empty() {
+            queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&self.light_data));
+        }
         let t = self.targets.as_ref().expect("targets created by resize");
         let aspect = t.size.0 as f32 / t.size.1 as f32;
 
+        let on = |b: bool| if b { 1.0 } else { 0.0 };
         let globals = Globals {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
-            cam_pos: [camera.pos.x, camera.pos.y, camera.pos.z, 0.0],
-            haze: [self.look.haze_color[0], self.look.haze_color[1], self.look.haze_color[2], self.look.haze_density],
+            cam_pos: [camera.pos.x, camera.pos.y, camera.pos.z, look.time],
+            haze: [look.haze_color[0], look.haze_color[1], look.haze_color[2], look.haze_density],
+            look0: [look.bands as f32, look.ambient, look.headlight, look.headlight_range],
+            look1: [look.recede_distance, on(look.recede), on(look.textures), self.lights.len() as f32],
+            warm: [look.warm_key[0], look.warm_key[1], look.warm_key[2], look.warm_strength],
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+        let mips = t.bloom_views.len();
         let params = TonemapParams {
-            exposure: self.look.exposure,
-            encode_srgb: if self.output_format.has_srgb_suffix() { 0.0 } else { 1.0 },
-            _pad: [0.0; 2],
+            exposure: look.exposure,
+            encode_srgb: on(!self.output_format.has_srgb_suffix() && !self.hdr_output()),
+            bloom_mode: match look.bloom {
+                BloomMode::Off => 0.0,
+                BloomMode::Smooth => 1.0,
+                BloomMode::Banded => 2.0,
+            },
+            bloom_strength: look.bloom_strength / mips as f32,
+            headroom: if self.hdr_output() { look.hdr_headroom.max(1.0) } else { 1.0 },
+            _pad: [0.0; 3],
         };
         queue.write_buffer(&self.tonemap_buf, 0, bytemuck::bytes_of(&params));
+        queue.write_buffer(&self.bloom.params, 0, bytemuck::cast_slice(&[look.bloom_threshold, 0.5, 0.0, 0.0]));
 
         {
-            let [r, g, b] = self.look.clear;
+            let [r, g, b] = look.clear;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -539,6 +906,39 @@ impl Renderer {
                 pass.draw_indexed(range, 0, 0..1);
             }
         }
+        if look.bloom != BloomMode::Off {
+            let fullscreen = |encoder: &mut wgpu::CommandEncoder,
+                              label: &str,
+                              pipeline: &wgpu::RenderPipeline,
+                              src: &wgpu::BindGroup,
+                              dst: &wgpu::TextureView,
+                              load: wgpu::LoadOp<wgpu::Color>| {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: dst,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, src, &[]);
+                pass.draw(0..3, 0..1);
+            };
+            let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+            fullscreen(encoder, "bloom prefilter", &self.bloom.prefilter, &t.hdr_src_bg, &t.bloom_views[0], clear);
+            for m in 1..mips {
+                fullscreen(encoder, "bloom down", &self.bloom.down, &t.bloom_src_bgs[m - 1], &t.bloom_views[m], clear);
+            }
+            for m in (0..mips.saturating_sub(1)).rev() {
+                fullscreen(encoder, "bloom up", &self.bloom.up, &t.bloom_src_bgs[m + 1], &t.bloom_views[m], wgpu::LoadOp::Load);
+            }
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tonemap"),
@@ -562,3 +962,31 @@ impl Renderer {
 
 /// Map units per world unit, re-exported for callers converting positions.
 pub const MAP_UNITS: i32 = UNITS;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Banding never makes a brighter input darker, keeps 0 and 1 fixed, and steps in the dark range.
+    #[test]
+    fn band_is_monotonic_and_stepped() {
+        for n in [4u32, 6] {
+            for w in [0.001f32, 0.1, 0.5] {
+                let mut prev = 0.0f32;
+                for k in 0..=4000 {
+                    let x = k as f32 / 4000.0 * 1.2;
+                    let y = band(x, n, w);
+                    assert!(y >= prev - 1e-6, "n={n} w={w}: band({x})={y} < {prev}");
+                    prev = y;
+                }
+                assert_eq!(band(0.0, n, w), 0.0);
+                assert!((band(1.0, n, w) - 1.0).abs() < 1e-5);
+            }
+            // Below the top band level the output takes only a few distinct values.
+            let cap = ((n - 1) as f32 / n as f32).powi(2);
+            let levels: std::collections::BTreeSet<u32> =
+                (0..=1000).map(|k| (band(k as f32 / 1000.0 * cap * 0.98, n, 0.001) * 1e4) as u32).collect();
+            assert!(levels.len() <= n as usize + 1 + 2 * n as usize, "{n} bands gave {} levels", levels.len());
+        }
+    }
+}

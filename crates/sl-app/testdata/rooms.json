@@ -117,18 +117,30 @@
     {
      "wall": {
       "material": 0,
-      "light": 0
+      "light": 0,
+      "offset": [
+       512,
+       0
+      ]
      }
     },
     {
      "neighbor": 1,
      "upper": {
       "material": 5,
-      "light": 0
+      "light": 0,
+      "offset": [
+       512,
+       256
+      ]
      },
      "lower": {
       "material": 5,
-      "light": 0
+      "light": 0,
+      "offset": [
+       0,
+       512
+      ]
      }
     },
     {
@@ -151,6 +163,10 @@
      },
      "lower": {
       "material": 5,
+      "light": 0
+     },
+     "wall": {
+      "material": 7,
       "light": 0
      }
     },
@@ -228,7 +244,7 @@
     "light": 1
    },
    "ceiling": {
-    "material": 2,
+    "material": 8,
     "light": 1
    }
   },
@@ -307,11 +323,15 @@
    "ceil_h": 5120,
    "floor": {
     "material": 3,
-    "light": 2
+    "light": 2,
+    "offset": [
+     512,
+     0
+    ]
    },
    "ceiling": {
-    "material": 4,
-    "light": 2
+    "material": 9,
+    "mode": "sky"
    }
   },
   {
@@ -330,6 +350,10 @@
      },
      "lower": {
       "material": 5,
+      "light": 3
+     },
+     "wall": {
+      "material": 7,
       "light": 3
      }
     },
@@ -481,7 +505,8 @@
     0.55,
     0.55,
     0.52
-   ]
+   ],
+   "texture": "textures/panel_grey.png"
   },
   {
    "name": "brick",
@@ -489,7 +514,8 @@
     0.6,
     0.28,
     0.2
-   ]
+   ],
+   "texture": "textures/does_not_exist.png"
   },
   {
    "name": "metal",
@@ -505,7 +531,8 @@
     0.45,
     0.4,
     0.33
-   ]
+   ],
+   "texture": "textures/panel_teal.png"
   },
   {
    "name": "ceiling",
@@ -513,7 +540,8 @@
     0.7,
     0.7,
     0.72
-   ]
+   ],
+   "texture": "textures/panel_grey.png"
   },
   {
    "name": "trim",
@@ -521,7 +549,8 @@
     0.85,
     0.7,
     0.2
-   ]
+   ],
+   "texture": "textures/panel_orange.png"
   },
   {
    "name": "moss",
@@ -529,6 +558,36 @@
     0.25,
     0.45,
     0.2
+   ]
+  },
+  {
+   "name": "grate",
+   "color": [
+    0.5,
+    0.5,
+    0.55
+   ],
+   "texture": "textures/grate.png"
+  },
+  {
+   "name": "lamp",
+   "color": [
+    1.0,
+    0.85,
+    0.5
+   ],
+   "emissive": [
+    4.0,
+    3.2,
+    1.6
+   ]
+  },
+  {
+   "name": "sky",
+   "color": [
+    0.35,
+    0.45,
+    0.6
    ]
   }
  ],
@@ -553,7 +612,12 @@
     1.0,
     0.5,
     0.4
-   ]
+   ],
+   "anim": {
+    "kind": "flicker",
+    "alt_intensity": 0.05,
+    "period": 2.0
+   }
   },
   {
    "intensity": 0.6
@@ -564,7 +628,12 @@
     0.8,
     1.0,
     0.8
-   ]
+   ],
+   "anim": {
+    "kind": "smooth",
+    "alt_intensity": 0.2,
+    "period": 4.0
+   }
   }
  ],
  "spawns": [

@@ -2,6 +2,13 @@
 //!
 //! cargo run -p sl-app -- <level.json> [--screenshot out.png] [--pos x,y,h --cell n --yaw r --pitch r]
 //!                                     [--size WxH] [--portal | --depth N | --all] [--bench N]
+//!                                     [--bands 4|6|off] [--bloom off|smooth|bands] [--desat on|off]
+//!                                     [--textures on|off] [--time s] [--sdr] [--frames N]
+//!
+//! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures); P prints
+//! the full argument list for the current view. `--time` sets the light-animation clock for
+//! screenshots. `--sdr` forces SDR output in the window (HDR is used when the surface offers
+//! extended-range output). `--frames N` closes the window after N frames.
 //!
 //! `--bench N` (with `--screenshot`) renders N extra frames, waiting for the GPU each time, and
 //! prints the average frame time.
@@ -17,7 +24,7 @@ mod screenshot;
 mod window;
 
 use sl_map::{CellId, Level, Severity, UNITS};
-use sl_render::DrawCell;
+use sl_render::{BloomMode, DrawCell, LevelTextures, Look};
 
 /// Eye height above the floor at spawn, map units.
 pub const EYE: f64 = UNITS as f64 * 0.6;
@@ -50,6 +57,42 @@ impl Pose {
             self.pos[0], self.pos[1], self.pos[2], self.cell, self.yaw, self.pitch
         )
     }
+}
+
+/// Look flags reproducing `look`, in the same syntax `parse_args` accepts.
+pub fn look_args(look: &Look) -> String {
+    let onoff = |b: bool| if b { "on" } else { "off" };
+    let bands = if look.bands == 0 { "off".to_string() } else { look.bands.to_string() };
+    format!(
+        "--bands {bands} --bloom {} --desat {} --textures {} --time {:.2}",
+        look.bloom.name(),
+        onoff(look.recede),
+        onoff(look.textures),
+        look.time
+    )
+}
+
+/// Next band setting for the B key: 4 -> 6 -> off -> 4.
+pub fn next_bands(b: u32) -> u32 {
+    match b {
+        4 => 6,
+        6 => 0,
+        _ => 4,
+    }
+}
+
+/// Load the level's textures relative to its file, reporting what was missing.
+fn load_textures(level: &Level, level_path: &str) -> LevelTextures {
+    let base = std::path::Path::new(level_path).parent().unwrap_or(std::path::Path::new("."));
+    let t = LevelTextures::load(level, base);
+    let named = level.materials.iter().filter(|m| m.texture.is_some()).count();
+    if named > 0 {
+        eprintln!("textures: {} loaded for {named} textured materials, {} missing", t.images.len(), t.missing.len());
+        for (p, e) in t.missing.iter().take(5) {
+            eprintln!("  missing {p}: {e}");
+        }
+    }
+    t
 }
 
 /// What to draw this frame for a `w`x`h` target.
@@ -87,12 +130,17 @@ struct Args {
     size: (u32, u32),
     vis: VisMode,
     bench: u32,
+    look: Look,
+    sdr: bool,
+    frames: u64,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: sl-app <level.json> [--screenshot out.png] [--pos x,y,h] [--cell n] [--yaw r] [--pitch r]\n\
-         \x20             [--size WxH] [--portal | --depth N | --all] [--bench N]"
+         \x20             [--size WxH] [--portal | --depth N | --all] [--bench N]\n\
+         \x20             [--bands 4|6|off] [--bloom off|smooth|bands] [--desat on|off] [--textures on|off]\n\
+         \x20             [--time s] [--sdr] [--frames N]"
     );
     std::process::exit(2)
 }
@@ -109,9 +157,19 @@ fn parse_args() -> Args {
         size: (1280, 720),
         vis: VisMode::Portal,
         bench: 0,
+        look: Look::default(),
+        sdr: false,
+        frames: 0,
     };
     fn num<T: std::str::FromStr>(s: Option<String>) -> T {
         s.and_then(|s| s.parse().ok()).unwrap_or_else(|| usage())
+    }
+    fn onoff(s: Option<String>) -> bool {
+        match s.as_deref() {
+            Some("on") => true,
+            Some("off") => false,
+            _ => usage(),
+        }
     }
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -131,6 +189,20 @@ fn parse_args() -> Args {
             "--all" => a.vis = VisMode::All,
             "--portal" => a.vis = VisMode::Portal,
             "--bench" => a.bench = num(it.next()),
+            "--bands" => {
+                a.look.bands = match it.next().as_deref() {
+                    Some("off") => 0,
+                    Some("4") => 4,
+                    Some("6") => 6,
+                    _ => usage(),
+                }
+            }
+            "--bloom" => a.look.bloom = it.next().as_deref().and_then(BloomMode::parse).unwrap_or_else(|| usage()),
+            "--desat" => a.look.recede = onoff(it.next()),
+            "--textures" => a.look.textures = onoff(it.next()),
+            "--time" => a.look.time = num(it.next()),
+            "--sdr" => a.sdr = true,
+            "--frames" => a.frames = num(it.next()),
             "--size" => {
                 let s = it.next().unwrap_or_else(|| usage());
                 let (w, h) = s.split_once('x').unwrap_or_else(|| usage());
@@ -220,9 +292,10 @@ fn main() {
         std::process::exit(1);
     }
 
+    let textures = load_textures(&level, &args.level_path);
     let result = match &args.screenshot {
-        Some(out) => screenshot::run(&level, pose, args.vis, args.size, out, args.bench),
-        None => window::run(level, pose, args.vis, args.size),
+        Some(out) => screenshot::run(&level, &textures, args.look, pose, args.vis, args.size, out, args.bench),
+        None => window::run(level, textures, window::Options { look: args.look, sdr: args.sdr, frames: args.frames }, pose, args.vis, args.size),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");

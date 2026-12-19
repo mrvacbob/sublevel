@@ -1,16 +1,27 @@
 //! Offscreen single-frame render to PNG (native only; blocks on readback).
 
 use sl_map::Level;
-use sl_render::Renderer;
+use sl_render::{LevelTextures, Look, Renderer};
 
 use crate::{Pose, VisMode, draw_list, gpu};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-pub fn run(level: &Level, pose: Pose, vis: VisMode, (w, h): (u32, u32), out: &str, bench: u32) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    level: &Level,
+    textures: &LevelTextures,
+    look: Look,
+    pose: Pose,
+    vis: VisMode,
+    (w, h): (u32, u32),
+    out: &str,
+    bench: u32,
+) -> Result<(), String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let g = pollster::block_on(gpu::init(instance, None))?;
-    let mut renderer = Renderer::new(&g.device, level, FORMAT);
+    let mut renderer = Renderer::new(&g.device, &g.queue, level, textures, FORMAT);
+    renderer.look = look;
 
     let target = g.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("screenshot"),
@@ -92,10 +103,12 @@ pub fn run(level: &Level, pose: Pose, vis: VisMode, (w, h): (u32, u32), out: &st
     distinct.sort_unstable();
     distinct.dedup();
     eprintln!(
-        "wrote {out} ({w}x{h}, cell {}, {vis:?}: {} draws of {} distinct cells, visibility {vis_ms:.2} ms)",
+        "wrote {out} ({w}x{h}, cell {}, {vis:?}: {} draws of {} distinct cells, visibility {vis_ms:.2} ms)\n  {} {}",
         pose.cell,
         cells.len(),
-        distinct.len()
+        distinct.len(),
+        pose.args(),
+        crate::look_args(&renderer.look)
     );
     Ok(())
 }
