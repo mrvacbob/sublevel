@@ -86,6 +86,9 @@ pub struct RawPlat {
     pub min_height: i16,
     pub flags: u32,
     pub polygon: i16,
+    /// Preprocessed maps store the computed extents: (min floor, max floor, min ceiling, max
+    /// ceiling) and the initial floor and ceiling heights.
+    pub extents: Option<[i16; 4]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -348,7 +351,22 @@ impl RawLevel {
             let flags = r.u32()?;
             let polygon = r.i16()?;
             r.skip(2 + 14)?;
-            lvl.plats.push(RawPlat { ptype, speed, max_height, min_height, flags, polygon });
+            lvl.plats.push(RawPlat { ptype, speed, max_height, min_height, flags, polygon, extents: None });
+        }
+        // Preprocessed (shipped) maps carry the 140-byte runtime records instead, with the
+        // extents already worked out. They take precedence over the static ones.
+        let (mut r, n) = records(&wad, b"PLAT", 140, "PLAT")?;
+        if n > 0 && lvl.plats.is_empty() {
+            for _ in 0..n {
+                let ptype = r.i16()?;
+                let flags = r.u32()?;
+                let speed = r.i16()?;
+                r.skip(2)?; // delay
+                let ext = [r.i16()?, r.i16()?, r.i16()?, r.i16()?];
+                let polygon = r.i16()?;
+                r.skip(140 - 2 - 4 - 2 - 2 - 8 - 2)?;
+                lvl.plats.push(RawPlat { ptype, speed, max_height: NONE, min_height: NONE, flags, polygon, extents: Some(ext) });
+            }
         }
 
         let (mut r, n) = records(&wad, b"OBJS", 16, "OBJS")?;

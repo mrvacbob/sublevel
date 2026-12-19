@@ -115,6 +115,9 @@ impl Level {
             if c.platform.is_none() && c.ceil_h <= c.floor_h {
                 push(Error, id, "ceiling must be above floor".into())
             }
+            if c.teleport.is_some_and(|t| t as usize >= self.cells.len()) {
+                push(Error, id, "invalid teleport destination".into())
+            }
             if c.medium.is_some_and(|m| m as usize >= self.media.len()) {
                 push(Error, id, "invalid medium".into())
             }
