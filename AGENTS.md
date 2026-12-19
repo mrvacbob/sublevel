@@ -37,5 +37,7 @@ End with: what works, what you looked at to check it, what's stubbed, any format
 ## Texture contract
 - `Material.texture` is a path relative to the level JSON's directory, e.g. `textures/tex_c17_b5.png` (sRGB PNG, may have alpha).
 - One texture repeat spans one world unit (1024 map units). Floors/ceilings: uv = (x, y) / 1024 + offset / 1024.
-  Walls: u runs along the edge from its first vertex, v runs downward from the top of that wall piece; then add offset / 1024.
+  Walls: u runs left to right as seen from inside the cell (from the edge's second vertex toward its first, since cells
+  wind counter-clockwise), v runs downward from the top of that wall piece; then add offset / 1024. Texture files are
+  stored upright and unmirrored, so lettering reads correctly both in an image viewer and in the world.
 - A missing or unreadable texture falls back to `Material.color`.
