@@ -59,19 +59,22 @@ fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-// Bloom luminance snapped to three flat levels with ~1px smoothed edges: cel-style halos.
+// Bloom luminance snapped to three flat levels with ~1px smoothed edges: cel-style halos. The
+// outer ring starts at about 0.21 so there is no wide, faint grey skirt.
 fn bloom_bands(l: f32) -> f32 {
     let w = max(fwidth(l), 1e-4);
-    let s1 = smoothstep(0.1 - w, 0.1 + w, l);
-    let s2 = smoothstep(0.25 - w, 0.25 + w, l);
-    let s3 = smoothstep(0.5 - w, 0.5 + w, l);
-    return 0.05 * s1 + 0.12 * s2 + 0.3 * s3;
+    let s1 = smoothstep(0.21 - w, 0.21 + w, l);
+    let s2 = smoothstep(0.42 - w, 0.42 + w, l);
+    let s3 = smoothstep(0.80 - w, 0.80 + w, l);
+    return 0.16 * s1 + 0.18 * s2 + 0.36 * s3;
 }
 
 @fragment
 fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     var c = textureLoad(hdr, vec2<i32>(i.pos.xy), 0).rgb;
-    let b = textureSampleLevel(bloom, samp, i.uv, 0.0).rgb * p.bloom_strength;
+    let b0 = textureSampleLevel(bloom, samp, i.uv, 0.0).rgb * p.bloom_strength;
+    // A little more saturated than the source, so halos keep the lamp's colour.
+    let b = max(mix(vec3<f32>(luma(b0)), b0, 1.25), vec3<f32>(0.0));
     let bl = luma(b);
     let banded = b * (bloom_bands(bl) / max(bl, 1e-4));
     if p.bloom_mode > 1.5 {

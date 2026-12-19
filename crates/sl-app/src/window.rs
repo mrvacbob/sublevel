@@ -4,8 +4,9 @@
 //! mouse (or quits if already released). Tab cycles portal / BFS / all-cells visibility (only
 //! portal is correct where cells overlap; the others are for debugging), [ and ] change the BFS
 //! depth, P prints `--screenshot` arguments for the current view (including the look flags).
-//! Look keys: B bands 4 / 6 / off, N bloom off / smooth / bands, G distance desaturation,
-//! T textures, H bright bands (stepped light above the normal range, into HDR headroom).
+//! Look keys: B bands 3..8 / off, N bloom off / smooth / bands, G distance desaturation,
+//! T textures, H bright bands (stepped light above the normal range, into HDR headroom),
+//! K shadow style (quiet, cool shadow bands), L glow masks.
 //!
 //! Output is HDR (Rgba16Float, extended linear sRGB, EDR on macOS) when the surface offers it,
 //! unless `--sdr`; the tonemap's shoulder follows the display's live EDR headroom.
@@ -211,7 +212,7 @@ impl App {
             };
             let l = &g.renderer.look;
             g.window.set_title(&format!(
-                "Sublevel - {} - cell {} - {:.2} ms - {} ({} draws) - pos {:.0},{:.0},{:.0} - bands {} bloom {} desat {} tex {}{}",
+                "Sublevel - {} - cell {} - {:.2} ms - {} ({} draws) - pos {:.0},{:.0},{:.0} - bands {} bloom {} desat {} tex {} shadow {} glow {}{}",
                 self.level.name,
                 self.pose.cell,
                 self.frame_ms,
@@ -224,6 +225,8 @@ impl App {
                 l.bloom.name(),
                 l.recede,
                 l.textures,
+                l.shadow_style,
+                l.glow,
                 if g.renderer.hdr_output() { format!(" - HDR x{:.1}", l.hdr_headroom) } else { String::new() }
             ));
         }
@@ -292,7 +295,13 @@ impl App {
                         let look = self.gfx.as_ref().map_or(self.opts.look, |g| g.renderer.look);
                         println!("{} {}", self.pose.args(), look_args(&look));
                     }
-                    KeyCode::KeyB | KeyCode::KeyN | KeyCode::KeyG | KeyCode::KeyT | KeyCode::KeyH => {
+                    KeyCode::KeyB
+                    | KeyCode::KeyN
+                    | KeyCode::KeyG
+                    | KeyCode::KeyT
+                    | KeyCode::KeyH
+                    | KeyCode::KeyK
+                    | KeyCode::KeyL => {
                         if let Some(g) = &mut self.gfx {
                             let l = &mut g.renderer.look;
                             match code {
@@ -300,6 +309,8 @@ impl App {
                                 KeyCode::KeyN => l.bloom = l.bloom.next(),
                                 KeyCode::KeyG => l.recede = !l.recede,
                                 KeyCode::KeyH => l.bright_bands = !l.bright_bands,
+                                KeyCode::KeyK => l.shadow_style = !l.shadow_style,
+                                KeyCode::KeyL => l.glow = !l.glow,
                                 _ => l.textures = !l.textures,
                             }
                             self.opts.look = Look { time: self.opts.look.time, ..*l };

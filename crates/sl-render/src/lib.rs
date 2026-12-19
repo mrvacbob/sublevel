@@ -9,8 +9,8 @@
 //! may appear several times with different regions (seen through several portals).
 //!
 //! Shading goes to an Rgba16Float target (lighting model in `scene.wgsl`: authored per-surface
-//! light, banded, with ambient floor, headlight, distance recede and warm key; emissive above
-//! 1.0), is bloomed, and tonemapped to the output view: ACES for SDR, plus an EDR shoulder for
+//! light with a fixed world-space key, banded, with ambient floor, headlight, shadow style, warm
+//! key and distance recede after banding; emissive and glow masks above 1.0), is bloomed, and tonemapped to the output view: ACES for SDR, plus an EDR shoulder for
 //! extended-range `Rgba16Float` outputs.
 //!
 //! Nothing here blocks: no `poll(Wait)`, no buffer mapping. Readback lives with the caller.
@@ -186,7 +186,8 @@ pub struct Look {
     pub haze_density: f32,
     pub exposure: f32,
     pub clear: [f32; 3],
-    /// Light bands: 0 = smooth, otherwise the number of steps between black and full light.
+    /// Light bands: 0 = smooth, otherwise the number of steps between black and full light
+    /// (3..=8 are useful).
     pub bands: u32,
     /// Light floor after banding so intensity 0 is not pure black.
     pub ambient: f32,
@@ -194,16 +195,33 @@ pub struct Look {
     pub headlight: f32,
     /// World units at which the headlight reaches zero.
     pub headlight_range: f32,
+    /// Exponent of the headlight's falloff toward `headlight_range`.
+    pub headlight_falloff: f32,
     /// Distance-based desaturation and dimming of architecture.
     pub recede: bool,
     /// World units over which architecture recedes fully.
     pub recede_distance: f32,
+    /// No desaturation closer than this (world units); it ramps up to `desat_amount` at
+    /// `recede_distance`.
+    pub desat_start: f32,
+    pub desat_amount: f32,
+    /// Lightest the distance dim gets (applied after banding, so it never makes arcs).
+    pub dim_floor: f32,
+    /// Shadow bands read through busy textures: darker bands quieten texture detail (mip bias,
+    /// contrast pulled toward the local midtone) and shift cool; lit bands take the warm key.
+    pub shadow_style: bool,
+    /// Glow masks (`Material.glow`): masked texels add emissive at `glow_gain` times their albedo.
+    pub glow: bool,
+    pub glow_gain: f32,
     /// Warm key tint on bright surfaces (linear RGB multiplier) and how much of it to apply.
     pub warm_key: [f32; 3],
     pub warm_strength: f32,
     pub textures: bool,
     pub bloom: BloomMode,
+    /// Bloom strength for `BloomMode::Smooth`.
     pub bloom_strength: f32,
+    /// Bloom strength for `BloomMode::Banded` (the flat rings need more to read).
+    pub bloom_strength_banded: f32,
     /// Bloom starts at this HDR value (max channel), with a soft knee.
     pub bloom_threshold: f32,
     /// Seconds, drives light animation and animated surfaces.
@@ -216,36 +234,47 @@ pub struct Look {
     pub bright_bands: bool,
     pub bright_threshold: f32,
     pub bright_top: f32,
+    /// Light colour multiplier on bright-band steps (slightly warm).
+    pub bright_tint: [f32; 3],
 }
 
 /// Number of steps above `Look::bright_threshold` when bright bands are on. Must match the
 /// shader's use of `look2.z`.
-pub const BRIGHT_STEPS: u32 = 3;
+pub const BRIGHT_STEPS: u32 = 2;
 
 impl Default for Look {
     fn default() -> Self {
         Look {
-            haze_color: [0.03, 0.035, 0.045],
-            haze_density: 0.03,
-            exposure: 1.0,
+            haze_color: [0.022, 0.028, 0.048],
+            haze_density: 0.022,
+            exposure: 1.15,
             clear: [0.01, 0.01, 0.015],
-            bands: 4,
-            ambient: 0.03,
-            headlight: 0.75,
-            headlight_range: 10.0,
+            bands: 5,
+            ambient: 0.06,
+            headlight: 0.65,
+            headlight_range: 14.0,
+            headlight_falloff: 1.35,
             recede: true,
-            recede_distance: 28.0,
+            recede_distance: 26.0,
+            desat_start: 4.0,
+            desat_amount: 0.62,
+            dim_floor: 0.65,
+            shadow_style: true,
+            glow: true,
+            glow_gain: 2.0,
             warm_key: [1.12, 0.96, 0.72],
             warm_strength: 0.6,
             textures: true,
             bloom: BloomMode::Smooth,
-            bloom_strength: 0.9,
-            bloom_threshold: 1.0,
+            bloom_strength: 0.65,
+            bloom_strength_banded: 1.5,
+            bloom_threshold: 0.95,
             time: 0.0,
             hdr_headroom: 1.0,
             bright_bands: false,
-            bright_threshold: 0.8,
-            bright_top: 2.5,
+            bright_threshold: 0.92,
+            bright_top: 1.55,
+            bright_tint: [1.15, 1.02, 0.82],
         }
     }
 }
@@ -312,6 +341,10 @@ struct Globals {
     look1: [f32; 4],
     warm: [f32; 4],
     look2: [f32; 4],
+    look3: [f32; 4],
+    look4: [f32; 4],
+    bright_tint: [f32; 4],
+    inv_view_proj: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -349,6 +382,9 @@ struct Bloom {
 pub struct Renderer {
     output_format: wgpu::TextureFormat,
     scene_pipeline: wgpu::RenderPipeline,
+    /// Fills pixels no cell covered with the level's sky (when it has a textured one).
+    backdrop_pipeline: wgpu::RenderPipeline,
+    sky_layer: Option<u32>,
     tonemap_pipeline: wgpu::RenderPipeline,
     tonemap_bgl: wgpu::BindGroupLayout,
     globals_buf: wgpu::Buffer,
@@ -478,6 +514,59 @@ fn upload_textures(
     (tex, material_layer, (layers, size))
 }
 
+/// Texture layer of the first textured sky surface in the level, for the backdrop.
+fn sky_material_layer(level: &Level, material_layer: &[Option<u32>]) -> Option<u32> {
+    level.cells.iter().find_map(|c| {
+        let edges = c.edges.iter().flat_map(|e| [e.wall.as_ref(), e.upper.as_ref(), e.lower.as_ref()]).flatten();
+        [&c.ceiling, &c.floor]
+            .into_iter()
+            .chain(edges)
+            .filter(|s| s.mode == sl_map::SurfaceMode::Sky)
+            .find_map(|s| material_layer.get(s.material as usize).copied().flatten())
+    })
+}
+
+/// Upload glow masks as an R8 array with the same layer layout and size as the albedo array.
+/// Layers without a mask stay zero (wgpu zero-initialises textures). With no masks at all it is
+/// a single 1x1 zero layer.
+fn upload_glow(device: &wgpu::Device, queue: &wgpu::Queue, textures: &LevelTextures, (layers, size): (u32, u32)) -> wgpu::Texture {
+    let any = textures.glow.iter().take(layers as usize).any(|g| g.is_some());
+    let (size, layers) = if any { (size, layers) } else { (1, 1) };
+    let mips = 32 - size.leading_zeros();
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("glow masks"),
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: layers.max(1) },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+    });
+    if !any {
+        return tex;
+    }
+    for (l, img) in textures.glow.iter().take(layers as usize).enumerate() {
+        let Some(img) = img else { continue };
+        for (m, data) in textures::mask_chain(img, size).iter().enumerate() {
+            let s = (size >> m).max(1);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: m as u32,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: l as u32 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(s), rows_per_image: Some(s) },
+                wgpu::Extent3d { width: s, height: s, depth_or_array_layers: 1 },
+            );
+        }
+    }
+    tex
+}
+
 impl Renderer {
     /// `output_format` is the format of the view passed to [`Renderer::render`] (swapchain or
     /// offscreen texture). sRGB, non-sRGB and `Rgba16Float` (extended-range, linear) all work.
@@ -489,6 +578,7 @@ impl Renderer {
         output_format: wgpu::TextureFormat,
     ) -> Renderer {
         let (tex, material_layer, texture_layers) = upload_textures(device, queue, textures);
+        let glow_tex = upload_glow(device, queue, textures, texture_layers);
         let mesh = LevelMesh::build_textured(level, &material_layer);
 
         let scene_shader = device.create_shader_module(wgpu::include_wgsl!("scene.wgsl"));
@@ -502,6 +592,7 @@ impl Renderer {
                 uniform_entry(1, wgpu::ShaderStages::FRAGMENT),
                 texture_entry(2, true, wgpu::TextureViewDimension::D2Array),
                 sampler_entry(3),
+                texture_entry(4, true, wgpu::TextureViewDimension::D2Array),
             ],
         });
         let tonemap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -549,6 +640,10 @@ impl Renderer {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
+        let glow_view = glow_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout: &globals_bgl,
@@ -557,6 +652,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: lights_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&tex_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&material_sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&glow_view) },
             ],
         });
         let tonemap_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -637,6 +733,29 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let backdrop_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky backdrop"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState { module: &scene_shader, entry_point: Some("vs_backdrop"), compilation_options: Default::default(), buffers: &[] },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &scene_shader,
+                entry_point: Some("fs_backdrop"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sky_layer = sky_material_layer(level, &material_layer);
         let tonemap_pipeline =
             fullscreen_pipeline(device, "tonemap", &tonemap_layout, &tonemap_shader, "fs_main", output_format, None);
         let additive = wgpu::BlendState {
@@ -679,6 +798,8 @@ impl Renderer {
         Renderer {
             output_format,
             scene_pipeline,
+            backdrop_pipeline,
+            sky_layer,
             tonemap_pipeline,
             tonemap_bgl,
             globals_buf,
@@ -863,14 +984,19 @@ impl Renderer {
         let aspect = t.size.0 as f32 / t.size.1 as f32;
 
         let on = |b: bool| if b { 1.0 } else { 0.0 };
+        let vp = camera.view_proj(aspect);
         let globals = Globals {
-            view_proj: camera.view_proj(aspect).to_cols_array_2d(),
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
             cam_pos: [camera.pos.x, camera.pos.y, camera.pos.z, look.time],
             haze: [look.haze_color[0], look.haze_color[1], look.haze_color[2], look.haze_density],
             look0: [look.bands as f32, look.ambient, look.headlight, look.headlight_range],
             look1: [look.recede_distance, on(look.recede), on(look.textures), self.lights.len() as f32],
             warm: [look.warm_key[0], look.warm_key[1], look.warm_key[2], look.warm_strength],
             look2: [on(look.bright_bands), look.bright_threshold, BRIGHT_STEPS as f32, look.bright_top],
+            look3: [look.headlight_falloff, on(look.shadow_style), on(look.glow && look.textures), look.glow_gain],
+            look4: [look.desat_amount, look.desat_start, look.dim_floor, 0.0],
+            bright_tint: [look.bright_tint[0], look.bright_tint[1], look.bright_tint[2], self.sky_layer.map_or(-1.0, |l| l as f32)],
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         let mips = t.bloom_views.len();
@@ -882,12 +1008,13 @@ impl Renderer {
                 BloomMode::Smooth => 1.0,
                 BloomMode::Banded => 2.0,
             },
-            bloom_strength: look.bloom_strength / mips as f32,
+            bloom_strength: if look.bloom == BloomMode::Banded { look.bloom_strength_banded } else { look.bloom_strength }
+                / mips as f32,
             headroom: if self.hdr_output() { look.hdr_headroom.max(1.0) } else { 1.0 },
             _pad: [0.0; 3],
         };
         queue.write_buffer(&self.tonemap_buf, 0, bytemuck::bytes_of(&params));
-        queue.write_buffer(&self.bloom.params, 0, bytemuck::cast_slice(&[look.bloom_threshold, 0.5, 0.0, 0.0]));
+        queue.write_buffer(&self.bloom.params, 0, bytemuck::cast_slice(&[look.bloom_threshold, 0.35, 0.0, 0.0]));
 
         {
             let [r, g, b] = look.clear;
@@ -919,6 +1046,12 @@ impl Renderer {
                 pass.set_bind_group(1, &self.clip_bg, &[offset]);
                 pass.set_scissor_rect(x, y, w, h);
                 pass.draw_indexed(range, 0, 0..1);
+            }
+            if self.sky_layer.is_some() && look.textures {
+                pass.set_pipeline(&self.backdrop_pipeline);
+                pass.set_bind_group(1, &self.clip_bg, &[0]);
+                pass.set_scissor_rect(0, 0, t.size.0, t.size.1);
+                pass.draw(0..3, 0..1);
             }
         }
         if look.bloom != BloomMode::Off {

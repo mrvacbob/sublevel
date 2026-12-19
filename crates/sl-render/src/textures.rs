@@ -23,6 +23,9 @@ pub struct Image {
 #[derive(Debug, Clone, Default)]
 pub struct LevelTextures {
     pub images: Vec<Image>,
+    /// Glow mask per image (same index as `images`), from the first material naming that
+    /// texture with a `glow` path. Single channel: max(r, g, b) times alpha.
+    pub glow: Vec<Option<Image>>,
     /// Indexed by material id; `None` means flat colour.
     pub material_layer: Vec<Option<u32>>,
     /// Paths that were named but could not be read or decoded, with the reason.
@@ -46,7 +49,21 @@ impl LevelTextures {
                 let path = base_dir.join(rel);
                 match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| decode_png(&b)) {
                     Ok(img) => {
+                        let glow = mat.glow.as_deref().and_then(|g| {
+                            match std::fs::read(base_dir.join(g)).map_err(|e| e.to_string()).and_then(|b| decode_png(&b)) {
+                                Ok(m) if m.width == img.width && m.height == img.height => Some(m),
+                                Ok(_) => {
+                                    out.missing.push((g.to_string(), "glow mask size differs from its texture".into()));
+                                    None
+                                }
+                                Err(e) => {
+                                    out.missing.push((g.to_string(), e));
+                                    None
+                                }
+                            }
+                        });
                         out.images.push(img);
+                        out.glow.push(glow);
                         Some(out.images.len() as u32 - 1)
                     }
                     Err(e) => {
@@ -151,6 +168,46 @@ pub fn mip_chain(img: &Image, size: u32) -> Vec<Vec<u8>> {
                 let at = |dx: u32, dy: u32| cur[((y + dy) * s + x + dx) as usize];
                 let (a, b, c, d) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
                 std::array::from_fn(|k| (a[k] + b[k] + c[k] + d[k]) * 0.25)
+            })
+            .collect();
+        levels.push(encode(&next));
+        cur = next;
+        s = n;
+    }
+    levels
+}
+
+/// Mip chain of a glow mask resampled to `size`x`size`, one byte per texel (max(r, g, b) times
+/// alpha), nearest upscaling and box-filtered mips like [`mip_chain`].
+pub fn mask_chain(img: &Image, size: u32) -> Vec<Vec<u8>> {
+    let texel = |x: u32, y: u32| -> f32 {
+        let p = &img.rgba[((y * img.width + x) * 4) as usize..][..4];
+        p[0].max(p[1]).max(p[2]) as f32 / 255.0 * p[3] as f32 / 255.0
+    };
+    let mut cur: Vec<f32> = Vec::with_capacity((size * size) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let (x0, x1) = span(x, size, img.width);
+            let (y0, y1) = span(y, size, img.height);
+            let mut acc = 0.0;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    acc += texel(sx, sy);
+                }
+            }
+            cur.push(acc / ((x1 - x0) * (y1 - y0)) as f32);
+        }
+    }
+    let encode = |v: &[f32]| v.iter().map(|&m| (m.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect::<Vec<u8>>();
+    let mut levels = vec![encode(&cur)];
+    let mut s = size;
+    while s > 1 {
+        let n = s / 2;
+        let next: Vec<f32> = (0..n * n)
+            .map(|i| {
+                let (x, y) = ((i % n) * 2, (i / n) * 2);
+                let at = |dx: u32, dy: u32| cur[((y + dy) * s + x + dx) as usize];
+                (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) * 0.25
             })
             .collect();
         levels.push(encode(&next));
