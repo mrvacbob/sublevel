@@ -3,11 +3,11 @@
 use sl_map::Level;
 use sl_render::Renderer;
 
-use crate::{Pose, VisMode, gpu, visible_cells};
+use crate::{Pose, VisMode, draw_list, gpu};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-pub fn run(level: &Level, pose: Pose, vis: VisMode, (w, h): (u32, u32), out: &str) -> Result<(), String> {
+pub fn run(level: &Level, pose: Pose, vis: VisMode, (w, h): (u32, u32), out: &str, bench: u32) -> Result<(), String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let g = pollster::block_on(gpu::init(instance, None))?;
     let mut renderer = Renderer::new(&g.device, level, FORMAT);
@@ -32,7 +32,21 @@ pub fn run(level: &Level, pose: Pose, vis: VisMode, (w, h): (u32, u32), out: &st
         mapped_at_creation: false,
     });
 
-    let cells = visible_cells(level, vis, pose.cell);
+    if bench > 0 {
+        let t0 = std::time::Instant::now();
+        for _ in 0..bench {
+            let cells = draw_list(level, vis, &pose, (w, h));
+            let mut enc = g.device.create_command_encoder(&Default::default());
+            renderer.render(&g.device, &g.queue, &mut enc, &view, (w, h), &pose.camera(), &cells);
+            g.queue.submit([enc.finish()]);
+            g.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("poll: {e}"))?;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / bench as f64;
+        eprintln!("bench: {ms:.3} ms/frame over {bench} frames ({w}x{h}, visibility + render + GPU wait)");
+    }
+    let t0 = std::time::Instant::now();
+    let cells = draw_list(level, vis, &pose, (w, h));
+    let vis_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut enc = g.device.create_command_encoder(&Default::default());
     renderer.render(&g.device, &g.queue, &mut enc, &view, (w, h), &pose.camera(), &cells);
     enc.copy_texture_to_buffer(
@@ -74,6 +88,14 @@ pub fn run(level: &Level, pose: Pose, vis: VisMode, (w, h): (u32, u32), out: &st
     enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
     let mut writer = enc.write_header().map_err(|e| e.to_string())?;
     writer.write_image_data(&pixels).map_err(|e| e.to_string())?;
-    eprintln!("wrote {out} ({w}x{h}, cell {}, {} cells drawn)", pose.cell, cells.len());
+    let mut distinct: Vec<_> = cells.iter().map(|d| d.cell).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    eprintln!(
+        "wrote {out} ({w}x{h}, cell {}, {vis:?}: {} draws of {} distinct cells, visibility {vis_ms:.2} ms)",
+        pose.cell,
+        cells.len(),
+        distinct.len()
+    );
     Ok(())
 }

@@ -126,16 +126,17 @@ impl LevelMesh {
                     }
                 }
                 Some(nb) => {
-                    let (nf, nc) = (nb.floor_h as f64, nb.ceil_h as f64);
-                    if nc < c {
+                    let (lo, hi) = cell.opening(nb);
+                    let (lo, hi) = (lo as f64, hi as f64);
+                    if hi < c {
                         let s = edge.upper.as_ref().or(edge.wall.as_ref());
-                        if self.wall(a, b, nc.max(f), c, surface_color(level, s), id) {
+                        if self.wall(a, b, hi.max(f), c, surface_color(level, s), id) {
                             parts.push((SurfaceKind::Upper, i as u32));
                         }
                     }
-                    if nf > f {
+                    if lo > f {
                         let s = edge.lower.as_ref().or(edge.wall.as_ref());
-                        if self.wall(a, b, f, nf.min(c), surface_color(level, s), id) {
+                        if self.wall(a, b, f, lo.min(c), surface_color(level, s), id) {
                             parts.push((SurfaceKind::Lower, i as u32));
                         }
                     }

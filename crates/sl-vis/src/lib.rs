@@ -66,9 +66,6 @@ fn clip<
 fn world(h: i32) -> f64 {
     h as f64 / UNITS as f64
 }
-fn opening(c: &Cell, n: &Cell) -> (i32, i32) {
-    (c.floor_h.max(n.floor_h), c.ceil_h.min(n.ceil_h))
-}
 fn wall(a: DVec2, b: DVec2, lo: i32, hi: i32) -> [DVec3; 4] {
     [
         a.extend(world(hi)),
@@ -148,7 +145,7 @@ impl<'a> View<'a> {
         }
         for (a, b, e) in self.exits(c) {
             let Some(cell) = e.neighbor else { continue };
-            let (lo, hi) = opening(c, &self.level.cells[cell as usize]);
+            let (lo, hi) = c.opening(&self.level.cells[cell as usize]);
             if hi <= lo {
                 continue;
             }
@@ -240,7 +237,7 @@ pub fn render(level: &Level, camera: Camera, width: u32, height: u32) -> Frame {
             let shade = 0.7 + 0.2 * (b - a).normalize().y.abs() as f32;
             let fallback = e.wall.as_ref().unwrap_or(&c.floor);
             if let Some(id) = e.neighbor {
-                let (lo, hi) = opening(c, &level.cells[id as usize]);
+                let (lo, hi) = c.opening(&level.cells[id as usize]);
                 if lo > c.floor_h {
                     draw(
                         &wall(a, b, c.floor_h, lo.min(c.ceil_h)),

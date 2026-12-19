@@ -1612,6 +1612,7 @@ dependencies = [
  "pollster",
  "sl-map",
  "sl-render",
+ "sl-vis",
  "wgpu",
  "winit",
 ]

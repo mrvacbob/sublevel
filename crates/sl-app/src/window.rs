@@ -1,8 +1,9 @@
 //! Interactive fly-through window.
 //!
 //! Click to capture the mouse. WASD move, Space/E up, C/Q down, Shift faster, Esc releases the
-//! mouse (or quits if already released). Tab toggles all-cells / BFS visibility, [ and ] change the
-//! BFS depth, P prints `--screenshot` arguments for the current view.
+//! mouse (or quits if already released). Tab cycles portal / BFS / all-cells visibility (only
+//! portal is correct where cells overlap; the others are for debugging), [ and ] change the BFS
+//! depth, P prints `--screenshot` arguments for the current view.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use sl_map::{Level, UNITS};
 use sl_render::Renderer;
 
-use crate::{Pose, VisMode, gpu, nav, visible_cells};
+use crate::{Pose, VisMode, draw_list, gpu, nav};
 
 const SPEED: f64 = 4.0 * UNITS as f64; // map units per second
 const FAST: f64 = 3.0;
@@ -52,7 +53,7 @@ pub fn run(level: Level, pose: Pose, vis: VisMode, size: (u32, u32)) -> Result<(
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     let last_bfs = match vis {
         VisMode::Bfs(d) => d,
-        VisMode::All => 8,
+        _ => 8,
     };
     let mut app = App {
         level,
@@ -146,18 +147,19 @@ impl App {
         self.frame_ms = self.frame_ms * 0.9 + dt * 1000.0 * 0.1;
         self.update(dt);
 
-        let cells = visible_cells(&self.level, self.vis, self.pose.cell);
         let Some(g) = &mut self.gfx else { return };
+        let cells = draw_list(&self.level, self.vis, &self.pose, (g.config.width, g.config.height));
 
         self.title_timer += dt;
         if self.title_timer > 0.25 {
             self.title_timer = 0.0;
             let vis = match self.vis {
+                VisMode::Portal => "portal".to_string(),
                 VisMode::All => "all".to_string(),
                 VisMode::Bfs(d) => format!("bfs {d}"),
             };
             g.window.set_title(&format!(
-                "Sublevel - {} - cell {} - {:.2} ms - {} ({} cells) - pos {:.0},{:.0},{:.0}",
+                "Sublevel - {} - cell {} - {:.2} ms - {} ({} draws) - pos {:.0},{:.0},{:.0}",
                 self.level.name,
                 self.pose.cell,
                 self.frame_ms,
@@ -211,8 +213,9 @@ impl App {
                     }
                     KeyCode::Tab => {
                         self.vis = match self.vis {
-                            VisMode::All => VisMode::Bfs(self.last_bfs),
+                            VisMode::Portal => VisMode::Bfs(self.last_bfs),
                             VisMode::Bfs(_) => VisMode::All,
+                            VisMode::All => VisMode::Portal,
                         }
                     }
                     KeyCode::BracketLeft | KeyCode::BracketRight => {

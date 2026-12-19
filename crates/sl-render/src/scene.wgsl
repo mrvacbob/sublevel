@@ -10,6 +10,16 @@ struct Globals {
 
 @group(0) @binding(0) var<uniform> g: Globals;
 
+// Convex screen-space clip region of the cell being drawn (its portal window), as half-planes
+// in framebuffer pixels: a fragment is kept when dot(p.xy, frag.xy) + p.z >= 0 for every plane.
+const MAX_CLIP_PLANES: u32 = 31u;
+struct Clip {
+    count: vec4<u32>,
+    planes: array<vec4<f32>, 31>,
+};
+
+@group(1) @binding(0) var<uniform> clip: Clip;
+
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -36,6 +46,12 @@ fn vs_main(v: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
+    for (var k = 0u; k < min(clip.count.x, MAX_CLIP_PLANES); k++) {
+        let p = clip.planes[k];
+        if dot(p.xy, i.clip.xy) + p.z < 0.0 {
+            discard;
+        }
+    }
     let to_cam = g.cam_pos.xyz - i.world;
     let dist = length(to_cam);
     let v = to_cam / max(dist, 1e-4);

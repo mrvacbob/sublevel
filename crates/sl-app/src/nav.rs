@@ -23,10 +23,10 @@ fn side(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
     cross(a, b, p) / len
 }
 
-/// Vertical opening between two cells (lowest ceiling minus highest floor bounds).
+/// Vertical opening between two cells, see `sl_map::Cell::opening`.
 fn opening(level: &Level, a: CellId, b: CellId) -> (f64, f64) {
-    let (ca, cb) = (&level.cells[a as usize], &level.cells[b as usize]);
-    (ca.floor_h.max(cb.floor_h) as f64, ca.ceil_h.min(cb.ceil_h) as f64)
+    let (lo, hi) = level.cells[a as usize].opening(&level.cells[b as usize]);
+    (lo as f64, hi as f64)
 }
 
 /// Move from `from` to `to` at eye height `h`, starting in `cell`. Crossing a portal edge whose
@@ -154,6 +154,33 @@ pub fn cell_centroid(level: &Level, cell: CellId) -> [f64; 2] {
     }
     let n = c.verts.len().max(1) as f64;
     [s[0] / n, s[1] / n]
+}
+
+/// `p` moved toward the cell centroid until it is at least `MARGIN` inside every edge (or as
+/// far in as the cell allows). Imported spawns often sit exactly on a polygon edge, where the
+/// view straight ahead is degenerate.
+pub fn nudge_inside(level: &Level, cell: CellId, p: [f64; 2]) -> [f64; 2] {
+    let c = &level.cells[cell as usize];
+    let n = c.verts.len();
+    let centre = cell_centroid(level, cell);
+    let depth = |q: [f64; 2]| {
+        (0..n)
+            .map(|i| side(vert(level, c.verts[i]), vert(level, c.verts[(i + 1) % n]), q))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut best = (depth(p), p);
+    for k in 1..=20 {
+        let t = k as f64 / 20.0;
+        let q = [p[0] + (centre[0] - p[0]) * t, p[1] + (centre[1] - p[1]) * t];
+        let d = depth(q);
+        if d >= MARGIN {
+            return if best.0 >= MARGIN { best.1 } else { q };
+        }
+        if d > best.0 {
+            best = (d, q);
+        }
+    }
+    best.1
 }
 
 /// Whether `p` lies inside the cell's polygon (used only to sanity-check a `--pos` without `--cell`).
