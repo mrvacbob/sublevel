@@ -363,7 +363,10 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     // Quantized with the bands, so each band gets one treatment.
     var a = albedo;
     var tint = vec3<f32>(1.0);
-    let shadow = g.look3.y * (1.0 - smoothstep(0.10, 0.62, max(banded, g.look0.y)));
+    // From the authored light only: following the headlight's rings would draw a camera-centred
+    // boundary in texture sharpness across a flat wall.
+    let authored_band = band(authored, bands, fwidth(sqrt(max(authored, 0.0)) * bands));
+    let shadow = g.look3.y * (1.0 - smoothstep(0.10, 0.62, max(authored_band, g.look0.y)));
     if shadow > 0.0 {
         if has_tex {
             // Quieten texture noise: +1.5 mip bias, then pull contrast toward the local midtone.
