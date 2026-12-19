@@ -291,4 +291,24 @@ mod tests {
         assert_eq!(a["bitmap"], "3");
         assert_eq!(a["normal_image"], "XBLA/a b.png");
     }
+
+    /// Image paths in a pack may not leave the pack directory.
+    #[test]
+    fn pack_paths_stay_inside_the_pack() {
+        let tmp = std::env::temp_dir().join(format!("sl_remake_test_{}", std::process::id()));
+        let pack = tmp.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(tmp.join("outside.png"), b"x").unwrap();
+        std::fs::write(pack.join("in.png"), b"x").unwrap();
+        let mml = format!(
+            r#"<texture coll="1" bitmap="1" normal_image="in.png"/><texture coll="1" bitmap="2" normal_image="../outside.png"/><texture coll="1" bitmap="3" normal_image="{}"/>"#,
+            tmp.join("outside.png").display()
+        );
+        std::fs::write(pack.join("a.mml"), mml).unwrap();
+        let p = Plugin::load(&pack).unwrap();
+        assert!(p.find(1, 1, 0).unwrap().color.is_some());
+        assert!(p.find(1, 2, 0).unwrap().color.is_none());
+        assert!(p.find(1, 3, 0).unwrap().color.is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
