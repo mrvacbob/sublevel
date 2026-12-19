@@ -91,7 +91,7 @@ impl LevelBuilder {
             return id;
         }
         let id = self.materials.len() as MaterialId;
-        self.materials.push(Material { name: name.to_string(), color, texture: None, emissive });
+        self.materials.push(Material { name: name.to_string(), color, texture: None, emissive, glow: None });
         self.mat_lookup.insert(name.to_string(), id);
         id
     }

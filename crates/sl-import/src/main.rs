@@ -1,4 +1,4 @@
-use sl_import::tex::{contact_sheet, Rendered};
+use sl_import::tex::{contact_sheet, glow_sheet, Rendered};
 use sl_import::{check, import_level, list_levels, svg, Options, Report, ShapesFile, TextureSource, WadFile};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ fn usage() -> ExitCode {
         "usage: sl-import <map file> --list\n\
          \x20      sl-import <map file> --level N [--out file.json] [--svg file.svg] [--closed-doors] [--shapes file]\n\
          \x20      sl-import <map file> --all [--out dir] [--closed-doors] [--shapes file] [--contact-sheet file.png]\n\
-         \x20      (texture options: --legacy-mirrored-walls)"
+         \x20      (texture options: --legacy-mirrored-walls, --glow-sheet file.png)"
     );
     ExitCode::from(2)
 }
@@ -80,6 +80,9 @@ impl Written {
         for t in &rep.textures {
             if self.paths.insert(dir.join(&t.path)) {
                 write_bytes(&dir.join(&t.path), &t.png)?;
+                if let Some(g) = &t.glow {
+                    write_bytes(&dir.join(&g.path), &g.png)?;
+                }
                 if !self.all.iter().any(|a| a.name == t.name) {
                     self.all.push(t.clone());
                 }
@@ -94,6 +97,7 @@ fn run() -> Result<bool, String> {
     let Some(map) = args.first().filter(|a| !a.starts_with("--")) else { return Err("missing map file".into()) };
     let (mut list, mut all, mut level_n) = (false, false, None);
     let (mut out, mut svg_out, mut shapes_path, mut sheet) = (None, None, None, None);
+    let mut glow_sheet_out: Option<PathBuf> = None;
     let mut opts = Options::default();
     let mut i = 1;
     while i < args.len() {
@@ -112,6 +116,7 @@ fn run() -> Result<bool, String> {
             "--svg" => svg_out = Some(PathBuf::from(val("--svg")?)),
             "--shapes" => shapes_path = Some(PathBuf::from(val("--shapes")?)),
             "--contact-sheet" => sheet = Some(PathBuf::from(val("--contact-sheet")?)),
+            "--glow-sheet" => glow_sheet_out = Some(PathBuf::from(val("--glow-sheet")?)),
             other => return Err(format!("unknown argument {other}")),
         }
         i += 1;
@@ -170,6 +175,20 @@ fn run() -> Result<bool, String> {
         items.sort_by(|a, b| a.name.cmp(&b.name));
         write_bytes(&sp, &contact_sheet(&items, 8, 128))?;
         println!("wrote contact sheet of {} textures to {}", items.len(), sp.display());
+    }
+    if let Some(sp) = glow_sheet_out {
+        // Up to 24 textures that got a mask, then the 24 brightest that did not (to check that
+        // plain bright walls and skies are rejected).
+        let luma = |t: &Rendered| 0.2126 * t.average[0] + 0.7152 * t.average[1] + 0.0722 * t.average[2];
+        let mut with: Vec<_> = written.all.iter().filter(|t| t.glow.is_some()).cloned().collect();
+        let mut without: Vec<_> = written.all.iter().filter(|t| t.glow.is_none()).cloned().collect();
+        with.sort_by(|a, b| a.name.cmp(&b.name));
+        without.sort_by(|a, b| luma(b).total_cmp(&luma(a)));
+        let n_with = with.len();
+        let mut items: Vec<_> = with.into_iter().take(24).collect();
+        items.extend(without.into_iter().take(24));
+        write_bytes(&sp, &glow_sheet(&items, 4, 96))?;
+        println!("wrote glow sheet to {} ({n_with} of {} textures have a glow mask)", sp.display(), written.all.len());
     }
     Ok(clean)
 }

@@ -51,6 +51,7 @@ fn doorway() -> Level {
                 color,
                 texture: None,
                 emissive: [0.; 3],
+                glow: None,
             })
             .collect(),
         lights: vec![],

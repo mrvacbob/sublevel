@@ -263,3 +263,38 @@ fn coincident_vertices_merge_and_edge_spawn_moves_inside() {
     assert!(s.pos[0] > 0 && convert::spawn_inside(&level, s));
     assert_eq!(report.counts.get("spawn_nudged_off_cell_edge"), Some(&1));
 }
+
+/// Glow extraction keeps a solid lamp-sized white block on a dark wall and ignores isolated
+/// white dither speckle (and a material without `glow` still loads: the field is optional).
+#[test]
+fn glow_mask_keeps_lamps_and_ignores_speckle() {
+    let (w, h) = (64usize, 64usize);
+    let mut rgba = vec![0u8; w * h * 4];
+    for (i, px) in rgba.chunks_mut(4).enumerate() {
+        let (x, y) = (i % w, i / w);
+        let lamp = (10..18).contains(&x) && (20..26).contains(&y);
+        // Single white texels every 5 texels: speckle, never two adjacent.
+        let speck = x % 5 == 0 && y % 5 == 0 && x > 30;
+        let v = if lamp || speck { 255 } else { 40 };
+        px.copy_from_slice(&[v, v, v, 255]);
+    }
+    let mask = crate::tex::glow_mask(w, h, &rgba).expect("the lamp qualifies");
+    for (i, &m) in mask.iter().enumerate() {
+        let (x, y) = (i % w, i / w);
+        let lamp = (10..18).contains(&x) && (20..26).contains(&y);
+        assert_eq!(m != 0, lamp, "texel {x},{y}");
+    }
+    // Speckle alone: no mask at all.
+    for (i, px) in rgba.chunks_mut(4).enumerate() {
+        if (i % w) < 30 {
+            px.copy_from_slice(&[40, 40, 40, 255]);
+        }
+    }
+    assert!(crate::tex::glow_mask(w, h, &rgba).is_none());
+
+    let level = sl_map::Level::from_json(
+        r#"{"version":1,"name":"t","vertices":[],"cells":[],"materials":[{"name":"m","color":[1,1,1],"texture":"a.png"}]}"#,
+    )
+    .expect("a material without glow deserialises");
+    assert_eq!(level.materials[0].glow, None);
+}

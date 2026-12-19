@@ -45,3 +45,7 @@ End with: what works, what you looked at to check it, what's stubbed, any format
   upright and unmirrored (sky at the top, ground at the bottom). u increases as the view turns right (clockwise seen
   from above) and the image repeats a few times around the horizon; v runs down, centred on the horizon.
 - A missing or unreadable texture falls back to `Material.color`.
+- `Material.glow` (optional) is a glow mask PNG, path relative to the level JSON like `texture`, same size and uv layout
+  as the texture: grayscale, or RGBA read as max(r, g, b) times alpha. Masked texels are self-lit (lamps, screens): the
+  renderer adds emissive at about 2x their albedo, outside light banding and distance dimming, so they bloom. sl-import
+  writes `<name>_glow.png` masks automatically for textures with lamp-like blobs; skies never get one.

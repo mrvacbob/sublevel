@@ -115,6 +115,12 @@ pub struct Material {
     /// Linear RGB radiance multiplier; non-zero makes the surface an emitter.
     #[serde(default)]
     pub emissive: [f32; 3],
+    /// Optional glow mask for `texture`: a PNG path relative to the level JSON's directory, same
+    /// size and uv layout as the texture. Grayscale, or RGBA where the mask is max(r, g, b)
+    /// times alpha. Masked texels self-illuminate (lamps, screens): the renderer adds emissive
+    /// proportional to their albedo, unaffected by surface light, and they feed bloom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
