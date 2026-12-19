@@ -1,0 +1,582 @@
+{
+ "version": 1,
+ "name": "render test",
+ "vertices": [
+  [
+   0,
+   0
+  ],
+  [
+   8192,
+   0
+  ],
+  [
+   8192,
+   3072
+  ],
+  [
+   8192,
+   5120
+  ],
+  [
+   8192,
+   8192
+  ],
+  [
+   6144,
+   8192
+  ],
+  [
+   2048,
+   8192
+  ],
+  [
+   0,
+   8192
+  ],
+  [
+   12288,
+   3072
+  ],
+  [
+   12288,
+   5120
+  ],
+  [
+   12288,
+   0
+  ],
+  [
+   20480,
+   0
+  ],
+  [
+   20480,
+   8192
+  ],
+  [
+   18432,
+   8192
+  ],
+  [
+   14336,
+   8192
+  ],
+  [
+   12288,
+   8192
+  ],
+  [
+   6144,
+   11264
+  ],
+  [
+   2048,
+   11264
+  ],
+  [
+   18432,
+   13312
+  ],
+  [
+   14336,
+   13312
+  ],
+  [
+   14336,
+   9216
+  ],
+  [
+   2048,
+   9216
+  ],
+  [
+   2048,
+   13312
+  ]
+ ],
+ "cells": [
+  {
+   "verts": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+   ],
+   "edges": [
+    {
+     "wall": {
+      "material": 0,
+      "light": 0
+     }
+    },
+    {
+     "wall": {
+      "material": 0,
+      "light": 0
+     }
+    },
+    {
+     "neighbor": 1,
+     "upper": {
+      "material": 5,
+      "light": 0
+     },
+     "lower": {
+      "material": 5,
+      "light": 0
+     }
+    },
+    {
+     "wall": {
+      "material": 0,
+      "light": 0
+     }
+    },
+    {
+     "wall": {
+      "material": 0,
+      "light": 0
+     }
+    },
+    {
+     "neighbor": 3,
+     "upper": {
+      "material": 5,
+      "light": 0
+     },
+     "lower": {
+      "material": 5,
+      "light": 0
+     }
+    },
+    {
+     "wall": {
+      "material": 0,
+      "light": 0
+     }
+    },
+    {
+     "wall": {
+      "material": 0,
+      "light": 0
+     }
+    }
+   ],
+   "floor_h": 0,
+   "ceil_h": 3072,
+   "floor": {
+    "material": 3,
+    "light": 0
+   },
+   "ceiling": {
+    "material": 4,
+    "light": 0
+   }
+  },
+  {
+   "verts": [
+    2,
+    8,
+    9,
+    3
+   ],
+   "edges": [
+    {
+     "wall": {
+      "material": 2,
+      "light": 1
+     }
+    },
+    {
+     "neighbor": 2,
+     "upper": {
+      "material": 5,
+      "light": 1
+     },
+     "lower": {
+      "material": 5,
+      "light": 1
+     }
+    },
+    {
+     "wall": {
+      "material": 2,
+      "light": 1
+     }
+    },
+    {
+     "neighbor": 0,
+     "upper": {
+      "material": 5,
+      "light": 1
+     },
+     "lower": {
+      "material": 5,
+      "light": 1
+     }
+    }
+   ],
+   "floor_h": 512,
+   "ceil_h": 2560,
+   "floor": {
+    "material": 2,
+    "light": 1
+   },
+   "ceiling": {
+    "material": 2,
+    "light": 1
+   }
+  },
+  {
+   "verts": [
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    9,
+    8
+   ],
+   "edges": [
+    {
+     "wall": {
+      "material": 1,
+      "light": 2
+     }
+    },
+    {
+     "wall": {
+      "material": 1,
+      "light": 2
+     }
+    },
+    {
+     "wall": {
+      "material": 1,
+      "light": 2
+     }
+    },
+    {
+     "neighbor": 4,
+     "upper": {
+      "material": 5,
+      "light": 2
+     },
+     "lower": {
+      "material": 5,
+      "light": 2
+     }
+    },
+    {
+     "wall": {
+      "material": 1,
+      "light": 2
+     }
+    },
+    {
+     "wall": {
+      "material": 1,
+      "light": 2
+     }
+    },
+    {
+     "neighbor": 1,
+     "upper": {
+      "material": 5,
+      "light": 2
+     },
+     "lower": {
+      "material": 5,
+      "light": 2
+     }
+    },
+    {
+     "wall": {
+      "material": 1,
+      "light": 2
+     }
+    }
+   ],
+   "floor_h": 1024,
+   "ceil_h": 5120,
+   "floor": {
+    "material": 3,
+    "light": 2
+   },
+   "ceiling": {
+    "material": 4,
+    "light": 2
+   }
+  },
+  {
+   "verts": [
+    6,
+    5,
+    16,
+    17
+   ],
+   "edges": [
+    {
+     "neighbor": 0,
+     "upper": {
+      "material": 5,
+      "light": 3
+     },
+     "lower": {
+      "material": 5,
+      "light": 3
+     }
+    },
+    {
+     "wall": {
+      "material": 1,
+      "light": 3
+     }
+    },
+    {
+     "wall": {
+      "material": 1,
+      "light": 3
+     }
+    },
+    {
+     "wall": {
+      "material": 1,
+      "light": 3
+     }
+    }
+   ],
+   "floor_h": -512,
+   "ceil_h": 2048,
+   "floor": {
+    "material": 6,
+    "light": 3
+   },
+   "ceiling": {
+    "material": 0,
+    "light": 3
+   }
+  },
+  {
+   "verts": [
+    14,
+    13,
+    18,
+    19,
+    20
+   ],
+   "edges": [
+    {
+     "neighbor": 2,
+     "upper": {
+      "material": 5,
+      "light": 4
+     },
+     "lower": {
+      "material": 5,
+      "light": 4
+     }
+    },
+    {
+     "wall": {
+      "material": 2,
+      "light": 4
+     }
+    },
+    {
+     "wall": {
+      "material": 2,
+      "light": 4
+     }
+    },
+    {
+     "neighbor": 5,
+     "upper": {
+      "material": 5,
+      "light": 4
+     },
+     "lower": {
+      "material": 5,
+      "light": 4
+     }
+    },
+    {
+     "wall": {
+      "material": 2,
+      "light": 4
+     }
+    }
+   ],
+   "floor_h": 1024,
+   "ceil_h": 3072,
+   "floor": {
+    "material": 3,
+    "light": 4
+   },
+   "ceiling": {
+    "material": 4,
+    "light": 4
+   }
+  },
+  {
+   "verts": [
+    21,
+    20,
+    19,
+    22
+   ],
+   "edges": [
+    {
+     "wall": {
+      "material": 6,
+      "light": 5
+     }
+    },
+    {
+     "neighbor": 4,
+     "upper": {
+      "material": 5,
+      "light": 5
+     },
+     "lower": {
+      "material": 5,
+      "light": 5
+     }
+    },
+    {
+     "wall": {
+      "material": 6,
+      "light": 5
+     }
+    },
+    {
+     "wall": {
+      "material": 6,
+      "light": 5
+     }
+    }
+   ],
+   "floor_h": 256,
+   "ceil_h": 2304,
+   "floor": {
+    "material": 3,
+    "light": 5
+   },
+   "ceiling": {
+    "material": 0,
+    "light": 5
+   }
+  }
+ ],
+ "materials": [
+  {
+   "name": "concrete",
+   "color": [
+    0.55,
+    0.55,
+    0.52
+   ]
+  },
+  {
+   "name": "brick",
+   "color": [
+    0.6,
+    0.28,
+    0.2
+   ]
+  },
+  {
+   "name": "metal",
+   "color": [
+    0.35,
+    0.42,
+    0.5
+   ]
+  },
+  {
+   "name": "floor_tile",
+   "color": [
+    0.45,
+    0.4,
+    0.33
+   ]
+  },
+  {
+   "name": "ceiling",
+   "color": [
+    0.7,
+    0.7,
+    0.72
+   ]
+  },
+  {
+   "name": "trim",
+   "color": [
+    0.85,
+    0.7,
+    0.2
+   ]
+  },
+  {
+   "name": "moss",
+   "color": [
+    0.25,
+    0.45,
+    0.2
+   ]
+  }
+ ],
+ "lights": [
+  {
+   "intensity": 1.0
+  },
+  {
+   "intensity": 0.5
+  },
+  {
+   "intensity": 0.8,
+   "color": [
+    0.8,
+    0.9,
+    1.0
+   ]
+  },
+  {
+   "intensity": 0.3,
+   "color": [
+    1.0,
+    0.5,
+    0.4
+   ]
+  },
+  {
+   "intensity": 0.6
+  },
+  {
+   "intensity": 0.9,
+   "color": [
+    0.8,
+    1.0,
+    0.8
+   ]
+  }
+ ],
+ "spawns": [
+  {
+   "kind": "player",
+   "cell": 0,
+   "pos": [
+    1536,
+    1536,
+    0
+   ],
+   "yaw": 0.55
+  }
+ ]
+}
