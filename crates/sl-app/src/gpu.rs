@@ -24,7 +24,11 @@ pub async fn init(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>)
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("sublevel"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+            required_limits: wgpu::Limits {
+                // One texture array holds every material texture.
+                max_texture_array_layers: adapter.limits().max_texture_array_layers,
+                ..wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
+            },
             ..Default::default()
         })
         .await

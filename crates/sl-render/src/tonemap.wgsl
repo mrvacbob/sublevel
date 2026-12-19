@@ -1,20 +1,42 @@
-// HDR (Rgba16Float) -> output, via a fullscreen triangle.
+// HDR (Rgba16Float) + bloom -> output, via a fullscreen triangle.
+//
+// SDR outputs get an ACES fit (and manual sRGB encoding for non-sRGB formats). Extended-range
+// outputs (Rgba16Float swapchain in extended linear sRGB) get the same curve up to SDR white plus
+// a shoulder that uses the display's EDR headroom, so architecture looks the same in both and
+// only emitters / bloom go brighter than SDR white.
 
 struct Params {
     exposure: f32,
     // 1.0 if the output format is not sRGB and we must encode manually.
     encode_srgb: f32,
-    _pad: vec2<f32>,
+    // 0 off, 1 smooth, 2 banded.
+    bloom_mode: f32,
+    bloom_strength: f32,
+    // Display headroom as a multiple of SDR white; 1.0 for SDR outputs.
+    headroom: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 };
 
 @group(0) @binding(0) var hdr: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> p: Params;
+@group(0) @binding(2) var bloom: texture_2d<f32>;
+@group(0) @binding(3) var samp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
 
 @vertex
-fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     let x = f32((vi << 1u) & 2u);
     let y = f32(vi & 2u);
-    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    var o: VsOut;
+    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    return o;
 }
 
 // Narkowicz ACES fit.
@@ -33,11 +55,36 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
 
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// Bloom luminance snapped to three flat levels with ~1px smoothed edges: cel-style halos.
+fn bloom_bands(l: f32) -> f32 {
+    let w = max(fwidth(l), 1e-4);
+    let s1 = smoothstep(0.1 - w, 0.1 + w, l);
+    let s2 = smoothstep(0.25 - w, 0.25 + w, l);
+    let s3 = smoothstep(0.5 - w, 0.5 + w, l);
+    return 0.05 * s1 + 0.12 * s2 + 0.3 * s3;
+}
+
 @fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let c = textureLoad(hdr, vec2<i32>(frag.xy), 0).rgb;
-    var o = aces(c * p.exposure);
-    if (p.encode_srgb > 0.5) {
+fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
+    var c = textureLoad(hdr, vec2<i32>(i.pos.xy), 0).rgb;
+    let b = textureSampleLevel(bloom, samp, i.uv, 0.0).rgb * p.bloom_strength;
+    let bl = luma(b);
+    let banded = b * (bloom_bands(bl) / max(bl, 1e-4));
+    if p.bloom_mode > 1.5 {
+        c += banded;
+    } else if p.bloom_mode > 0.5 {
+        c += b;
+    }
+    let x = max(c * p.exposure, vec3<f32>(0.0));
+    var o = aces(x);
+    if p.headroom > 1.0 {
+        o += (p.headroom - 1.0) * (1.0 - exp(-max(x - 1.0, vec3<f32>(0.0)) / p.headroom));
+    }
+    if p.encode_srgb > 0.5 {
         o = linear_to_srgb(o);
     }
     return vec4<f32>(o, 1.0);

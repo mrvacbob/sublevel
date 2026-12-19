@@ -3,7 +3,12 @@
 //! Click to capture the mouse. WASD move, Space/E up, C/Q down, Shift faster, Esc releases the
 //! mouse (or quits if already released). Tab cycles portal / BFS / all-cells visibility (only
 //! portal is correct where cells overlap; the others are for debugging), [ and ] change the BFS
-//! depth, P prints `--screenshot` arguments for the current view.
+//! depth, P prints `--screenshot` arguments for the current view (including the look flags).
+//! Look keys: B bands 4 / 6 / off, N bloom off / smooth / bands, G distance desaturation,
+//! T textures.
+//!
+//! Output is HDR (Rgba16Float, extended linear sRGB, EDR on macOS) when the surface offers it,
+//! unless `--sdr`; the tonemap's shoulder follows the display's live EDR headroom.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -18,9 +23,9 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use sl_map::{Level, UNITS};
-use sl_render::Renderer;
+use sl_render::{LevelTextures, Look, Renderer};
 
-use crate::{Pose, VisMode, draw_list, gpu, nav};
+use crate::{Pose, VisMode, draw_list, gpu, look_args, nav, next_bands};
 
 const SPEED: f64 = 4.0 * UNITS as f64; // map units per second
 const FAST: f64 = 3.0;
@@ -34,8 +39,21 @@ struct Gfx {
     renderer: Renderer,
 }
 
+pub struct Options {
+    pub look: Look,
+    /// Force SDR output even when HDR is available.
+    pub sdr: bool,
+    /// Close after this many frames (0 = run until closed).
+    pub frames: u64,
+}
+
 struct App {
     level: Level,
+    textures: LevelTextures,
+    opts: Options,
+    start: Instant,
+    frame_count: u64,
+    headroom_timer: f64,
     pose: Pose,
     vis: VisMode,
     last_bfs: u32,
@@ -44,12 +62,13 @@ struct App {
     gfx: Option<Gfx>,
     keys: HashSet<KeyCode>,
     grabbed: bool,
+    exit_requested: bool,
     last: Instant,
     frame_ms: f64,
     title_timer: f64,
 }
 
-pub fn run(level: Level, pose: Pose, vis: VisMode, size: (u32, u32)) -> Result<(), String> {
+pub fn run(level: Level, textures: LevelTextures, opts: Options, pose: Pose, vis: VisMode, size: (u32, u32)) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     let last_bfs = match vis {
         VisMode::Bfs(d) => d,
@@ -57,6 +76,11 @@ pub fn run(level: Level, pose: Pose, vis: VisMode, size: (u32, u32)) -> Result<(
     };
     let mut app = App {
         level,
+        textures,
+        opts,
+        start: Instant::now(),
+        frame_count: 0,
+        headroom_timer: 0.0,
         pose,
         vis,
         last_bfs,
@@ -65,6 +89,7 @@ pub fn run(level: Level, pose: Pose, vis: VisMode, size: (u32, u32)) -> Result<(
         gfx: None,
         keys: HashSet::new(),
         grabbed: false,
+        exit_requested: false,
         last: Instant::now(),
         frame_ms: 0.0,
         title_timer: 0.0,
@@ -92,9 +117,26 @@ impl App {
         if let Some(&f) = caps.formats.iter().find(|f| f.has_srgb_suffix()) {
             config.format = f;
         }
+        let hdr = caps.format_capabilities.iter().any(|c| {
+            c.format == wgpu::TextureFormat::Rgba16Float && c.color_spaces.contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
+        });
+        if hdr && !self.opts.sdr {
+            config.format = wgpu::TextureFormat::Rgba16Float;
+            config.color_space = wgpu::SurfaceColorSpace::ExtendedSrgbLinear;
+        }
         config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&gpu.device, &config);
-        let renderer = Renderer::new(&gpu.device, &self.level, config.format);
+        let info = surface.display_hdr_info(&gpu.adapter);
+        eprintln!(
+            "output: {:?} {:?} (extended-range available: {hdr}); display headroom {:?}, tone-map headroom {:?}",
+            config.format,
+            config.color_space,
+            info.headroom,
+            info.tone_map_headroom()
+        );
+        let mut renderer = Renderer::new(&gpu.device, &gpu.queue, &self.level, &self.textures, config.format);
+        renderer.look = self.opts.look;
+        renderer.look.hdr_headroom = info.tone_map_headroom().unwrap_or(1.0);
         Ok(Gfx { window, surface, gpu, config, renderer })
     }
 
@@ -149,6 +191,15 @@ impl App {
 
         let Some(g) = &mut self.gfx else { return };
         let cells = draw_list(&self.level, self.vis, &self.pose, (g.config.width, g.config.height));
+        g.renderer.look.time = self.opts.look.time + self.start.elapsed().as_secs_f32();
+        // EDR headroom changes with display brightness; follow it.
+        self.headroom_timer += dt;
+        if g.renderer.hdr_output() && self.headroom_timer > 1.0 {
+            self.headroom_timer = 0.0;
+            if let Some(h) = g.surface.display_hdr_info(&g.gpu.adapter).tone_map_headroom() {
+                g.renderer.look.hdr_headroom = h;
+            }
+        }
 
         self.title_timer += dt;
         if self.title_timer > 0.25 {
@@ -158,8 +209,9 @@ impl App {
                 VisMode::All => "all".to_string(),
                 VisMode::Bfs(d) => format!("bfs {d}"),
             };
+            let l = &g.renderer.look;
             g.window.set_title(&format!(
-                "Sublevel - {} - cell {} - {:.2} ms - {} ({} draws) - pos {:.0},{:.0},{:.0}",
+                "Sublevel - {} - cell {} - {:.2} ms - {} ({} draws) - pos {:.0},{:.0},{:.0} - bands {} bloom {} desat {} tex {}{}",
                 self.level.name,
                 self.pose.cell,
                 self.frame_ms,
@@ -167,7 +219,12 @@ impl App {
                 cells.len(),
                 self.pose.pos[0],
                 self.pose.pos[1],
-                self.pose.pos[2]
+                self.pose.pos[2],
+                l.bands,
+                l.bloom.name(),
+                l.recede,
+                l.textures,
+                if g.renderer.hdr_output() { format!(" - HDR x{:.1}", l.hdr_headroom) } else { String::new() }
             ));
         }
 
@@ -193,6 +250,10 @@ impl App {
         g.gpu.queue.submit([enc.finish()]);
         g.window.pre_present_notify();
         g.gpu.queue.present(frame);
+        self.frame_count += 1;
+        if self.opts.frames > 0 && self.frame_count >= self.opts.frames {
+            self.exit_requested = true;
+        }
     }
 
     fn key(&mut self, el: &ActiveEventLoop, ev: KeyEvent) {
@@ -227,7 +288,22 @@ impl App {
                         self.last_bfs = d;
                         self.vis = VisMode::Bfs(d);
                     }
-                    KeyCode::KeyP => println!("{}", self.pose.args()),
+                    KeyCode::KeyP => {
+                        let look = self.gfx.as_ref().map_or(self.opts.look, |g| g.renderer.look);
+                        println!("{} {}", self.pose.args(), look_args(&look));
+                    }
+                    KeyCode::KeyB | KeyCode::KeyN | KeyCode::KeyG | KeyCode::KeyT => {
+                        if let Some(g) = &mut self.gfx {
+                            let l = &mut g.renderer.look;
+                            match code {
+                                KeyCode::KeyB => l.bands = next_bands(l.bands),
+                                KeyCode::KeyN => l.bloom = l.bloom.next(),
+                                KeyCode::KeyG => l.recede = !l.recede,
+                                _ => l.textures = !l.textures,
+                            }
+                            self.opts.look = Look { time: self.opts.look.time, ..*l };
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -286,7 +362,11 @@ impl ApplicationHandler for App {
             }
     }
 
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.exit_requested {
+            el.exit();
+            return;
+        }
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
         }
