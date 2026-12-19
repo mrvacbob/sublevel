@@ -63,7 +63,27 @@ pub struct LevelBuilder {
     materials: Vec<Material>,
     mat_lookup: HashMap<String, MaterialId>,
     lights: Vec<Light>,
+    light_lookup: HashMap<(i32, [i32; 3]), LightId>,
     spawns: Vec<Spawn>,
+}
+
+/// Which wall of a cell (by direction of travel of its counter-clockwise edges). For an
+/// axis-aligned rectangle: `S` is the low-y edge, `E` the high-x edge, `N` the high-y edge, `W` the low-x edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    S,
+    E,
+    N,
+    W,
+    Any,
+}
+
+/// Which surface of an edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Wall,
+    Upper,
+    Lower,
 }
 
 impl LevelBuilder {
@@ -77,6 +97,7 @@ impl LevelBuilder {
             materials: vec![],
             mat_lookup: HashMap::new(),
             lights: vec![],
+            light_lookup: HashMap::new(),
             spawns: vec![],
         }
     }
@@ -99,6 +120,20 @@ impl LevelBuilder {
     pub fn light(&mut self, intensity: f32, color: [f32; 3]) -> LightId {
         self.lights.push(Light { intensity, color, anim: None });
         (self.lights.len() - 1) as LightId
+    }
+
+    /// Like [`light`], but quantises intensity to 1/100 and reuses an identical earlier light.
+    pub fn light_cached(&mut self, intensity: f32, color: [f32; 3]) -> LightId {
+        let key = (
+            (intensity * 100.0).round() as i32,
+            [(color[0] * 100.0).round() as i32, (color[1] * 100.0).round() as i32, (color[2] * 100.0).round() as i32],
+        );
+        if let Some(&id) = self.light_lookup.get(&key) {
+            return id;
+        }
+        let id = self.light(key.0 as f32 / 100.0, color);
+        self.light_lookup.insert(key, id);
+        id
     }
 
     pub fn light_anim(&mut self, intensity: f32, color: [f32; 3], anim: LightAnim) -> LightId {
@@ -184,6 +219,169 @@ impl LevelBuilder {
             }
         }
         None
+    }
+
+    fn vert_at(&mut self, p: [i32; 2]) -> VertexId {
+        if let Some(&id) = self.vert_lookup.get(&p) {
+            return id;
+        }
+        let id = self.vertices.len() as VertexId;
+        self.vertices.push(p);
+        self.vert_lookup.insert(p, id);
+        id
+    }
+
+    /// Centre of a cell's vertices, in world units.
+    pub fn center(&self, id: CellId) -> (f64, f64) {
+        let c = &self.cells[id as usize];
+        let n = c.verts.len() as f64;
+        let (sx, sy) = c.verts.iter().fold((0.0, 0.0), |(sx, sy), &v| {
+            let p = self.vertices[v as usize];
+            (sx + p[0] as f64, sy + p[1] as f64)
+        });
+        (sx / n / UNITS as f64, sy / n / UNITS as f64)
+    }
+
+    pub fn cell_ref(&self, id: CellId) -> &Cell {
+        &self.cells[id as usize]
+    }
+
+    pub fn cell_count(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// Replace the light on every surface of a cell.
+    pub fn set_light(&mut self, id: CellId, light: LightId) {
+        let c = &mut self.cells[id as usize];
+        let mut all: Vec<&mut Surface> = vec![&mut c.floor, &mut c.ceiling];
+        for e in &mut c.edges {
+            all.extend([e.wall.as_mut(), e.upper.as_mut(), e.lower.as_mut()].into_iter().flatten());
+        }
+        for s in all {
+            s.light = Some(light);
+        }
+    }
+
+    fn side_edges(&self, id: CellId, side: Side) -> Vec<usize> {
+        let c = &self.cells[id as usize];
+        let n = c.verts.len();
+        (0..n)
+            .filter(|&i| {
+                let (p, q) = (self.vertices[c.verts[i] as usize], self.vertices[c.verts[(i + 1) % n] as usize]);
+                let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+                match side {
+                    Side::S => dy == 0 && dx > 0,
+                    Side::E => dx == 0 && dy > 0,
+                    Side::N => dy == 0 && dx < 0,
+                    Side::W => dx == 0 && dy < 0,
+                    Side::Any => true,
+                }
+            })
+            .collect()
+    }
+
+    /// Change the material of an existing surface on the matching edges of a cell. Edges
+    /// without that surface are left alone.
+    pub fn paint(&mut self, id: CellId, side: Side, part: Part, material: MaterialId) {
+        for i in self.side_edges(id, side) {
+            let e = &mut self.cells[id as usize].edges[i];
+            let s = match part {
+                Part::Wall => e.wall.as_mut(),
+                Part::Upper => e.upper.as_mut(),
+                Part::Lower => e.lower.as_mut(),
+            };
+            if let Some(s) = s {
+                s.material = material;
+            }
+        }
+    }
+
+    /// Wire a portal between every pair of cells `allow` accepts whose edges run along each
+    /// other in opposite directions. Where the overlap is only part of an edge (a T-junction,
+    /// e.g. a small niche in a long wall) the longer edges are split with collinear vertices
+    /// first, so each portal still covers exactly one edge on both sides. Panics if a cell
+    /// would need more than 8 vertices.
+    pub fn link_all(&mut self, allow: impl Fn(&Cell, &Cell) -> bool) {
+        let n = self.cells.len();
+        let pt = |s: &LevelBuilder, c: usize, i: usize| {
+            let cell = &s.cells[c];
+            let m = cell.verts.len();
+            (s.vertices[cell.verts[i] as usize], s.vertices[cell.verts[(i + 1) % m] as usize])
+        };
+        let mut pairs = vec![];
+        let mut cuts: Vec<Vec<[i32; 2]>> = vec![vec![]; n];
+        for a in 0..n {
+            for b in a + 1..n {
+                if !allow(&self.cells[a], &self.cells[b]) {
+                    continue;
+                }
+                let mut hit = false;
+                for i in 0..self.cells[a].verts.len() {
+                    let (p, q) = pt(self, a, i);
+                    let d = [(q[0] - p[0]) as i64, (q[1] - p[1]) as i64];
+                    let len2 = d[0] * d[0] + d[1] * d[1];
+                    if len2 == 0 {
+                        continue;
+                    }
+                    for j in 0..self.cells[b].verts.len() {
+                        let (r, s) = pt(self, b, j);
+                        let e = [(s[0] - r[0]) as i64, (s[1] - r[1]) as i64];
+                        let cr = |x: [i32; 2]| d[0] * (x[1] - p[1]) as i64 - d[1] * (x[0] - p[0]) as i64;
+                        if d[0] * e[0] + d[1] * e[1] >= 0 || cr(r) != 0 || cr(s) != 0 {
+                            continue;
+                        }
+                        let t = |x: [i32; 2]| d[0] * (x[0] - p[0]) as i64 + d[1] * (x[1] - p[1]) as i64;
+                        let (lo, hi) = (t(s).max(0), t(r).min(len2));
+                        if hi <= lo {
+                            continue;
+                        }
+                        hit = true;
+                        for pnt in [if t(s) > 0 { s } else { p }, if t(r) < len2 { r } else { q }] {
+                            cuts[a].push(pnt);
+                            cuts[b].push(pnt);
+                        }
+                    }
+                }
+                if hit {
+                    pairs.push((a as CellId, b as CellId));
+                }
+            }
+        }
+        for c in 0..n {
+            if cuts[c].is_empty() {
+                continue;
+            }
+            let cell = self.cells[c].clone();
+            let m = cell.verts.len();
+            let (mut verts, mut edges) = (vec![], vec![]);
+            for i in 0..m {
+                let (p, q) = (self.vertices[cell.verts[i] as usize], self.vertices[cell.verts[(i + 1) % m] as usize]);
+                let d = [(q[0] - p[0]) as i64, (q[1] - p[1]) as i64];
+                let len2 = d[0] * d[0] + d[1] * d[1];
+                let mut mids: Vec<(i64, [i32; 2])> = cuts[c]
+                    .iter()
+                    .filter(|&&x| {
+                        let t = d[0] * (x[0] - p[0]) as i64 + d[1] * (x[1] - p[1]) as i64;
+                        d[0] * (x[1] - p[1]) as i64 - d[1] * (x[0] - p[0]) as i64 == 0 && t > 0 && t < len2
+                    })
+                    .map(|&x| (d[0] * (x[0] - p[0]) as i64 + d[1] * (x[1] - p[1]) as i64, x))
+                    .collect();
+                mids.sort();
+                mids.dedup();
+                verts.push(cell.verts[i]);
+                edges.push(cell.edges[i].clone());
+                for (_, x) in mids {
+                    verts.push(self.vert_at(x));
+                    edges.push(cell.edges[i].clone());
+                }
+            }
+            assert!(verts.len() <= 8, "cell {c} needs {} vertices after splitting", verts.len());
+            self.cells[c].verts = verts;
+            self.cells[c].edges = edges;
+        }
+        for (a, b) in pairs {
+            self.connect(a, b);
+        }
     }
 
     pub fn spawn(&mut self, kind: &str, cell: CellId, x: f64, y: f64, h: f64, yaw: f32) {
