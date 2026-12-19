@@ -198,3 +198,6 @@ impl Level {
         serde_json::to_string_pretty(self).expect("level serialises")
     }
 }
+
+mod validate;
+pub use validate::{Issue, Severity};
