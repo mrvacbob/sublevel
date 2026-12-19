@@ -5,3 +5,7 @@ edition = "2024"
 
 [dependencies]
 sl-map = { workspace = true }
+
+[[bin]]
+name = "gen-levels"
+path = "src/bin/gen_levels.rs"
