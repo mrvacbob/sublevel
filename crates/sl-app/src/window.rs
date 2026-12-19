@@ -6,7 +6,10 @@
 //! depth, P prints `--screenshot` arguments for the current view (including the look flags).
 //! Look keys: B bands 3..8 / off, N bloom off / smooth / bands, G distance desaturation,
 //! T textures, H bright bands (stepped light above the normal range, into HDR headroom),
-//! K shadow style (quiet, cool shadow bands), L glow masks.
+//! K shadow style (quiet, cool shadow bands), L glow masks, M materials (normal maps and
+//! highlights), X texture set (original / enhanced / remake, for imported levels; reloads).
+//! F12 writes a capture set (final frame plus albedo, emissive, normal, depth and cell-id
+//! images and meta.json) to `captures/shot_<unix time>/`.
 //!
 //! Output is HDR (Rgba16Float, extended linear sRGB, EDR on macOS) when the surface offers it,
 //! unless `--sdr`; the tonemap's shoulder follows the display's live EDR headroom.
@@ -46,6 +49,8 @@ pub struct Options {
     pub sdr: bool,
     /// Close after this many frames (0 = run until closed).
     pub frames: u64,
+    pub texset: crate::TexSet,
+    pub level_path: String,
 }
 
 struct App {
@@ -212,7 +217,7 @@ impl App {
             };
             let l = &g.renderer.look;
             g.window.set_title(&format!(
-                "Sublevel - {} - cell {} - {:.2} ms - {} ({} draws) - pos {:.0},{:.0},{:.0} - bands {} bloom {} desat {} tex {} shadow {} glow {}{}",
+                "Sublevel - {} - cell {} - {:.2} ms - {} ({} draws) - pos {:.0},{:.0},{:.0} - bands {} bloom {} desat {} tex {} ({}) shadow {} glow {} mat {}{}",
                 self.level.name,
                 self.pose.cell,
                 self.frame_ms,
@@ -225,8 +230,10 @@ impl App {
                 l.bloom.name(),
                 l.recede,
                 l.textures,
+                self.opts.texset.name(),
                 l.shadow_style,
                 l.glow,
+                l.materials,
                 if g.renderer.hdr_output() { format!(" - HDR x{:.1}", l.hdr_headroom) } else { String::new() }
             ));
         }
@@ -291,6 +298,36 @@ impl App {
                         self.last_bfs = d;
                         self.vis = VisMode::Bfs(d);
                     }
+                    KeyCode::KeyX => {
+                        self.opts.texset = self.opts.texset.next();
+                        self.textures = crate::load_textures(&self.level, &self.opts.level_path, self.opts.texset);
+                        if let Some(g) = &mut self.gfx {
+                            let look = g.renderer.look;
+                            g.renderer = Renderer::new(&g.gpu.device, &g.gpu.queue, &self.level, &self.textures, g.config.format);
+                            g.renderer.look = look;
+                        }
+                    }
+                    KeyCode::F12 => {
+                        if let Some(g) = &mut self.gfx {
+                            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                            let dir = std::path::PathBuf::from(format!("captures/shot_{secs}"));
+                            let size = (g.config.width, g.config.height);
+                            match crate::capture::write_set(
+                                &g.gpu.device,
+                                &g.gpu.queue,
+                                &mut g.renderer,
+                                &self.level,
+                                &self.opts.level_path,
+                                self.pose,
+                                self.vis,
+                                size,
+                                &dir,
+                            ) {
+                                Ok(()) => eprintln!("wrote capture set {}", dir.display()),
+                                Err(e) => eprintln!("capture failed: {e}"),
+                            }
+                        }
+                    }
                     KeyCode::KeyP => {
                         let look = self.gfx.as_ref().map_or(self.opts.look, |g| g.renderer.look);
                         println!("{} {}", self.pose.args(), look_args(&look));
@@ -301,6 +338,7 @@ impl App {
                     | KeyCode::KeyT
                     | KeyCode::KeyH
                     | KeyCode::KeyK
+                    | KeyCode::KeyM
                     | KeyCode::KeyL => {
                         if let Some(g) = &mut self.gfx {
                             let l = &mut g.renderer.look;
@@ -311,6 +349,7 @@ impl App {
                                 KeyCode::KeyH => l.bright_bands = !l.bright_bands,
                                 KeyCode::KeyK => l.shadow_style = !l.shadow_style,
                                 KeyCode::KeyL => l.glow = !l.glow,
+                                KeyCode::KeyM => l.materials = !l.materials,
                                 _ => l.textures = !l.textures,
                             }
                             self.opts.look = Look { time: self.opts.look.time, ..*l };
