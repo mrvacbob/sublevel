@@ -27,3 +27,15 @@ overlap. Own name, own format, own levels and art. `crates/sl-map/src/lib.rs` is
 
 ## Reports
 End with: what works, what you looked at to check it, what's stubbed, any format change requests.
+
+## Look (art direction)
+- High contrast, HDR output where the display supports it, SDR tonemap as fallback.
+- Foreground pops: interactive things get bright, saturated, cel-painted colour with a warm yellow key and hard 2-3 band shading.
+- Background recedes: architecture is dimmer and less saturated, more so with distance.
+- Dark areas use quantized light falloff: visible stepped bands, not a smooth gradient to black.
+
+## Texture contract
+- `Material.texture` is a path relative to the level JSON's directory, e.g. `textures/tex_c17_b5.png` (sRGB PNG, may have alpha).
+- One texture repeat spans one world unit (1024 map units). Floors/ceilings: uv = (x, y) / 1024 + offset / 1024.
+  Walls: u runs along the edge from its first vertex, v runs downward from the top of that wall piece; then add offset / 1024.
+- A missing or unreadable texture falls back to `Material.color`.
