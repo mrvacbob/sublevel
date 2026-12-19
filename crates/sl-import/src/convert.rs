@@ -235,6 +235,65 @@ impl Ctx<'_> {
         }
     }
 
+    /// First textured part among the given sides, in order primary then secondary of each.
+    fn borrow(&mut self, sides: &[RawSide]) -> Option<Surface> {
+        for s in sides {
+            if s.primary.texture != UNONE {
+                return Some(self.from_tex(s.primary, s.primary_light, s.primary_xfer, false));
+            }
+            if s.secondary.texture != UNONE {
+                return Some(self.from_tex(s.secondary, s.secondary_light, s.secondary_xfer, false));
+            }
+        }
+        None
+    }
+
+    /// An upper or lower piece of a portal edge. The source only textures what is visible at the
+    /// stored heights, but platforms move, so an untextured piece borrows from the same side, then
+    /// from the opposite face of the line.
+    fn piece(&mut self, s: &RawSide, opposite: Option<RawSide>, want_secondary: bool) -> Surface {
+        let own = if want_secondary { s.secondary } else { s.primary };
+        if own.texture != UNONE {
+            return if want_secondary {
+                self.from_tex(s.secondary, s.secondary_light, s.secondary_xfer, false)
+            } else {
+                self.from_tex(s.primary, s.primary_light, s.primary_xfer, false)
+            };
+        }
+        let mut order = vec![*s];
+        order.extend(opposite);
+        match self.borrow(&order) {
+            Some(b) => {
+                self.rep.bump("piece_borrowed_texture");
+                b
+            }
+            None => self.none_surface(),
+        }
+    }
+
+    /// Last resort for portal pieces still on `tex_none`: the cell's most common wall material.
+    fn fill_untextured(&mut self, edges: &mut [Edge]) {
+        let Some(&none) = self.mats.by_key.get("tex_none") else { return };
+        let mut counts: HashMap<(u32, Option<u32>), usize> = HashMap::new();
+        for e in edges.iter() {
+            for sf in [&e.wall, &e.upper, &e.lower].into_iter().flatten() {
+                if sf.material != none {
+                    *counts.entry((sf.material, sf.light)).or_insert(0) += 1;
+                }
+            }
+        }
+        let Some((&(material, light), _)) = counts.iter().max_by_key(|(k, c)| (**c, std::cmp::Reverse(**k))) else { return };
+        for e in edges.iter_mut().filter(|e| e.neighbor.is_some()) {
+            for sf in [&mut e.upper, &mut e.lower].into_iter().flatten() {
+                if sf.material == none {
+                    sf.material = material;
+                    sf.light = light;
+                    self.rep.bump("piece_filled_from_cell");
+                }
+            }
+        }
+    }
+
     fn none_surface(&mut self) -> Surface {
         self.surface(UNONE, [0, 0], NONE, 0, Place::Wall { cutout: false })
     }
@@ -445,12 +504,13 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
                     edge.neighbor = Some(c);
                     match s {
                         Some(s) => {
-                            edge.upper = Some(if s.stype == 2 { cx.secondary(&s) } else { cx.primary(&s) });
-                            edge.lower = Some(match s.stype {
-                                2 => cx.primary(&s),
-                                4 => cx.secondary(&s),
-                                _ => cx.primary(&s),
+                            let opposite = edge_line[pi][e].and_then(|li| {
+                                let line = &raw.lines[li];
+                                let idx = if line.ep == [p.ep[e], p.ep[(e + 1) % n]] { line.ccw_side } else { line.cw_side };
+                                usize::try_from(idx).ok().and_then(|i| raw.sides.get(i)).copied()
                             });
+                            edge.upper = Some(cx.piece(&s, opposite, s.stype == 2));
+                            edge.lower = Some(cx.piece(&s, opposite, s.stype == 4));
                             if s.transparent.texture != UNONE {
                                 edge.wall = Some(cx.from_tex(s.transparent, s.transparent_light, s.transparent_xfer, true));
                             }
@@ -464,6 +524,7 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
             }
             edges.push(edge);
         }
+        cx.fill_untextured(&mut edges);
 
         // Heights and platform.
         let (mut floor_h, mut ceil_h) = (p.floor_h as i32, p.ceil_h as i32);
@@ -520,6 +581,41 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
             tags.push("door".to_string());
         }
         cells.push(Cell { verts, edges, floor_h, ceil_h, floor, ceiling, medium, platform, tags });
+    }
+
+    // Cells whose every edge is a portal have nothing to copy from; use their neighbours.
+    if let Some(&none) = cx.mats.by_key.get("tex_none") {
+        let pick = |cells: &[Cell], ci: usize| -> Option<(u32, Option<u32>)> {
+            let mut counts: HashMap<(u32, Option<u32>), usize> = HashMap::new();
+            for nb in cells[ci].edges.iter().filter_map(|e| e.neighbor) {
+                for e in &cells[nb as usize].edges {
+                    for sf in [&e.wall, &e.upper, &e.lower].into_iter().flatten() {
+                        if sf.material != none {
+                            *counts.entry((sf.material, sf.light)).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            counts.into_iter().max_by_key(|&(k, c)| (c, std::cmp::Reverse(k))).map(|(k, _)| k)
+        };
+        for ci in 0..cells.len() {
+            let has_none = cells[ci].edges.iter().any(|e| {
+                e.neighbor.is_some() && [&e.upper, &e.lower].into_iter().flatten().any(|sf| sf.material == none)
+            });
+            if !has_none {
+                continue;
+            }
+            let Some((material, light)) = pick(&cells, ci) else { continue };
+            for e in cells[ci].edges.iter_mut().filter(|e| e.neighbor.is_some()) {
+                for sf in [&mut e.upper, &mut e.lower].into_iter().flatten() {
+                    if sf.material == none {
+                        sf.material = material;
+                        sf.light = light;
+                        cx.rep.bump("piece_filled_from_neighbours");
+                    }
+                }
+            }
+        }
     }
 
     // Spawn.

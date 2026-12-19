@@ -132,6 +132,16 @@ pub fn macbinary_data_fork(data: &[u8]) -> Option<&[u8]> {
         .then(|| &data[HEADER_SIZE..HEADER_SIZE + len])
 }
 
+/// The resource fork of a MacBinary-wrapped file: it follows the data fork, which is padded to
+/// a multiple of 128 bytes.
+pub fn macbinary_resource_fork(data: &[u8]) -> Option<&[u8]> {
+    macbinary_data_fork(data)?;
+    let word = |at: usize| data.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let (data_len, res_len) = (word(83)?, word(87)?);
+    let start = HEADER_SIZE.checked_add(data_len.checked_add(127)? / 128 * 128)?;
+    data.get(start..start.checked_add(res_len)?)
+}
+
 impl WadFile {
     /// Parse a container, either bare or inside a MacBinary wrapper (128-byte header, then
     /// the data fork).
