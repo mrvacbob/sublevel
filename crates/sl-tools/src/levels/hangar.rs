@@ -307,7 +307,6 @@ pub fn build() -> Level {
     for &(x, y) in &pylons {
         rects.push([x - 0.2, x + 0.2, y - 0.2, y + 0.2]);
     }
-    let pit_lamp = LightAnim { kind: LightAnimKind::Flicker, alt_intensity: 0.5, period: 1.7, phase: 0.0 };
     let bay_pulse = LightAnim { kind: LightAnimKind::Smooth, alt_intensity: 0.6, period: 6.0, phase: 0.0 };
     for id in 0..b.cell_count() as CellId {
         let tags = b.cell_ref(id).tags.clone();
@@ -341,7 +340,8 @@ pub fn build() -> Level {
         let l = if has("bay") && !has("seam") && !has("pylon") {
             b.light_anim(level, color, bay_pulse.clone())
         } else if has("pit") && !has("stairs") {
-            b.light_anim(level.min(0.45), [0.95, 0.9, 0.85], pit_lamp.clone())
+            // Steady: a whole pit flickering in unison strobes half the view.
+            b.light_cached(level.min(0.45), [0.95, 0.9, 0.85])
         } else {
             b.light_cached(level, color)
         };
