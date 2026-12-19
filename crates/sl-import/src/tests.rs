@@ -195,7 +195,7 @@ fn shapes_bitmap_decodes_in_each_orientation() {
     assert_eq!(reds(Orient::WallPlain, false).0, [1, 3, 2, 4]); // row-major: top row first
     assert_eq!(reds(Orient::Wall, false).0, [3, 1, 4, 2]); // mirrored left-right
     assert_eq!(reds(Orient::Floor, false).0, [3, 4, 1, 2]);
-    assert_eq!(reds(Orient::Sky, false).0, [1, 2, 3, 4]);
+    assert_eq!(reds(Orient::Sky, false).0, [3, 4, 1, 2]); // transposed and flipped upright
     // Index 0 is only transparent when asked for (or in run-length data).
     let zero = synthetic_file(2, 2, true, false, &[0, 2, 3, 4], &ramp());
     let src = TextureSource::new(ShapesFile::parse(zero).unwrap());

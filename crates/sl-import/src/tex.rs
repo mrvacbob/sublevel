@@ -21,7 +21,9 @@ pub enum Orient {
     /// Floor or ceiling: stored bitmaps are sampled transposed, with world +y running down the image.
     Floor,
     /// Landscape: the engine reads stored rows as scanlines, so the image is the transpose of
-    /// the wall reading (a 270x512 column-order bitmap becomes 512 wide, 270 tall).
+    /// the wall reading (a 270x512 column-order bitmap becomes 512 wide, 270 tall), and the
+    /// stored scanlines run bottom to top, so it is also flipped vertically to come out upright
+    /// (checked against upright remakes of the same landscapes: sky at the top, ground below).
     Sky,
 }
 
@@ -126,7 +128,7 @@ impl TextureSource {
                     Orient::Wall => (iw - 1 - x, y),
                     Orient::WallPlain => (x, y),
                     Orient::Floor => (iw - 1 - y, x),
-                    Orient::Sky => (y, x),
+                    Orient::Sky => (iw - 1 - y, x),
                 };
                 let idx = bm.at(sx, sy);
                 let px = &mut rgba[(y * w + x) * 4..][..4];

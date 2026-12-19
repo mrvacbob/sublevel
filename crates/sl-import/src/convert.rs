@@ -500,6 +500,20 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
             verts.reverse();
             edges = (0..n).map(|k| edges[(2 * n - 2 - k) % n].clone()).collect();
         }
+        // Distinct source endpoints at one position were merged above, which can leave a vertex
+        // repeated consecutively (a zero-length edge). Drop the repeat and its edge: edge k-1
+        // then runs to the same position. A reciprocal edge in the neighbour is dropped the same
+        // way, since it uses the same merged vertices.
+        let mut k = 0;
+        while verts.len() > 3 && k < verts.len() {
+            if verts[k] == verts[(k + 1) % verts.len()] {
+                verts.remove(k);
+                edges.remove(k);
+                cx.rep.bump("zero_length_edges_dropped");
+            } else {
+                k += 1;
+            }
+        }
         let mut tags = Vec::new();
         if platform.as_ref().is_some_and(|p| p.is_door) {
             tags.push("door".to_string());
