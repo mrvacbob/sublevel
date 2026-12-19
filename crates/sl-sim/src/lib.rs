@@ -5,9 +5,16 @@ use sl_map::{Cell, CellId, Level, SurfaceMode, UNITS};
 const U: f64 = UNITS as f64;
 pub const DT: f64 = 1. / 120.;
 pub const EYE: f64 = 0.66 * U;
-const HEIGHT: f64 = 0.8 * U;
-const R: f64 = 0.24 * U;
-const STEP: f64 = 0.335 * U;
+/// 819 map units, as in the classic physics files (0.8 WU truncated), so 0.8 WU arches fit.
+pub const HEIGHT: f64 = 819.;
+pub const R: f64 = 0.24 * U;
+pub const STEP: f64 = 0.335 * U;
+const GRAVITY: f64 = 16. * U;
+const JUMP: f64 = 5.1 * U;
+/// Highest ledge a standing jump gets the feet onto: the apex plus a step.
+pub const REACH: f64 = JUMP * JUMP / (2. * GRAVITY) + STEP;
+/// Seconds a door stays open after the player leaves, and a lift waits at its far end.
+const HOLD: f64 = 1.5;
 
 fn roof(c: &Cell) -> f64 {
     if c.ceiling.mode == SurfaceMode::Sky {
@@ -36,7 +43,10 @@ struct Motor {
     target: [i32; 2],
     travel: f64,
     phase: f64,
+    /// +1 toward `target`, -1 toward `rest`.
+    dir: f64,
     hold: f64,
+    touched: bool,
 }
 
 pub struct Walker {
@@ -67,7 +77,9 @@ impl Walker {
                     target,
                     travel: travel.max(1.),
                     phase: 0.,
+                    dir: -1.,
                     hold: 0.,
+                    touched: false,
                 })
             })
             .collect();
@@ -94,50 +106,59 @@ impl Walker {
         self.vz = 0.;
         self.eye_offset = 0.;
     }
+    pub fn grounded(&self) -> bool {
+        self.grounded
+    }
     pub fn eye(&self) -> [f64; 3] {
         [self.xy.x, self.xy.y, self.feet + EYE + self.eye_offset]
     }
 
     // Write live heights directly to the instance used for visibility and drawing.
+    // Doors open while the player is near and close HOLD seconds after. Lifts run to their
+    // other end when stepped on or walked into, wait HOLD seconds, and return.
     fn animate(&mut self, l: &mut Level) -> bool {
         let mut dirty = false;
         for m in &mut self.motors {
             let c = &l.cells[m.id as usize];
             let p = c.platform.as_ref().unwrap();
-            let riding = self.cell == m.id && self.grounded;
-            let door = p.is_door;
-            let active = if door {
-                self.cell == m.id
-                    || segments(l, c)
-                        .any(|(a, b, _)| nearest(self.xy, a, b).distance(self.xy) < 1.5 * U)
-            } else {
-                riding
+            // Only within the platform's height span, so stacked rooms don't trigger it.
+            let span = m.rest[0].min(m.target[0]) as f64 - U..=m.rest[1].max(m.target[1]) as f64;
+            let near = |reach: f64| {
+                (span.contains(&self.feet) || span.contains(&(self.feet + HEIGHT)))
+                    && (self.cell == m.id
+                        || segments(l, c).any(|(a, b, _)| nearest(self.xy, a, b).distance(self.xy) < reach))
             };
-            if active {
-                m.hold = 1.5;
+            if p.is_door {
+                m.hold = if near(1.5 * U) { HOLD } else { m.hold - DT };
+                // Some maps encode the closed position as the extended endpoint.
+                let reversed = m.target[1] - m.target[0] < m.rest[1] - m.rest[0];
+                m.dir = if (m.hold > 0.) != reversed { 1. } else { -1. };
             } else {
-                m.hold -= DT;
+                let touch = near(R + 0.1 * U);
+                if touch && !m.touched {
+                    (m.dir, m.hold) = (1., HOLD);
+                }
+                m.touched = touch;
+                if m.phase == 1. {
+                    m.hold -= DT;
+                    if m.hold <= 0. {
+                        m.dir = -1.;
+                    }
+                }
             }
-            // Some maps encode the closed position as the extended endpoint.
-            let reversed = door && m.target[1] - m.target[0] < m.rest[1] - m.rest[0];
-            let extend = (m.hold > 0.) != reversed;
-            let delta = if p.speed > 0 { p.speed as f64 } else { U } * DT / m.travel;
-            let phase = (m.phase + if extend { delta } else { -delta }).clamp(0., 1.);
+            let speed = if p.speed > 0 { p.speed as f64 } else { U };
+            let phase = (m.phase + m.dir * speed * DT / m.travel).clamp(0., 1.);
             if phase == m.phase {
                 continue;
             }
-            let at = |i: usize| {
-                (m.rest[i] as f64 + phase * (m.target[i] - m.rest[i]) as f64).round() as i32
-            };
+            let at = |i: usize| (m.rest[i] as f64 + phase * (m.target[i] - m.rest[i]) as f64).round() as i32;
             let (floor, ceil) = (at(0), at(1));
-            if self.cell == m.id
-                && c.ceiling.mode != SurfaceMode::Sky
-                && ((ceil - floor) as f64) < HEIGHT
-            {
+            // Never squeeze the player: wait instead.
+            if self.cell == m.id && c.ceiling.mode != SurfaceMode::Sky && ((ceil - floor) as f64) < HEIGHT {
                 continue;
             }
             m.phase = phase;
-            if riding {
+            if self.cell == m.id && self.grounded {
                 self.feet += (floor - c.floor_h) as f64;
             }
             dirty |= (floor, ceil) != (c.floor_h, c.ceil_h);
@@ -218,12 +239,14 @@ impl Walker {
                     }
                     let s = side(start).max(0.);
                     let t = s / (s - side(p));
-                    // Split walls may have multiple collinear portal edges.
+                    // Split walls have collinear edges with the same t: take the one hit.
                     let hit = start.lerp(p, t);
-                    (hit.distance_squared(nearest(hit, a, b)) < 1e-10).then_some((t, nb))
+                    Some((t, hit.distance_squared(nearest(hit, a, b)), nb))
                 })
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            let Some((t, nb)) = exit else {
+                .min_by(|a, b| {
+                    if (a.0 - b.0).abs() < 1e-9 { a.1.total_cmp(&b.1) } else { a.0.total_cmp(&b.0) }
+                });
+            let Some((t, _, nb)) = exit else {
                 self.xy = p;
                 self.cell = id;
                 return;
@@ -248,8 +271,9 @@ impl Walker {
         let wish = direction.clamp_length_max(1.) * speed;
         let accel = if self.grounded { 32. } else { 6. };
         self.velocity += (wish - self.velocity).clamp_length_max(accel * U * DT);
+        let was_grounded = self.grounded && !jump;
         if jump && self.grounded {
-            self.vz = 5.1 * U;
+            self.vz = JUMP;
         }
         let (p, mut floor, mut top) = self.slide(l, self.xy + self.velocity * DT);
         self.cross(l, p);
@@ -261,14 +285,16 @@ impl Walker {
             self.eye_offset = (self.eye_offset + self.feet - floor).max(-0.42 * U);
             self.feet = floor;
         }
-        self.vz -= 16. * U * DT;
+        self.vz -= GRAVITY * DT;
         self.feet += self.vz * DT;
         if self.feet + HEIGHT > top {
             self.feet = top - HEIGHT;
             self.vz = self.vz.min(0.);
         }
-        self.grounded = self.feet <= floor;
+        // Walking down a step keeps contact; the eye catches up smoothly.
+        self.grounded = self.feet <= floor || (was_grounded && self.feet - floor <= STEP);
         if self.grounded {
+            self.eye_offset = (self.eye_offset + (self.feet - floor).max(0.)).min(0.42 * U);
             self.feet = floor;
             self.vz = 0.;
         }

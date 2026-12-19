@@ -179,7 +179,8 @@ impl App {
         let (sy, cy) = (self.pose.yaw as f64).sin_cos();
         if self.walking {
             let direction = glam::DVec2::new(cy * fwd + sy * strafe, sy * fwd - cy * strafe);
-            self.accumulator += dt;
+            // Cap catch-up after a hitch so the sim never spirals.
+            self.accumulator = (self.accumulator + dt).min(0.25);
             let mut dirty = false;
             while self.accumulator >= sl_sim::DT {
                 dirty |= self.walker.tick(&mut self.level, direction, std::mem::take(&mut self.jump), fast > 1.0);
