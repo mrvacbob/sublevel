@@ -10,7 +10,7 @@ fn usage() -> ExitCode {
         "usage: sl-import <map file> --list\n\
          \x20      sl-import <map file> --level N [--out file.json] [--svg file.svg] [--closed-doors] [--shapes file]\n\
          \x20      sl-import <map file> --all [--out dir] [--closed-doors] [--shapes file] [--contact-sheet file.png]\n\
-         \x20      (texture options: --wall-u-left-to-right)"
+         \x20      (texture options: --legacy-mirrored-walls)"
     );
     ExitCode::from(2)
 }
@@ -106,7 +106,7 @@ fn run() -> Result<bool, String> {
             "--list" => list = true,
             "--all" => all = true,
             "--closed-doors" => opts.closed_doors = true,
-            "--wall-u-left-to-right" => opts.wall_u_left_to_right = true,
+            "--legacy-mirrored-walls" => opts.legacy_mirrored_walls = true,
             "--level" => level_n = Some(val("--level")?.parse::<usize>().map_err(|e| format!("--level: {e}"))?),
             "--out" => out = Some(PathBuf::from(val("--out")?)),
             "--svg" => svg_out = Some(PathBuf::from(val("--svg")?)),

@@ -14,9 +14,9 @@ use std::rc::Rc;
 /// How the image is laid out relative to the stored bitmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Orient {
-    /// Wall on a cell edge whose direction is opposite to the source line: mirrored left-right.
+    /// Wall image mirrored left-right (only for edges whose u direction disagrees with the source).
     Wall,
-    /// Wall on a cell edge that kept the source direction: image order as stored.
+    /// Upright wall image, as stored (the normal case).
     WallPlain,
     /// Floor or ceiling: stored bitmaps are sampled transposed, with world +y running down the image.
     Floor,
@@ -51,8 +51,8 @@ impl TexKey {
             n += &format!("_k{}", self.clut());
         }
         n += match self.orient {
-            Orient::Wall => "",
-            Orient::WallPlain => "_p",
+            Orient::Wall => "_m",
+            Orient::WallPlain => "",
             Orient::Floor => "_f",
             Orient::Sky => "_s",
         };

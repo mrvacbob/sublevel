@@ -19,10 +19,10 @@ pub struct Options {
     pub closed_doors: bool,
     /// Shapes-file bitmaps to export as textures; without it materials are flat colours.
     pub textures: Option<Rc<TextureSource>>,
-    /// Make wall u run left to right as seen from inside the cell instead of along the edge
-    /// from its first vertex (which, in a counter-clockwise cell, runs right to left). Only
-    /// meaningful for the exported images and offsets; see the notes on `Ctx::material`.
-    pub wall_u_left_to_right: bool,
+    /// Old contract: wall u along the edge from its first vertex (right to left seen from
+    /// inside), which needs mirrored wall images. Default is the current contract, u left to
+    /// right seen from inside, with upright images.
+    pub legacy_mirrored_walls: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -138,7 +138,7 @@ struct Ctx<'a> {
     edge_len: f64,
     /// Wall images for this edge are mirrored relative to the stored bitmap.
     edge_mirrored: bool,
-    wall_u_left_to_right: bool,
+    legacy_mirrored_walls: bool,
 }
 
 impl Ctx<'_> {
@@ -164,10 +164,11 @@ impl Ctx<'_> {
     /// Source conventions, from the engine's rasteriser: a wall's texture column grows from the
     /// line's first endpoint (source order) by `x0`, its row grows downward from the top of the
     /// wall piece by `y0`; a floor samples stored column `world_y + oy`, position `world_x + ox`.
-    /// Native: u grows along the cell edge from its first vertex, floor uv = (x, y) with +y
-    /// north. So walls whose native edge runs against the source line (all of them, in practice:
-    /// source polygons are clockwise) get a mirrored image and `u0 = -(len + x0)`, floors get a
-    /// transposed image and `v0 = -oy`; everything mod 1024.
+    /// Native: u grows left to right as seen from inside, i.e. from the edge's second vertex
+    /// toward its first; floor uv = (x, y) with +y north. Native edges run against the source
+    /// line in practice (source polygons are clockwise), so walls keep the upright image and
+    /// `u0 = x0`. Edges that kept the source direction (never seen) get a mirrored image and
+    /// `u0 = -(len + x0)`. Floors get a transposed image and `v0 = -oy`; everything mod 1024.
     fn material(&mut self, tex: u16, offset: [i16; 2], mode: SurfaceMode, place: Place) -> (u32, [i32; 2]) {
         let raw = [offset[0] as i32, offset[1] as i32];
         let Some(src) = self.tex.clone().filter(|_| tex != UNONE) else {
@@ -285,7 +286,7 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
         tex: opts.textures.clone(),
         edge_len: 0.0,
         edge_mirrored: false,
-        wall_u_left_to_right: opts.wall_u_left_to_right,
+        legacy_mirrored_walls: opts.legacy_mirrored_walls,
     };
     let np = raw.polys.len();
 
@@ -433,7 +434,7 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
             {
                 let (a, b) = (raw.points[p.ep[e] as usize], raw.points[p.ep[(e + 1) % n] as usize]);
                 cx.edge_len = ((a[0] as f64 - b[0] as f64).hypot(a[1] as f64 - b[1] as f64)).max(0.0);
-                cx.edge_mirrored = polys[pi].reverse != cx.wall_u_left_to_right;
+                cx.edge_mirrored = polys[pi].reverse == cx.legacy_mirrored_walls;
             }
             let mut edge = Edge::default();
             match (nb, side) {
