@@ -318,7 +318,12 @@ impl Walker {
                 self.tele_armed = true;
                 self.tele_time = 0.;
             }
-            Some(dest) if self.tele_armed && self.grounded => {
+            // Never into a cell too low to stand in (a closed door opens once the player is in it).
+            Some(dest)
+                if self.tele_armed
+                    && self.grounded
+                    && l.cells.get(dest as usize).is_some_and(|d| d.platform.is_some() || roof(d) - d.floor_h as f64 >= HEIGHT) =>
+            {
                 self.tele_time += DT;
                 if self.tele_time >= TELEPORT_DELAY {
                     let d = &l.cells[dest as usize];
@@ -327,7 +332,6 @@ impl Walker {
                     self.place(l, dest, [at.x, at.y, floor + EYE]);
                     self.tele_armed = false;
                     self.tele_time = 0.;
-                    return true;
                 }
             }
             Some(_) => {
