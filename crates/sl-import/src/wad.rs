@@ -120,7 +120,33 @@ pub fn c_string(bytes: &[u8]) -> String {
 }
 
 impl WadFile {
-    pub fn parse(data: Vec<u8>) -> Result<WadFile> {
+    /// Parse a container, either bare or inside a MacBinary wrapper (128-byte header, then
+    /// the data fork).
+    pub fn parse(mut data: Vec<u8>) -> Result<WadFile> {
+        match Self::parse_plain(data.clone()) {
+            Ok(f) => Ok(f),
+            Err(first) => {
+                let name_len = data.get(1).copied().unwrap_or(0);
+                let fork = data.get(83..87).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+                match fork {
+                    Some(len)
+                        if data.len() > 128
+                            && data[0] == 0
+                            && data[74] == 0
+                            && (1..=63).contains(&name_len)
+                            && len <= data.len() - 128 =>
+                    {
+                        data.drain(..128);
+                        data.truncate(len);
+                        Self::parse_plain(data).map_err(|_| first)
+                    }
+                    _ => Err(first),
+                }
+            }
+        }
+    }
+
+    fn parse_plain(data: Vec<u8>) -> Result<WadFile> {
         let mut r = Reader::new(&data, "wad header");
         let version = r.i16()?;
         let data_version = r.i16()?;

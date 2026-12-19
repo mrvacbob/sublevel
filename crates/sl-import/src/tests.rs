@@ -153,3 +153,16 @@ fn two_polygons_become_two_cells_with_reciprocal_portal() {
     // Round-trips through the native JSON format.
     assert_eq!(sl_map::Level::from_json(&level.to_json()).unwrap(), level);
 }
+
+#[test]
+fn macbinary_wrapper_is_unwrapped() {
+    let inner = container(&two_square_level(), "Wrapped");
+    let mut f = vec![0u8; 128];
+    f[1] = 3;
+    f[2..5].copy_from_slice(b"Map");
+    f[83..87].copy_from_slice(&(inner.len() as u32).to_be_bytes());
+    f.extend_from_slice(&inner);
+    f.extend_from_slice(&[7u8; 300]); // resource fork, ignored
+    let file = WadFile::parse(f).unwrap();
+    assert_eq!(list_levels(&file)[0].name, "Wrapped");
+}
