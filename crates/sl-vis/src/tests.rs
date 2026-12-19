@@ -125,3 +125,45 @@ fn separate_windows() {
     assert!(!ids.contains(&u32::MAX));
     assert!(ids.contains(&1));
 }
+
+#[test]
+fn two_doorways_preserve_visibility_and_isolate_overlap() {
+    let mut level = doorway();
+    // Split the opening at its midpoint into two adjacent portal edges.
+    level.vertices.push([2 * UNITS, 0]);
+    for (id, edge, neighbor) in [(0, 2, 1), (1, 3, 0)] {
+        let c = &mut level.cells[id];
+        c.verts.insert(edge + 1, 8);
+        c.edges.insert(
+            edge + 1,
+            Edge {
+                neighbor: Some(neighbor),
+                ..Edge::default()
+            },
+        );
+    }
+    level.cells.push(room(&[2, 6, 7, 3], 0));
+    assert!(no_errors(&level));
+
+    // The destination has no exits, so projecting each door gives the
+    // entire unmerged traversal beyond the start cell.
+    let view = View::new(&level, camera(0), 800, 450);
+    let merged = visible(&level, camera(0), 800, 450);
+    assert_eq!(merged[0].cell, 0);
+    let start = &level.cells[0];
+    let mut doors = 0;
+    for (a, b, edge) in view.exits(start) {
+        let Some(cell) = edge.neighbor else { continue };
+        let (lo, hi) = start.opening(&level.cells[cell as usize]);
+        if !view
+            .project(&wall(a, b, lo, hi), &merged[0].clip)
+            .is_empty()
+        {
+            doors += 1;
+            assert!(merged.iter().any(|v| v.cell == cell));
+        }
+    }
+    assert_eq!(doors, 2);
+    assert_eq!(merged.len(), 2);
+    assert!(merged.iter().all(|v| v.cell != 2));
+}
