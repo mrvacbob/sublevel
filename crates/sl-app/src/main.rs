@@ -3,9 +3,11 @@
 //! cargo run -p sl-app -- <level.json> [--screenshot out.png] [--pos x,y,h --cell n --yaw r --pitch r]
 //!                                     [--size WxH] [--portal | --depth N | --all] [--bench N]
 //!                                     [--bands 4|6|off] [--bloom off|smooth|bands] [--desat on|off]
-//!                                     [--textures on|off] [--time s] [--sdr] [--frames N]
+//!                                     [--textures on|off] [--bright-bands on|off] [--time s]
+//!                                     [--sdr] [--frames N]
 //!
-//! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures); P prints
+//! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures, H bright
+//! bands); P prints
 //! the full argument list for the current view. `--time` sets the light-animation clock for
 //! screenshots. `--sdr` forces SDR output in the window (HDR is used when the surface offers
 //! extended-range output). `--frames N` closes the window after N frames.
@@ -64,10 +66,11 @@ pub fn look_args(look: &Look) -> String {
     let onoff = |b: bool| if b { "on" } else { "off" };
     let bands = if look.bands == 0 { "off".to_string() } else { look.bands.to_string() };
     format!(
-        "--bands {bands} --bloom {} --desat {} --textures {} --time {:.2}",
+        "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --time {:.2}",
         look.bloom.name(),
         onoff(look.recede),
         onoff(look.textures),
+        onoff(look.bright_bands),
         look.time
     )
 }
@@ -140,7 +143,7 @@ fn usage() -> ! {
         "usage: sl-app <level.json> [--screenshot out.png] [--pos x,y,h] [--cell n] [--yaw r] [--pitch r]\n\
          \x20             [--size WxH] [--portal | --depth N | --all] [--bench N]\n\
          \x20             [--bands 4|6|off] [--bloom off|smooth|bands] [--desat on|off] [--textures on|off]\n\
-         \x20             [--time s] [--sdr] [--frames N]"
+         \x20             [--bright-bands on|off] [--time s] [--sdr] [--frames N]"
     );
     std::process::exit(2)
 }
@@ -200,6 +203,7 @@ fn parse_args() -> Args {
             "--bloom" => a.look.bloom = it.next().as_deref().and_then(BloomMode::parse).unwrap_or_else(|| usage()),
             "--desat" => a.look.recede = onoff(it.next()),
             "--textures" => a.look.textures = onoff(it.next()),
+            "--bright-bands" => a.look.bright_bands = onoff(it.next()),
             "--time" => a.look.time = num(it.next()),
             "--sdr" => a.sdr = true,
             "--frames" => a.frames = num(it.next()),

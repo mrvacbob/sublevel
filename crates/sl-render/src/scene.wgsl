@@ -17,6 +17,8 @@ struct Globals {
     look1: vec4<f32>,
     // rgb warm key colour, a warm key strength.
     warm: vec4<f32>,
+    // x bright bands on (0/1), y threshold, z steps, w top (multiple of full light).
+    look2: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -96,6 +98,20 @@ fn band(x: f32, n: f32, w: f32) -> f32 {
     let e = clamp(w, 1e-3, 0.5);
     let q = (i + smoothstep(1.0 - e, 1.0, k - i)) / n;
     return q * q + max(x - cap, 0.0);
+}
+
+// Bright bands: light above `t` steps up in `n` hard (antialiased) steps to `top` times full
+// light, into HDR headroom. Below `t` the input passes through.
+fn bright_band(x: f32, t: f32, n: f32, top: f32, w: f32) -> f32 {
+    if x <= t || n < 1.0 {
+        return x;
+    }
+    let s = (x - t) / max(1.0 - t, 1e-3) * n;
+    let i = floor(s);
+    let e = clamp(w, 1e-3, 0.5);
+    let q = min(i + smoothstep(1.0 - e, 1.0, s - i), n);
+    // Steps are evenly spaced in log space, so each reads as the same jump in brightness.
+    return t * pow(top / t, q / n);
 }
 
 fn luma(c: vec3<f32>) -> f32 {
@@ -181,7 +197,11 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(select(grad, texel.rgb, has_tex) + i.emissive, 1.0);
     }
 
-    let lit = max(band(intensity, bands, edge), g.look0.y);
+    var lit = max(band(intensity, bands, edge), g.look0.y);
+    if g.look2.x > 0.5 {
+        let bright_edge = fwidth(intensity / max(1.0 - g.look2.y, 1e-3) * g.look2.z);
+        lit = bright_band(lit, g.look2.y, g.look2.z, g.look2.w, bright_edge);
+    }
     let key = smoothstep(0.4, 1.0, lit) * g.warm.a;
     let light_rgb = lv.rgb * lit * mix(vec3<f32>(1.0), g.warm.rgb, key);
     var c = albedo * light_rgb;

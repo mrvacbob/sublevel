@@ -210,7 +210,17 @@ pub struct Look {
     pub time: f32,
     /// Display headroom over SDR white for extended-range outputs (ignored for SDR formats).
     pub hdr_headroom: f32,
+    /// Bright bands: light above `bright_threshold` is quantized into `BRIGHT_STEPS` hard steps
+    /// that push up to `bright_top` times full light, into HDR headroom, instead of a smooth
+    /// roll-off. The tonemap is monotonic, so SDR output still shows the steps.
+    pub bright_bands: bool,
+    pub bright_threshold: f32,
+    pub bright_top: f32,
 }
+
+/// Number of steps above `Look::bright_threshold` when bright bands are on. Must match the
+/// shader's use of `look2.z`.
+pub const BRIGHT_STEPS: u32 = 3;
 
 impl Default for Look {
     fn default() -> Self {
@@ -233,6 +243,9 @@ impl Default for Look {
             bloom_threshold: 1.0,
             time: 0.0,
             hdr_headroom: 1.0,
+            bright_bands: false,
+            bright_threshold: 0.8,
+            bright_top: 2.5,
         }
     }
 }
@@ -298,6 +311,7 @@ struct Globals {
     look0: [f32; 4],
     look1: [f32; 4],
     warm: [f32; 4],
+    look2: [f32; 4],
 }
 
 #[repr(C)]
@@ -856,6 +870,7 @@ impl Renderer {
             look0: [look.bands as f32, look.ambient, look.headlight, look.headlight_range],
             look1: [look.recede_distance, on(look.recede), on(look.textures), self.lights.len() as f32],
             warm: [look.warm_key[0], look.warm_key[1], look.warm_key[2], look.warm_strength],
+            look2: [on(look.bright_bands), look.bright_threshold, BRIGHT_STEPS as f32, look.bright_top],
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         let mips = t.bloom_views.len();

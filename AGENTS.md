@@ -33,6 +33,7 @@ End with: what works, what you looked at to check it, what's stubbed, any format
 - Foreground pops: interactive things get bright, saturated, cel-painted colour with a warm yellow key and hard 2-3 band shading.
 - Background recedes: architecture is dimmer and less saturated, more so with distance.
 - Dark areas use quantized light falloff: visible stepped bands, not a smooth gradient to black.
+- Unusually bright areas may also step: quantized bands above the normal range, extending into HDR headroom.
 
 ## Texture contract
 - `Material.texture` is a path relative to the level JSON's directory, e.g. `textures/tex_c17_b5.png` (sRGB PNG, may have alpha).
@@ -40,4 +41,7 @@ End with: what works, what you looked at to check it, what's stubbed, any format
   Walls: u runs left to right as seen from inside the cell (from the edge's second vertex toward its first, since cells
   wind counter-clockwise), v runs downward from the top of that wall piece; then add offset / 1024. Texture files are
   stored upright and unmirrored, so lettering reads correctly both in an image viewer and in the world.
+- Sky (`SurfaceMode::Sky`) ignores surface uv: the texture is a panorama looked up by view direction, also stored
+  upright and unmirrored (sky at the top, ground at the bottom). u increases as the view turns right (clockwise seen
+  from above) and the image repeats a few times around the horizon; v runs down, centred on the horizon.
 - A missing or unreadable texture falls back to `Material.color`.

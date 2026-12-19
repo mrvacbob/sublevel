@@ -5,7 +5,7 @@
 //! portal is correct where cells overlap; the others are for debugging), [ and ] change the BFS
 //! depth, P prints `--screenshot` arguments for the current view (including the look flags).
 //! Look keys: B bands 4 / 6 / off, N bloom off / smooth / bands, G distance desaturation,
-//! T textures.
+//! T textures, H bright bands (stepped light above the normal range, into HDR headroom).
 //!
 //! Output is HDR (Rgba16Float, extended linear sRGB, EDR on macOS) when the surface offers it,
 //! unless `--sdr`; the tonemap's shoulder follows the display's live EDR headroom.
@@ -292,13 +292,14 @@ impl App {
                         let look = self.gfx.as_ref().map_or(self.opts.look, |g| g.renderer.look);
                         println!("{} {}", self.pose.args(), look_args(&look));
                     }
-                    KeyCode::KeyB | KeyCode::KeyN | KeyCode::KeyG | KeyCode::KeyT => {
+                    KeyCode::KeyB | KeyCode::KeyN | KeyCode::KeyG | KeyCode::KeyT | KeyCode::KeyH => {
                         if let Some(g) = &mut self.gfx {
                             let l = &mut g.renderer.look;
                             match code {
                                 KeyCode::KeyB => l.bands = next_bands(l.bands),
                                 KeyCode::KeyN => l.bloom = l.bloom.next(),
                                 KeyCode::KeyG => l.recede = !l.recede,
+                                KeyCode::KeyH => l.bright_bands = !l.bright_bands,
                                 _ => l.textures = !l.textures,
                             }
                             self.opts.look = Look { time: self.opts.look.time, ..*l };
