@@ -6,6 +6,12 @@
 //   colour = shadow_style(albedo, lit) * lit * light colour * warm/cool key
 //   colour = desaturate + dim with distance (after banding, smooth), then haze, + emissive + glow.
 // Emissive, glow masks and sky bypass banding; emissive goes above 1.0 for bloom / HDR.
+//
+// Materials (look5.x): a normal map perturbs the normal used for the world-space key shade, so
+// bevels and seams step through the same bands (a flat, unbumped wall still gets exactly one
+// band). A roughness / metalness highlight from the warm key and the camera fill is added after
+// banding, unbanded and smooth, so it can never draw band arcs on flat walls; only where the
+// normal map bends the surface is it sharpened into a hard cel glint. Highlights may exceed 1.0.
 
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -28,6 +34,9 @@ struct Globals {
     // rgb bright-band tint, a backdrop sky layer (negative: none, draw the clear colour).
     bright_tint: vec4<f32>,
     inv_view_proj: mat4x4<f32>,
+    // x materials on (0/1), y debug output (0 shaded, 1 albedo, 2 emissive, 3 normal,
+    // 4 depth, 5 cell id).
+    look5: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -37,6 +46,7 @@ const MAX_LIGHTS: u32 = 1024u;
 @group(0) @binding(2) var tex: texture_2d_array<f32>;
 @group(0) @binding(3) var samp: sampler;
 @group(0) @binding(4) var glow_tex: texture_2d_array<f32>;
+@group(0) @binding(5) var normal_tex: texture_2d_array<f32>;
 
 // Convex screen-space clip region of the cell being drawn (its portal window), as half-planes
 // in framebuffer pixels: a fragment is kept when dot(p.xy, frag.xy) + p.z >= 0 for every plane.
@@ -72,6 +82,9 @@ struct VsIn {
     @location(5) light: u32,
     @location(6) info: u32,
     @location(7) cell: u32,
+    @location(8) tangent: vec4<f32>,
+    @location(9) pbr: u32,
+    @location(10) material: u32,
 };
 
 struct VsOut {
@@ -83,6 +96,9 @@ struct VsOut {
     @location(4) emissive: vec3<f32>,
     @location(5) @interpolate(flat) light: u32,
     @location(6) @interpolate(flat) info: u32,
+    @location(7) tangent: vec4<f32>,
+    @location(8) @interpolate(flat) pbr: u32,
+    @location(9) @interpolate(flat) cell: u32,
 };
 
 // Sky lookup for a view direction: cylindrical, `SKY_SPAN` radians tall. Returns uv and the
@@ -149,6 +165,9 @@ fn vs_main(v: VsIn) -> VsOut {
     o.emissive = v.emissive;
     o.light = v.light;
     o.info = v.info;
+    o.tangent = v.tangent;
+    o.pbr = v.pbr;
+    o.cell = v.cell;
     return o;
 }
 
@@ -182,6 +201,15 @@ fn bright_band(x: f32, t: f32, n: f32, top: f32, w: f32) -> f32 {
     let q = min(i + smoothstep(1.0 - e, 1.0, s - i), n);
     // Steps are evenly spaced in log space, so each reads as the same jump in brightness.
     return t * pow(top / t, q / n);
+}
+
+// Flat, distinct colour for an id (capture sets).
+fn id_color(id: u32) -> vec3<f32> {
+    var h = id * 0x9E3779B1u + 0x7F4A7C15u;
+    h = (h ^ (h >> 15u)) * 0x2C1B3C6Du;
+    h = h ^ (h >> 12u);
+    let c = vec3<f32>(f32(h & 255u), f32((h >> 8u) & 255u), f32((h >> 16u) & 255u)) / 255.0;
+    return 0.15 + 0.85 * c;
 }
 
 fn luma(c: vec3<f32>) -> f32 {
@@ -229,12 +257,33 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     let duv_dy = select(dpdy(uv), vec2<f32>(dazs.y, dsv.y), is_sky);
     let suv = select(uv, sky_uv, is_sky);
 
+    // Normal map (sampled here, in uniform control flow). A zero texel means "no map".
+    let layer0 = i.info & NO_LAYER;
+    let size0 = vec2<f32>(textureDimensions(tex, 0));
+    let fuv0 = sharp_uv(suv, size0, duv_dx, duv_dy);
+    let ni = i32(min(layer0, textureNumLayers(normal_tex) - 1u));
+    let nraw = textureSampleGrad(normal_tex, samp, fuv0, ni, duv_dx, duv_dy).rg;
+    let mat_on = g.look5.x > 0.5 && layer0 != NO_LAYER && !is_sky;
+    var nm = n;
+    var bumped = 0.0;
+    if mat_on && dot(nraw, nraw) > 1e-4 {
+        let t = normalize(i.tangent.xyz - n * dot(i.tangent.xyz, n));
+        let b = cross(n, t) * i.tangent.w; // +v, down the image
+        let xy = nraw * 2.0 - 1.0;
+        let z = sqrt(max(1.0 - dot(xy, xy), 0.0));
+        nm = normalize(t * xy.x - b * xy.y + n * z);
+        bumped = clamp((1.0 - z) * 6.0, 0.0, 1.0);
+    }
+
     // Light term (scalar intensity), before banding. Only world-space quantities go in here
     // (authored light, a fixed key direction), so a flat surface gets one band; camera distance
     // dimming comes after banding.
     let lv = select(vec4<f32>(1.0), lights[min(i.light, MAX_LIGHTS - 1u)], i.light < min(MAX_LIGHTS, u32(g.look1.w)));
-    let ndl = dot(n, KEY_DIR) * 0.5 + 0.5;
-    let shade = 0.78 + 0.22 * ndl;
+    let ndl_flat = dot(n, KEY_DIR) * 0.5 + 0.5;
+    // The normal map's tilt relative to the flat normal moves the shade further than the
+    // geometry's own (squashed) half-Lambert, so bevels read; flat texels are unchanged.
+    let ndl_map = dot(nm, KEY_DIR) * 0.5 + 0.5;
+    let shade = 0.78 + 0.22 * ndl_flat + clamp(0.9 * (ndl_map - ndl_flat), -0.16, 0.12);
     let authored = lv.w * shade;
     let head_t = clamp(1.0 - dist / max(g.look0.w, 1e-3), 0.0, 1.0);
     // The headlight only fills dark surfaces, so its stepped falloff (rings) shows where it's dark.
@@ -268,6 +317,26 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     let albedo = select(i.color, texel.rgb, has_tex);
+    let dbg = u32(g.look5.y);
+    if dbg == 1u {
+        return vec4<f32>(albedo, 1.0);
+    }
+    if dbg == 3u {
+        return vec4<f32>(select(nm, -dir, is_sky) * 0.5 + 0.5, 1.0);
+    }
+    if dbg == 4u {
+        return vec4<f32>(dist, dist, dist, 1.0);
+    }
+    if dbg == 5u {
+        return vec4<f32>(id_color(i.cell), 1.0);
+    }
+    if dbg == 2u {
+        var e = i.emissive * select(vec3<f32>(1.0), texel.rgb, has_tex);
+        if has_tex && g.look3.z > 0.5 && !is_sky {
+            e += albedo * g.look3.w * glow_m;
+        }
+        return vec4<f32>(e, 1.0);
+    }
 
     if is_sky {
         // Untextured sky: vertical gradient from the material colour at the horizon.
@@ -309,6 +378,29 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     let bt = mix(vec3<f32>(1.0), g.bright_tint.rgb, bright_step);
     let light_rgb = lv.rgb * lit * mix(vec3<f32>(1.0), g.warm.rgb, key) * tint * bt;
     var c = a * light_rgb;
+    if mat_on && (i.pbr & 0x100000u) != 0u {
+        let rough = max(f32(i.pbr & 255u) / 255.0, 0.04);
+        let metal = f32((i.pbr >> 8u) & 255u) / 255.0;
+        let kind = (i.pbr >> 16u) & 15u;
+        // Metals keep some diffuse (their look lives in the albedo) and tint the highlight.
+        c *= 1.0 - 0.35 * metal;
+        let v = -dir;
+        let shin = 2.0 / (rough * rough * rough * rough) - 2.0;
+        let f0 = mix(vec3<f32>(0.04), max(albedo, vec3<f32>(0.04)), metal);
+        let gloss = (1.0 - rough) * (1.0 - rough);
+        // Warm key (fixed world direction), scaled by the surface's own light.
+        let hk = normalize(KEY_DIR + v);
+        let sk = pow(max(dot(nm, hk), 0.0), shin) * max(dot(nm, KEY_DIR), 0.0);
+        // Camera fill: light from the eye, fading like the headlight.
+        let sh = pow(max(dot(nm, v), 0.0), shin) * pow(head_t, g.look3.x);
+        var spec = (sk * lv.w * 1.2 + sh * g.look0.z * 0.25) * gloss;
+        // Hard cel glint only where the normal map bends the surface (bevels, seams): the
+        // highlight snaps to one flat level instead of a gradient.
+        spec = mix(spec, step(0.3, spec) * min(spec * 1.5, 0.6), step(0.5, bumped) * 0.5);
+        // Screens / liquids: keep the sheen subtle on emitters, full on liquids.
+        let k_amt = select(1.0, 0.4, kind == 8u);
+        c += f0 * lv.rgb * mix(vec3<f32>(1.0), g.warm.rgb, 0.5) * spec * k_amt * 2.5;
+    }
     // Architecture recedes with distance: none close up, then desaturated and dimmed. Smooth
     // and after banding, so it never draws arcs.
     let far = g.look1.y * smoothstep(g.look4.y, g.look1.x, dist);

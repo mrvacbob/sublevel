@@ -1622,6 +1622,7 @@ dependencies = [
 name = "sl-import"
 version = "0.1.0"
 dependencies = [
+ "png",
  "sl-map",
 ]
 

@@ -5,10 +5,11 @@
 //!                                     [--bands 3..8|off] [--bloom off|smooth|bands] [--desat on|off]
 //!                                     [--textures on|off] [--bright-bands on|off]
 //!                                     [--shadow-style on|off] [--glow on|off] [--time s]
-//!                                     [--sdr] [--frames N]
+//!                                     [--materials on|off] [--texset file|orig|enh|remake]
+//!                                     [--sdr] [--frames N] [--capture-set dir]
 //!
 //! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures, H bright
-//! bands, K shadow style, L glow masks); P prints
+//! bands, K shadow style, L glow masks, M materials, X texture set); P prints
 //! the full argument list for the current view. `--time` sets the light-animation clock for
 //! screenshots. `--sdr` forces SDR output in the window (HDR is used when the surface offers
 //! extended-range output). `--frames N` closes the window after N frames.
@@ -21,6 +22,7 @@
 //! old breadth-first walk and `--all` draws every cell (both for debugging only: they are wrong
 //! wherever cells overlap).
 
+mod capture;
 mod gpu;
 mod nav;
 mod screenshot;
@@ -67,15 +69,74 @@ pub fn look_args(look: &Look) -> String {
     let onoff = |b: bool| if b { "on" } else { "off" };
     let bands = if look.bands == 0 { "off".to_string() } else { look.bands.to_string() };
     format!(
-        "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --shadow-style {} --glow {} --time {:.2}",
+        "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --shadow-style {} --glow {} --materials {} --time {:.2}",
         look.bloom.name(),
         onoff(look.recede),
         onoff(look.textures),
         onoff(look.bright_bands),
         onoff(look.shadow_style),
         onoff(look.glow),
+        onoff(look.materials),
         look.time
     )
+}
+
+/// Which texture files to load. Imported levels may come with several sets side by side
+/// (`textures/` original exports, `textures_enh/` from `sl-import --enhance`, `textures_remake/`
+/// from `--remake`); a set swaps the directory of every texture, glow and normal path that
+/// lives in a `textures*` directory, falling back per file to the path in the JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TexSet {
+    /// Exactly the paths in the level file.
+    File,
+    Original,
+    Enhanced,
+    Remake,
+}
+
+impl TexSet {
+    pub fn name(self) -> &'static str {
+        match self {
+            TexSet::File => "file",
+            TexSet::Original => "orig",
+            TexSet::Enhanced => "enh",
+            TexSet::Remake => "remake",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<TexSet> {
+        [TexSet::File, TexSet::Original, TexSet::Enhanced, TexSet::Remake].into_iter().find(|t| t.name() == s)
+    }
+
+    /// X key order: original, enhanced, remake, original...
+    pub fn next(self) -> TexSet {
+        match self {
+            TexSet::Original => TexSet::Enhanced,
+            TexSet::Enhanced => TexSet::Remake,
+            TexSet::File | TexSet::Remake => TexSet::Original,
+        }
+    }
+
+    fn dir(self) -> Option<&'static str> {
+        match self {
+            TexSet::File => None,
+            TexSet::Original => Some("textures"),
+            TexSet::Enhanced => Some("textures_enh"),
+            TexSet::Remake => Some("textures_remake"),
+        }
+    }
+
+    /// Candidate paths for a material path, in order.
+    pub fn candidates(self, path: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let (Some(dir), Some((d, file))) = (self.dir(), path.rsplit_once('/')) {
+            if d.starts_with("textures") && !d.contains('/') {
+                out.push(format!("{dir}/{file}"));
+            }
+        }
+        out.push(path.to_string());
+        out
+    }
 }
 
 /// Next band setting for the B key: 3, 4, ... 8, off, 3.
@@ -88,12 +149,18 @@ pub fn next_bands(b: u32) -> u32 {
 }
 
 /// Load the level's textures relative to its file, reporting what was missing.
-fn load_textures(level: &Level, level_path: &str) -> LevelTextures {
+pub fn load_textures(level: &Level, level_path: &str, set: TexSet) -> LevelTextures {
     let base = std::path::Path::new(level_path).parent().unwrap_or(std::path::Path::new("."));
-    let t = LevelTextures::load(level, base);
+    let t = LevelTextures::load_mapped(level, base, &|p| set.candidates(p));
     let named = level.materials.iter().filter(|m| m.texture.is_some()).count();
     if named > 0 {
-        eprintln!("textures: {} loaded for {named} textured materials, {} missing", t.images.len(), t.missing.len());
+        eprintln!(
+            "textures ({}): {} loaded for {named} textured materials, {} normal maps, {} missing",
+            set.name(),
+            t.images.len(),
+            t.normal.iter().filter(|n| n.is_some()).count(),
+            t.missing.len()
+        );
         for (p, e) in t.missing.iter().take(5) {
             eprintln!("  missing {p}: {e}");
         }
@@ -139,6 +206,8 @@ struct Args {
     look: Look,
     sdr: bool,
     frames: u64,
+    texset: TexSet,
+    capture_set: Option<String>,
 }
 
 fn usage() -> ! {
@@ -166,6 +235,8 @@ fn parse_args() -> Args {
         look: Look::default(),
         sdr: false,
         frames: 0,
+        texset: TexSet::File,
+        capture_set: None,
     };
     fn num<T: std::str::FromStr>(s: Option<String>) -> T {
         s.and_then(|s| s.parse().ok()).unwrap_or_else(|| usage())
@@ -208,6 +279,9 @@ fn parse_args() -> Args {
             "--bright-bands" => a.look.bright_bands = onoff(it.next()),
             "--shadow-style" => a.look.shadow_style = onoff(it.next()),
             "--glow" => a.look.glow = onoff(it.next()),
+            "--materials" => a.look.materials = onoff(it.next()),
+            "--texset" => a.texset = it.next().as_deref().and_then(TexSet::parse).unwrap_or_else(|| usage()),
+            "--capture-set" => a.capture_set = Some(it.next().unwrap_or_else(|| usage())),
             "--time" => a.look.time = num(it.next()),
             "--sdr" => a.sdr = true,
             "--frames" => a.frames = num(it.next()),
@@ -300,10 +374,27 @@ fn main() {
         std::process::exit(1);
     }
 
-    let textures = load_textures(&level, &args.level_path);
-    let result = match &args.screenshot {
-        Some(out) => screenshot::run(&level, &textures, args.look, pose, args.vis, args.size, out, args.bench),
-        None => window::run(level, textures, window::Options { look: args.look, sdr: args.sdr, frames: args.frames }, pose, args.vis, args.size),
+    let textures = load_textures(&level, &args.level_path, args.texset);
+    let result = if let Some(dir) = &args.capture_set {
+        capture::run_headless(&level, &args.level_path, &textures, args.look, pose, args.vis, args.size, std::path::Path::new(dir))
+    } else {
+        match &args.screenshot {
+            Some(out) => screenshot::run(&level, &textures, args.look, pose, args.vis, args.size, out, args.bench),
+            None => window::run(
+                level,
+                textures,
+                window::Options {
+                    look: args.look,
+                    sdr: args.sdr,
+                    frames: args.frames,
+                    texset: args.texset,
+                    level_path: args.level_path.clone(),
+                },
+                pose,
+                args.vis,
+                args.size,
+            ),
+        }
     };
     if let Err(e) = result {
         eprintln!("error: {e}");

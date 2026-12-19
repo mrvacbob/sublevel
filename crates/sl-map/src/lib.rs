@@ -106,7 +106,7 @@ pub enum SurfaceMode {
     Animated,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
     pub name: String,
@@ -124,6 +124,23 @@ pub struct Material {
     /// proportional to their albedo, unaffected by surface light, and they feed bloom.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glow: Option<String>,
+    /// Optional material type hint for shading, one of `bare_metal`, `painted_metal`, `stone`,
+    /// `concrete`, `organic`, `glass`, `liquid`, `screen` (screens and lamps), `other`. Unknown
+    /// values are treated as `other`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Optional surface roughness 0 (mirror) ..1 (chalk). Drives highlight size and strength.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness: Option<f32>,
+    /// Optional metalness 0..1: metals tint their highlight by the albedo and get less diffuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metalness: Option<f32>,
+    /// Optional tangent-space normal map for `texture`: a PNG path relative to the level JSON's
+    /// directory, same uv layout as the texture (any size). OpenGL convention: red is +u
+    /// (rightward in the image), green is up in the image (-v), blue points out of the surface;
+    /// alpha, if present, is a height map (unused by the renderer so far).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
