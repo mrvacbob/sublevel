@@ -3,7 +3,7 @@
 //!
 //! Everything is bounds-checked; malformed input yields `ImportError`, never a panic.
 
-use crate::wad::{macbinary_data_fork, ImportError, Reader, Result};
+use crate::wad::{macbinary_data_fork, macbinary_resource_fork, ImportError, Reader, Result};
 
 pub const COLLECTIONS: usize = 32;
 const HEADER_BYTES: usize = 32;
@@ -16,11 +16,16 @@ const MAX_COUNT: usize = 4096;
 struct Header {
     offset: i32,
     offset16: i32,
+    /// Byte length of the collection when known (first-game resources); later files read to the end.
+    len: Option<usize>,
 }
 
 pub struct ShapesFile {
     data: Vec<u8>,
     headers: Vec<Header>,
+    /// First-game container: collections are `.256` resources in a resource fork, and bitmaps use
+    /// the older opcode run-length coding.
+    m1: bool,
 }
 
 /// One colour-table entry, 8 bits per channel.
@@ -36,6 +41,7 @@ pub struct Collection<'a> {
     /// bitmap index per low-level shape.
     shape_bitmap: Vec<i16>,
     bitmap_offsets: Vec<u32>,
+    m1: bool,
 }
 
 /// An 8-bit indexed bitmap in its stored order. Gaps in run-length data are index 0.
@@ -68,11 +74,71 @@ impl ShapesFile {
     pub fn parse(data: Vec<u8>) -> Result<ShapesFile> {
         match Self::parse_plain(data.clone()) {
             Ok(f) => Ok(f),
-            Err(first) => match macbinary_data_fork(&data) {
-                Some(fork) => Self::parse_plain(fork.to_vec()).map_err(|_| first),
-                None => Err(first),
-            },
+            Err(first) => {
+                let fork = macbinary_data_fork(&data).and_then(|f| Self::parse_plain(f.to_vec()).ok());
+                if let Some(f) = fork {
+                    return Ok(f);
+                }
+                // First-game files keep everything in the resource fork (MacBinary-wrapped, or
+                // a bare resource fork).
+                if let Some(rf) = macbinary_resource_fork(&data) {
+                    if let Ok(f) = Self::parse_m1(rf) {
+                        return Ok(f);
+                    }
+                }
+                Self::parse_m1(&data).map_err(|_| first)
+            }
         }
+    }
+
+    /// Resource fork: 16-byte header (data offset, map offset, data length, map length), data
+    /// area of length-prefixed resources, and a map with a type list and reference lists. The
+    /// collections are resources of type `.256` with ids 128 + collection number.
+    fn parse_m1(rf: &[u8]) -> Result<ShapesFile> {
+        let mut h = Reader::new(rf, "resource fork header");
+        let (data_off, map_off, _data_len, map_len) = (h.u32()? as usize, h.u32()? as usize, h.u32()?, h.u32()? as usize);
+        let map = rf
+            .get(map_off..)
+            .and_then(|m| m.get(..map_len.min(m.len())))
+            .ok_or_else(|| bad("not a resource fork"))?;
+        let mut m = Reader::new(map, "resource map");
+        m.skip(24)?;
+        let type_list = m.u16()? as usize;
+        let mut t = Reader::new(map.get(type_list..).ok_or(ImportError::Truncated("resource type list"))?, "resource type list");
+        let n_types = t.u16()?.wrapping_add(1) as usize;
+        let mut headers = vec![Header { offset: -1, offset16: -1, len: None }; COLLECTIONS];
+        let mut found = false;
+        for _ in 0..n_types.min(1024) {
+            let ty = t.take(4)?;
+            let n_refs = t.u16()?.wrapping_add(1) as usize;
+            let ref_off = t.u16()? as usize;
+            if ty != b".256" {
+                continue;
+            }
+            let mut r = Reader::new(
+                map.get(type_list + ref_off..).ok_or(ImportError::Truncated("resource reference list"))?,
+                "resource reference list",
+            );
+            for _ in 0..n_refs.min(4096) {
+                let id = r.i16()?;
+                r.skip(2)?; // name offset
+                let packed = r.u32()?;
+                r.skip(4)?; // handle
+                let Some(index) = usize::try_from(id as i32 - 128).ok().filter(|&i| i < COLLECTIONS) else { continue };
+                let at = data_off.checked_add((packed & 0x00ff_ffff) as usize).ok_or(ImportError::Truncated("resource data"))?;
+                let len = Reader::new(rf.get(at..).ok_or(ImportError::Truncated("resource data"))?, "resource length").u32()? as usize;
+                let start = at + 4;
+                if start.checked_add(len).is_none_or(|e| e > rf.len()) || len < COLLECTION_HEADER_BYTES {
+                    return Err(bad(format!("collection resource {id} lies outside the file")));
+                }
+                headers[index] = Header { offset: start as i32, offset16: -1, len: Some(len) };
+                found = true;
+            }
+        }
+        if !found {
+            return Err(bad("not a recognised shapes file (no collection resources)"));
+        }
+        Ok(ShapesFile { data: rf.to_vec(), headers, m1: true })
     }
 
     fn parse_plain(data: Vec<u8>) -> Result<ShapesFile> {
@@ -92,12 +158,12 @@ impl ShapesFile {
                 }
             }
             present += (offset != -1 || offset16 != -1) as usize;
-            headers.push(Header { offset, offset16 });
+            headers.push(Header { offset, offset16, len: None });
         }
         if present == 0 {
             return Err(bad("not a recognised shapes file (no collections)"));
         }
-        Ok(ShapesFile { data, headers })
+        Ok(ShapesFile { data, headers, m1: false })
     }
 
     /// Whether the file has 8-bit data for this collection.
@@ -115,6 +181,7 @@ impl ShapesFile {
             }));
         }
         let data = &self.data[h.offset as usize..];
+        let data = h.len.map_or(data, |l| &data[..l.min(data.len())]);
         let mut r = Reader::new(data, "collection definition");
         let _version = r.i16()?;
         let _ctype = r.i16()?;
@@ -158,7 +225,7 @@ impl ShapesFile {
             }
         }
         let bitmap_offsets = if bm_count > 0 { offsets(bm_off, bm_count, "bitmap offset table")? } else { Vec::new() };
-        Ok(Collection { data, color_count, clut_count, colors, shape_bitmap, bitmap_offsets })
+        Ok(Collection { data, color_count, clut_count, colors, shape_bitmap, bitmap_offsets, m1: self.m1 })
     }
 }
 
@@ -193,7 +260,27 @@ impl Collection<'_> {
         r.skip(16 + (rows + 1) * 4)?; // reserved, row address table
         let rle = bytes_per_row == -1;
         let mut stored = vec![0u8; rows * row_len];
-        if rle {
+        if rle && self.m1 {
+            // Per row: opcodes until 0; n > 0 copies n bytes, n < 0 skips -n transparent pixels.
+            for row in 0..rows {
+                let line = &mut stored[row * row_len..(row + 1) * row_len];
+                let mut x = 0usize;
+                loop {
+                    let op = r.i16()?;
+                    if op == 0 {
+                        break;
+                    }
+                    let n = op.unsigned_abs() as usize;
+                    if x + n > row_len {
+                        return Err(bad("run outside bitmap row"));
+                    }
+                    if op > 0 {
+                        line[x..x + n].copy_from_slice(r.take(n)?);
+                    }
+                    x += n;
+                }
+            }
+        } else if rle {
             for row in 0..rows {
                 let first = r.i16()?;
                 let last = r.i16()?;

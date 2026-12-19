@@ -298,3 +298,42 @@ fn glow_mask_keeps_lamps_and_ignores_speckle() {
     .expect("a material without glow deserialises");
     assert_eq!(level.materials[0].glow, None);
 }
+
+#[test]
+fn first_game_shapes_resource_fork_and_opcode_rle() {
+    use crate::shapes::{synthetic_file, ShapesFile};
+    // A collection taken from the later layout, with its bitmap rows re-coded as opcode runs
+    // (n>0 literal bytes, n<0 skip, 0 ends the row), wrapped as a `.256` resource with id 145.
+    let plain = synthetic_file(2, 2, false, false, &[1, 2, 3, 4], &ramp());
+    let mut coll = plain[32 * 32..].to_vec();
+    let bm_start = coll.len() - (10 + 16 + 12 + 4);
+    coll.truncate(bm_start + 10 + 16 + 12);
+    coll[bm_start + 4..bm_start + 6].copy_from_slice(&(-1i16).to_be_bytes()); // bytes per row = RLE
+    for row in [[1u8, 2], [3, 4]] {
+        coll.extend_from_slice(&[0, 2, row[0], row[1], 0, 0]); // literal run of 2, end of row
+    }
+    let mut rf = vec![0u8; 16];
+    let mut data = (coll.len() as u32).to_be_bytes().to_vec();
+    data.extend_from_slice(&coll);
+    rf[0..4].copy_from_slice(&16u32.to_be_bytes());
+    let map_off = 16 + data.len();
+    rf[4..8].copy_from_slice(&(map_off as u32).to_be_bytes());
+    rf[8..12].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    rf.extend_from_slice(&data);
+    let mut map = vec![0u8; 24];
+    map.extend_from_slice(&28u16.to_be_bytes()); // type list offset
+    map.extend_from_slice(&[0, 0]);
+    map.extend_from_slice(&0u16.to_be_bytes()); // one type
+    map.extend_from_slice(b".256");
+    map.extend_from_slice(&0u16.to_be_bytes()); // one resource
+    map.extend_from_slice(&10u16.to_be_bytes()); // reference list offset from type list
+    map.extend_from_slice(&145i16.to_be_bytes());
+    map.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    rf[12..16].copy_from_slice(&(map.len() as u32).to_be_bytes());
+    rf.extend_from_slice(&map);
+    let f = ShapesFile::parse(rf).unwrap();
+    assert!(f.has_collection(17));
+    assert!(!f.has_collection(16));
+    let bm = f.collection(17).unwrap().bitmap(0).unwrap();
+    assert_eq!((bm.width, bm.height), (2, 2));
+}
