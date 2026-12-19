@@ -139,6 +139,9 @@ struct Ctx<'a> {
     /// Wall images for this edge are mirrored relative to the stored bitmap.
     edge_mirrored: bool,
     legacy_mirrored_walls: bool,
+    /// Polygon (floor, ceiling) heights as the engine sees them while it sets platforms up in
+    /// polygon order: earlier platforms already stand in their initial state.
+    cur: Vec<(i32, i32)>,
 }
 
 impl Ctx<'_> {
@@ -347,6 +350,7 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
         edge_len: 0.0,
         edge_mirrored: false,
         legacy_mirrored_walls: opts.legacy_mirrored_walls,
+        cur: raw.polys.iter().map(|p| (p.floor_h as i32, p.ceil_h as i32)).collect(),
     };
     let np = raw.polys.len();
 
@@ -688,60 +692,70 @@ fn platform_for(cx: &mut Ctx, pi: usize, p: &RawPoly, adj: &[usize], opts: &Opti
         flags |= PF_IS_DOOR;
     }
     let (fh, ch) = (p.floor_h as i32, p.ceil_h as i32);
-
-    // Heights of adjacent polygons, via shared lines.
-    let (mut lo_f, mut hi_f, mut lo_c, mut hi_c) = (fh, fh, ch, ch);
-    for &qi in adj {
-        let q = &raw.polys[qi];
-        lo_f = lo_f.min(q.floor_h as i32);
-        hi_f = hi_f.max(q.floor_h as i32);
-        lo_c = lo_c.min(q.ceil_h as i32);
-        hi_c = hi_c.max(q.ceil_h as i32);
-    }
-    if flags & PF_FLOOR_TO_CEILING != 0 {
-        hi_f = hi_f.max(ch);
-        lo_c = lo_c.min(fh);
-    }
     let from_floor = flags & PF_FROM_FLOOR != 0;
     let from_ceil = flags & PF_FROM_CEILING != 0;
-    let user = |v: i16, d: i32| if v == NONE { d } else { v as i32 };
-
-    // (min_floor, max_floor, min_ceil, max_ceil)
-    let (min_f, max_f, min_c, max_c);
-    if from_floor && from_ceil {
-        min_f = user(user_min, lo_f);
-        max_c = user(user_max, hi_c);
-        max_f = (min_f + max_c) / 2;
-        min_c = max_f;
-    } else if from_floor {
-        if flags & PF_NATIVE_HEIGHTS != 0 {
-            if fh < lo_f || flags & PF_FLOOR_TO_CEILING != 0 {
-                lo_f = fh;
-            } else {
-                hi_f = fh;
-            }
-        }
-        min_f = user(user_min, lo_f);
-        max_f = user(user_max, hi_f);
-        min_c = ch;
-        max_c = ch;
-    } else if from_ceil {
-        if flags & PF_NATIVE_HEIGHTS != 0 {
-            if ch > hi_c || flags & PF_FLOOR_TO_CEILING != 0 {
-                hi_c = ch;
-            } else {
-                lo_c = ch;
-            }
-        }
-        min_c = user(user_min, lo_c);
-        max_c = user(user_max, hi_c);
-        min_f = fh;
-        max_f = fh;
-    } else {
+    if !from_floor && !from_ceil {
         return None;
     }
-
     let extended = flags & PF_INITIALLY_EXTENDED != 0;
+    // (min_floor, max_floor, min_ceil, max_ceil)
+    let (min_f, max_f, min_c, max_c);
+    if let Some([a, b, c, d]) = rec.and_then(|r| r.extents) {
+        // Shipped maps store the extents the engine computed.
+        (min_f, max_f, min_c, max_c) = (a as i32, b as i32, c as i32, d as i32);
+    } else {
+        // Same procedure as the engine, which sets platforms up in polygon order: adjacent
+        // platforms that come earlier already stand in their initial state.
+        let (mut lo_f, mut hi_f, mut lo_c, mut hi_c) = (fh, fh, ch, ch);
+        for &qi in adj {
+            let (qf, qc) = cx.cur[qi];
+            lo_f = lo_f.min(qf);
+            hi_f = hi_f.max(qf);
+            lo_c = lo_c.min(qc);
+            hi_c = hi_c.max(qc);
+        }
+        if flags & PF_FLOOR_TO_CEILING != 0 {
+            hi_f = hi_f.max(ch);
+            lo_c = lo_c.min(fh);
+        }
+        let user = |v: i16, d: i32| if v == NONE { d } else { v as i32 };
+        if from_floor && from_ceil {
+            min_f = user(user_min, lo_f);
+            max_c = user(user_max, hi_c);
+            max_f = (min_f + max_c) / 2;
+            min_c = max_f;
+        } else if from_floor {
+            if flags & PF_NATIVE_HEIGHTS != 0 {
+                if fh < lo_f || flags & PF_FLOOR_TO_CEILING != 0 {
+                    lo_f = fh;
+                } else {
+                    hi_f = fh;
+                }
+            }
+            min_f = user(user_min, lo_f);
+            max_f = user(user_max, hi_f);
+            min_c = ch;
+            max_c = ch;
+        } else {
+            if flags & PF_NATIVE_HEIGHTS != 0 {
+                if ch > hi_c || flags & PF_FLOOR_TO_CEILING != 0 {
+                    hi_c = ch;
+                } else {
+                    lo_c = ch;
+                }
+            }
+            min_c = user(user_min, lo_c);
+            max_c = user(user_max, hi_c);
+            min_f = fh;
+            max_f = fh;
+        }
+    }
+    // Initial state in the engine, which later platforms see as their neighbour.
+    cx.cur[pi] = (
+        if !from_floor { fh } else if extended { max_f } else { min_f },
+        if !from_ceil { ch } else if extended { min_c } else { max_c },
+    );
+
     let is_door = flags & PF_IS_DOOR != 0;
     // "Extended" is closed for doors; for lifts it is the raised floor.
     let ext = (if from_floor { max_f } else { fh }, if from_ceil { min_c } else { ch });
