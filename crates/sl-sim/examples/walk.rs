@@ -53,6 +53,13 @@ fn dist_to(l: &Level, goal: CellId, forward: bool, blocked: &[(CellId, CellId)])
             }
         }
     }
+    // A teleporter is an edge to its destination; the player waits there briefly.
+    for a in 0..n as CellId {
+        if let Some(b) = l.cells[a as usize].teleport.filter(|b| !blocked.contains(&(a, *b))) {
+            let w = U;
+            if forward { back[a as usize].push((b, w)) } else { back[b as usize].push((a, w)) }
+        }
+    }
     let mut d = vec![f64::INFINITY; n];
     let mut heap = BinaryHeap::new();
     d[goal as usize] = 0.;
@@ -97,14 +104,28 @@ fn walk(level: &Level, goal: CellId) -> Run {
     for tick in 0..limit {
         let here = w.cell;
         // Next cell: neighbour with the shortest remaining route; aim inside its portal.
-        let next = portals(&l, here)
+        let tele = l.cells[here as usize]
+            .teleport
+            .filter(|&t| !blocked.contains(&(here, t)) && d[t as usize] < d[here as usize]);
+        let best_portal = portals(&l, here)
             .into_iter()
             .filter(|&(p, q, b)| walkable(&l, here, b, p, q) && !blocked.contains(&(here, b)) && d[b as usize] < d[here as usize])
+            .map(|(_, _, b)| d[b as usize])
+            .fold(f64::INFINITY, f64::min);
+        let tele = tele.filter(|&t| d[t as usize] <= best_portal);
+        let next = portals(&l, here)
+            .into_iter()
+            .filter(|&(p, q, b)| tele.is_none() && walkable(&l, here, b, p, q) && !blocked.contains(&(here, b)) && d[b as usize] < d[here as usize])
             .min_by(|x, y| {
                 let k = |&(p, q, b): &(V, V, CellId)| d[b as usize] + w.xy.distance((p + q) / 2.);
                 k(x).total_cmp(&k(y))
             });
         let (dir, aim) = match next {
+            None if tele.is_some() => {
+                // Stand in the teleporter until it fires.
+                let c = centroid(&l, here);
+                ((c - w.xy).normalize_or_zero() * (c.distance(w.xy) / U).min(1.), Some((c, tele.unwrap())))
+            }
             None if here == goal => {
                 return Run { reached: true, route, best: 0., seconds: tick as f64 / 120., cells: visited.len(), jumps, why: stops.join("\n      ") };
             }

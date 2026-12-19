@@ -584,7 +584,46 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
         if platform.as_ref().is_some_and(|p| p.is_door) {
             tags.push("door".to_string());
         }
-        cells.push(Cell { verts, edges, floor_h, ceil_h, floor, ceiling, medium, platform, tags });
+        let mut teleport = None;
+        let kind = match p.ptype {
+            1 => Some("item_impassable"),
+            2 => Some("monster_impassable"),
+            3 => Some("hill"),
+            4 => Some("base"),
+            6 => Some("light_on_trigger"),
+            7 => Some("platform_trigger"),
+            8 => Some("light_off_trigger"),
+            9 => Some("platform_off_trigger"),
+            10 => Some("teleporter"),
+            11 => Some("zone_border"),
+            12 => Some("goal"),
+            13 | 14 | 15 => Some("monster_trigger"),
+            16 => Some("item_trigger"),
+            17 => Some("must_be_explored"),
+            18 => Some("exit"),
+            19 => Some("minor_ouch"),
+            20 => Some("major_ouch"),
+            21 | 22 | 23 => Some("glue"),
+            _ => None,
+        };
+        if let Some(k) = kind {
+            tags.push(k.to_string());
+        }
+        if p.ptype == 10 {
+            // Destination is a polygon index; anything else (negative: another level) is an exit.
+            match usize::try_from(p.permutation).ok().filter(|&d| d < np) {
+                Some(d) if polys[d].ok => {
+                    teleport = Some(polys[d].cell);
+                    cx.rep.bump("teleporter");
+                }
+                Some(_) => cx.rep.bump("teleporter_destination_skipped"),
+                None => {
+                    tags.push("exit".to_string());
+                    cx.rep.bump("teleporter_exit");
+                }
+            }
+        }
+        cells.push(Cell { verts, edges, floor_h, ceil_h, floor, ceiling, medium, platform, teleport, tags });
     }
 
     // Cells whose every edge is a portal have nothing to copy from; use their neighbours.

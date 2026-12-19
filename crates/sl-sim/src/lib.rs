@@ -58,6 +58,18 @@ pub struct Walker {
     grounded: bool,
     eye_offset: f64,
     motors: Vec<Motor>,
+    /// Seconds spent grounded inside a teleport cell, and whether the next one may trigger.
+    tele_time: f64,
+    tele_armed: bool,
+}
+
+/// Seconds the player must stand still-ish in a teleporter before it fires.
+const TELEPORT_DELAY: f64 = 0.5;
+
+/// Centre of a cell: the mean of its vertices (cells are convex).
+pub fn cell_centroid(l: &Level, c: &Cell) -> V {
+    let n = c.verts.len().max(1) as f64;
+    c.verts.iter().filter_map(|&v| l.vertices.get(v as usize)).fold(V::ZERO, |a, p| a + V::new(p[0] as f64, p[1] as f64)) / n
 }
 
 impl Walker {
@@ -92,6 +104,8 @@ impl Walker {
             grounded: false,
             eye_offset: 0.,
             motors,
+            tele_time: 0.,
+            tele_armed: true,
         };
         w.place(l, cell, eye);
         w
@@ -298,6 +312,30 @@ impl Walker {
             self.feet = floor;
             self.vz = 0.;
         }
+        // Teleporters: grounded in the cell for a moment, then moved to the destination's centre.
+        match l.cells[self.cell as usize].teleport {
+            None => {
+                self.tele_armed = true;
+                self.tele_time = 0.;
+            }
+            Some(dest) if self.tele_armed && self.grounded => {
+                self.tele_time += DT;
+                if self.tele_time >= TELEPORT_DELAY {
+                    let d = &l.cells[dest as usize];
+                    let at = cell_centroid(l, d);
+                    let floor = d.floor_h as f64;
+                    self.place(l, dest, [at.x, at.y, floor + EYE]);
+                    self.tele_armed = false;
+                    self.tele_time = 0.;
+                    return true;
+                }
+            }
+            Some(_) => {
+                if !self.tele_armed {
+                    self.tele_time = 0.;
+                }
+            }
+        }
         dirty
     }
 }
@@ -353,5 +391,26 @@ mod tests {
             w.tick(&mut l, V::ZERO, false, false);
         }
         assert_eq!(l.cells[id as usize].floor_h, 0);
+    }
+
+    #[test]
+    fn teleporter_fires_after_a_pause_and_does_not_retrigger() {
+        let mut l = hangar();
+        let id = l.spawns[0].cell;
+        l.cells[id as usize].teleport = Some(54);
+        l.cells[54].teleport = Some(id);
+        let mut w = Walker::new(&l, id, [1536., 5300., EYE]);
+        for _ in 0..30 {
+            w.tick(&mut l, V::ZERO, false, false);
+        }
+        assert_eq!(w.cell, id, "not yet");
+        for _ in 0..60 {
+            w.tick(&mut l, V::ZERO, false, false);
+        }
+        assert_eq!(w.cell, 54);
+        for _ in 0..120 {
+            w.tick(&mut l, V::ZERO, false, false);
+        }
+        assert_eq!(w.cell, 54, "armed again only after leaving a teleport cell");
     }
 }

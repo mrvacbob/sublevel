@@ -170,6 +170,7 @@ impl LevelBuilder {
             ceiling: surf(style.ceiling, style.light),
             medium: None,
             platform: None,
+            teleport: None,
             tags: style.tags.clone(),
         });
         self.styles.push(style.clone());

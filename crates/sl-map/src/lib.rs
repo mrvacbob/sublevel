@@ -56,6 +56,9 @@ pub struct Cell {
     /// A moving floor and/or ceiling (door, lift). `floor_h`/`ceil_h` hold the rest state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<Platform>,
+    /// Teleporter: standing in this cell moves the player to the centre of the destination cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teleport: Option<CellId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
 }
