@@ -1,0 +1,1534 @@
+{
+  "version": 1,
+  "name": "Overlap",
+  "vertices": [
+    [
+      0,
+      6144
+    ],
+    [
+      3072,
+      6144
+    ],
+    [
+      3072,
+      10240
+    ],
+    [
+      0,
+      10240
+    ],
+    [
+      5120,
+      6144
+    ],
+    [
+      5120,
+      10240
+    ],
+    [
+      5120,
+      12288
+    ],
+    [
+      3072,
+      12288
+    ],
+    [
+      5120,
+      14336
+    ],
+    [
+      3072,
+      14336
+    ],
+    [
+      9216,
+      12288
+    ],
+    [
+      9216,
+      14336
+    ],
+    [
+      13312,
+      12288
+    ],
+    [
+      13312,
+      14336
+    ],
+    [
+      15360,
+      12288
+    ],
+    [
+      15360,
+      14336
+    ],
+    [
+      3072,
+      4096
+    ],
+    [
+      5120,
+      4096
+    ],
+    [
+      3072,
+      2048
+    ],
+    [
+      5120,
+      2048
+    ],
+    [
+      9216,
+      2048
+    ],
+    [
+      9216,
+      4096
+    ],
+    [
+      13312,
+      2048
+    ],
+    [
+      13312,
+      4096
+    ],
+    [
+      15360,
+      2048
+    ],
+    [
+      15360,
+      4096
+    ],
+    [
+      7168,
+      4096
+    ],
+    [
+      7168,
+      12288
+    ],
+    [
+      11264,
+      4096
+    ],
+    [
+      11264,
+      12288
+    ]
+  ],
+  "cells": [
+    {
+      "verts": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "edges": [
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 1
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 3584,
+      "floor": {
+        "material": 0,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 13,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "tags": [
+        "corridor",
+        "lobby"
+      ]
+    },
+    {
+      "verts": [
+        1,
+        4,
+        5,
+        2
+      ],
+      "edges": [
+        {
+          "neighbor": 7
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 2
+        },
+        {
+          "neighbor": 0
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 3584,
+      "floor": {
+        "material": 0,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 2,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "tags": [
+        "corridor",
+        "hub"
+      ]
+    },
+    {
+      "verts": [
+        2,
+        5,
+        6,
+        7
+      ],
+      "edges": [
+        {
+          "neighbor": 1
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 3
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 3584,
+      "floor": {
+        "material": 0,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 2,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "tags": [
+        "corridor"
+      ]
+    },
+    {
+      "verts": [
+        7,
+        6,
+        8,
+        9
+      ],
+      "edges": [
+        {
+          "neighbor": 2
+        },
+        {
+          "neighbor": 4
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 3584,
+      "floor": {
+        "material": 0,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 2,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "tags": [
+        "corridor"
+      ]
+    },
+    {
+      "verts": [
+        6,
+        10,
+        11,
+        8
+      ],
+      "edges": [
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 5
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 3
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 3584,
+      "floor": {
+        "material": 0,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 13,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "tags": [
+        "corridor"
+      ]
+    },
+    {
+      "verts": [
+        10,
+        12,
+        13,
+        11
+      ],
+      "edges": [
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 6,
+          "upper": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 4
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 3584,
+      "floor": {
+        "material": 0,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 2,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "tags": [
+        "corridor"
+      ]
+    },
+    {
+      "verts": [
+        12,
+        14,
+        15,
+        13
+      ],
+      "edges": [
+        {
+          "neighbor": 14
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 1,
+            "mode": "normal"
+          }
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 1,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 5
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 3072,
+      "floor": {
+        "material": 0,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 1,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 11,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 1,
+        "mode": "normal"
+      },
+      "tags": [
+        "corridor",
+        "door_crimson"
+      ]
+    },
+    {
+      "verts": [
+        16,
+        17,
+        4,
+        1
+      ],
+      "edges": [
+        {
+          "neighbor": 8
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 1
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 3584,
+      "floor": {
+        "material": 0,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 2,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "tags": [
+        "corridor"
+      ]
+    },
+    {
+      "verts": [
+        18,
+        19,
+        17,
+        16
+      ],
+      "edges": [
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 9
+        },
+        {
+          "neighbor": 7
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 3584,
+      "floor": {
+        "material": 0,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 2,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "tags": [
+        "corridor"
+      ]
+    },
+    {
+      "verts": [
+        19,
+        20,
+        21,
+        17
+      ],
+      "edges": [
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 10
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 8
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 3584,
+      "floor": {
+        "material": 0,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 13,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "tags": [
+        "corridor"
+      ]
+    },
+    {
+      "verts": [
+        20,
+        22,
+        23,
+        21
+      ],
+      "edges": [
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 11,
+          "upper": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 0,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 9
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 3584,
+      "floor": {
+        "material": 0,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 2,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 0,
+        "mode": "normal"
+      },
+      "tags": [
+        "corridor"
+      ]
+    },
+    {
+      "verts": [
+        22,
+        24,
+        25,
+        23
+      ],
+      "edges": [
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 2,
+            "mode": "normal"
+          }
+        },
+        {
+          "wall": {
+            "material": 1,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 2,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 17
+        },
+        {
+          "neighbor": 10
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 3072,
+      "floor": {
+        "material": 0,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 2,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 12,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 2,
+        "mode": "normal"
+      },
+      "tags": [
+        "corridor",
+        "door_teal"
+      ]
+    },
+    {
+      "verts": [
+        26,
+        21,
+        10,
+        27
+      ],
+      "edges": [
+        {
+          "wall": {
+            "material": 4,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 1,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 13
+        },
+        {
+          "wall": {
+            "material": 4,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 1,
+            "mode": "normal"
+          }
+        },
+        {
+          "wall": {
+            "material": 4,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 1,
+            "mode": "normal"
+          }
+        }
+      ],
+      "floor_h": 512,
+      "ceil_h": 5120,
+      "floor": {
+        "material": 6,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 1,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 5,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 1,
+        "mode": "normal"
+      },
+      "tags": [
+        "room_crimson",
+        "dais"
+      ]
+    },
+    {
+      "verts": [
+        21,
+        23,
+        12,
+        10
+      ],
+      "edges": [
+        {
+          "wall": {
+            "material": 4,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 1,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 14
+        },
+        {
+          "wall": {
+            "material": 4,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 1,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 12,
+          "lower": {
+            "material": 4,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 1,
+            "mode": "normal"
+          }
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 5120,
+      "floor": {
+        "material": 3,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 1,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 5,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 1,
+        "mode": "normal"
+      },
+      "tags": [
+        "room_crimson"
+      ]
+    },
+    {
+      "verts": [
+        23,
+        25,
+        14,
+        12
+      ],
+      "edges": [
+        {
+          "wall": {
+            "material": 4,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 1,
+            "mode": "normal"
+          }
+        },
+        {
+          "wall": {
+            "material": 4,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 1,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 6,
+          "upper": {
+            "material": 4,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 1,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 13
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 5120,
+      "floor": {
+        "material": 3,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 1,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 5,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 1,
+        "mode": "normal"
+      },
+      "tags": [
+        "room_crimson"
+      ]
+    },
+    {
+      "verts": [
+        26,
+        28,
+        29,
+        27
+      ],
+      "edges": [
+        {
+          "wall": {
+            "material": 8,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 2,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 16
+        },
+        {
+          "wall": {
+            "material": 8,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 2,
+            "mode": "normal"
+          }
+        },
+        {
+          "wall": {
+            "material": 8,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 2,
+            "mode": "normal"
+          }
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 5120,
+      "floor": {
+        "material": 7,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 2,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 9,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 2,
+        "mode": "normal"
+      },
+      "tags": [
+        "room_teal"
+      ]
+    },
+    {
+      "verts": [
+        28,
+        23,
+        12,
+        29
+      ],
+      "edges": [
+        {
+          "wall": {
+            "material": 8,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 2,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 17,
+          "lower": {
+            "material": 8,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 2,
+            "mode": "normal"
+          }
+        },
+        {
+          "wall": {
+            "material": 8,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 2,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 15,
+          "lower": {
+            "material": 8,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 2,
+            "mode": "normal"
+          }
+        }
+      ],
+      "floor_h": -512,
+      "ceil_h": 5120,
+      "floor": {
+        "material": 10,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 2,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 9,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 2,
+        "mode": "normal"
+      },
+      "tags": [
+        "room_teal",
+        "sunken"
+      ]
+    },
+    {
+      "verts": [
+        23,
+        25,
+        14,
+        12
+      ],
+      "edges": [
+        {
+          "neighbor": 11,
+          "upper": {
+            "material": 8,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 2,
+            "mode": "normal"
+          }
+        },
+        {
+          "wall": {
+            "material": 8,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 2,
+            "mode": "normal"
+          }
+        },
+        {
+          "wall": {
+            "material": 8,
+            "offset": [
+              0,
+              0
+            ],
+            "light": 2,
+            "mode": "normal"
+          }
+        },
+        {
+          "neighbor": 16
+        }
+      ],
+      "floor_h": 0,
+      "ceil_h": 5120,
+      "floor": {
+        "material": 7,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 2,
+        "mode": "normal"
+      },
+      "ceiling": {
+        "material": 9,
+        "offset": [
+          0,
+          0
+        ],
+        "light": 2,
+        "mode": "normal"
+      },
+      "tags": [
+        "room_teal"
+      ]
+    }
+  ],
+  "materials": [
+    {
+      "name": "corridor_floor_grey",
+      "color": [
+        0.2,
+        0.2,
+        0.21
+      ],
+      "emissive": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "corridor_wall_concrete",
+      "color": [
+        0.32,
+        0.32,
+        0.34
+      ],
+      "emissive": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "corridor_ceiling_dark",
+      "color": [
+        0.09,
+        0.09,
+        0.1
+      ],
+      "emissive": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "crimson_floor",
+      "color": [
+        0.45,
+        0.06,
+        0.05
+      ],
+      "emissive": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "rust_wall",
+      "color": [
+        0.55,
+        0.16,
+        0.07
+      ],
+      "emissive": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "strip_crimson_amber",
+      "color": [
+        1.0,
+        0.6,
+        0.15
+      ],
+      "emissive": [
+        2.6,
+        1.1,
+        0.2
+      ]
+    },
+    {
+      "name": "crimson_dais_dark",
+      "color": [
+        0.25,
+        0.03,
+        0.03
+      ],
+      "emissive": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "teal_floor",
+      "color": [
+        0.03,
+        0.3,
+        0.38
+      ],
+      "emissive": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "ice_blue_wall",
+      "color": [
+        0.12,
+        0.45,
+        0.58
+      ],
+      "emissive": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "strip_teal_cyan",
+      "color": [
+        0.3,
+        0.9,
+        1.0
+      ],
+      "emissive": [
+        0.2,
+        1.5,
+        2.6
+      ]
+    },
+    {
+      "name": "teal_sunken_floor",
+      "color": [
+        0.02,
+        0.15,
+        0.24
+      ],
+      "emissive": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "doorframe_amber",
+      "color": [
+        1.0,
+        0.6,
+        0.1
+      ],
+      "emissive": [
+        3.0,
+        1.5,
+        0.2
+      ]
+    },
+    {
+      "name": "doorframe_cyan",
+      "color": [
+        0.2,
+        0.9,
+        1.0
+      ],
+      "emissive": [
+        0.2,
+        1.8,
+        3.0
+      ]
+    },
+    {
+      "name": "corridor_trim_white",
+      "color": [
+        0.9,
+        0.9,
+        0.9
+      ],
+      "emissive": [
+        1.6,
+        1.6,
+        1.6
+      ]
+    }
+  ],
+  "lights": [
+    {
+      "intensity": 0.42,
+      "color": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "intensity": 0.8,
+      "color": [
+        1.0,
+        0.7,
+        0.5
+      ]
+    },
+    {
+      "intensity": 0.8,
+      "color": [
+        0.6,
+        0.85,
+        1.0
+      ]
+    }
+  ],
+  "media": [],
+  "spawns": [
+    {
+      "kind": "player",
+      "cell": 0,
+      "pos": [
+        1536,
+        8192,
+        0
+      ],
+      "yaw": 0.0
+    }
+  ]
+}
