@@ -4,10 +4,14 @@
 pub mod check;
 pub mod convert;
 pub mod raw;
+pub mod shapes;
 pub mod svg;
+pub mod tex;
 pub mod wad;
 
 pub use convert::{convert, Options, Report};
+pub use shapes::ShapesFile;
+pub use tex::TextureSource;
 pub use wad::{ImportError, WadFile};
 
 use sl_map::Level;

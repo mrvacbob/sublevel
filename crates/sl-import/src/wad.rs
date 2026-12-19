@@ -119,30 +119,29 @@ pub fn c_string(bytes: &[u8]) -> String {
         .to_string()
 }
 
+/// The data fork of a MacBinary-wrapped file (128-byte header, then the fork), if `data` looks
+/// like one.
+pub fn macbinary_data_fork(data: &[u8]) -> Option<&[u8]> {
+    let name_len = data.get(1).copied().unwrap_or(0);
+    let len = data.get(83..87).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)?;
+    (data.len() > HEADER_SIZE
+        && data[0] == 0
+        && data[74] == 0
+        && (1..=63).contains(&name_len)
+        && len <= data.len() - HEADER_SIZE)
+        .then(|| &data[HEADER_SIZE..HEADER_SIZE + len])
+}
+
 impl WadFile {
     /// Parse a container, either bare or inside a MacBinary wrapper (128-byte header, then
     /// the data fork).
-    pub fn parse(mut data: Vec<u8>) -> Result<WadFile> {
+    pub fn parse(data: Vec<u8>) -> Result<WadFile> {
         match Self::parse_plain(data.clone()) {
             Ok(f) => Ok(f),
-            Err(first) => {
-                let name_len = data.get(1).copied().unwrap_or(0);
-                let fork = data.get(83..87).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
-                match fork {
-                    Some(len)
-                        if data.len() > 128
-                            && data[0] == 0
-                            && data[74] == 0
-                            && (1..=63).contains(&name_len)
-                            && len <= data.len() - 128 =>
-                    {
-                        data.drain(..128);
-                        data.truncate(len);
-                        Self::parse_plain(data).map_err(|_| first)
-                    }
-                    _ => Err(first),
-                }
-            }
+            Err(first) => match macbinary_data_fork(&data) {
+                Some(fork) => Self::parse_plain(fork.to_vec()).map_err(|_| first),
+                None => Err(first),
+            },
         }
     }
 

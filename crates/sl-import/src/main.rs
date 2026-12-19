@@ -1,12 +1,16 @@
-use sl_import::{check, import_level, list_levels, svg, Options, Report, WadFile};
+use sl_import::tex::{contact_sheet, Rendered};
+use sl_import::{check, import_level, list_levels, svg, Options, Report, ShapesFile, TextureSource, WadFile};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
         "usage: sl-import <map file> --list\n\
-         \x20      sl-import <map file> --level N [--out file.json] [--svg file.svg] [--closed-doors]\n\
-         \x20      sl-import <map file> --all [--out dir] [--closed-doors]"
+         \x20      sl-import <map file> --level N [--out file.json] [--svg file.svg] [--closed-doors] [--shapes file]\n\
+         \x20      sl-import <map file> --all [--out dir] [--closed-doors] [--shapes file] [--contact-sheet file.png]\n\
+         \x20      (texture options: --wall-u-left-to-right)"
     );
     ExitCode::from(2)
 }
@@ -28,6 +32,9 @@ fn summarize(index: usize, level: &sl_map::Level, rep: &Report) -> bool {
         c.floor_range.0, c.floor_range.1, c.ceil_range.0, c.ceil_range.1,
         c.spawn_inside.map_or("n/a".to_string(), |b| b.to_string())
     );
+    if !rep.textures.is_empty() {
+        println!("  {} textures exported", rep.textures.len());
+    }
     for (i, why) in rep.skipped.iter().take(10) {
         println!("  SKIPPED polygon {i}: {why}");
     }
@@ -51,17 +58,42 @@ fn wad_is_empty(file: &WadFile, index: usize) -> bool {
 }
 
 fn write_file(path: &Path, text: &str) -> Result<(), String> {
+    write_bytes(path, text.as_bytes())
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
-    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Textures written so far in this run, so each file is written once per output directory.
+#[derive(Default)]
+struct Written {
+    paths: HashSet<PathBuf>,
+    all: Vec<Rc<Rendered>>,
+}
+
+impl Written {
+    fn write(&mut self, dir: &Path, rep: &Report) -> Result<(), String> {
+        for t in &rep.textures {
+            if self.paths.insert(dir.join(&t.path)) {
+                write_bytes(&dir.join(&t.path), &t.png)?;
+                if !self.all.iter().any(|a| a.name == t.name) {
+                    self.all.push(t.clone());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn run() -> Result<bool, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(map) = args.first().filter(|a| !a.starts_with("--")) else { return Err("missing map file".into()) };
     let (mut list, mut all, mut level_n) = (false, false, None);
-    let (mut out, mut svg_out) = (None, None);
+    let (mut out, mut svg_out, mut shapes_path, mut sheet) = (None, None, None, None);
     let mut opts = Options::default();
     let mut i = 1;
     while i < args.len() {
@@ -74,15 +106,24 @@ fn run() -> Result<bool, String> {
             "--list" => list = true,
             "--all" => all = true,
             "--closed-doors" => opts.closed_doors = true,
+            "--wall-u-left-to-right" => opts.wall_u_left_to_right = true,
             "--level" => level_n = Some(val("--level")?.parse::<usize>().map_err(|e| format!("--level: {e}"))?),
             "--out" => out = Some(PathBuf::from(val("--out")?)),
             "--svg" => svg_out = Some(PathBuf::from(val("--svg")?)),
+            "--shapes" => shapes_path = Some(PathBuf::from(val("--shapes")?)),
+            "--contact-sheet" => sheet = Some(PathBuf::from(val("--contact-sheet")?)),
             other => return Err(format!("unknown argument {other}")),
         }
         i += 1;
     }
     let bytes = std::fs::read(map).map_err(|e| format!("{map}: {e}"))?;
     let file = WadFile::parse(bytes).map_err(|e| format!("{map}: {e}"))?;
+    if let Some(sp) = &shapes_path {
+        let data = std::fs::read(sp).map_err(|e| format!("{}: {e}", sp.display()))?;
+        let shapes = ShapesFile::parse(data).map_err(|e| format!("{}: {e}", sp.display()))?;
+        opts.textures = Some(TextureSource::new(shapes));
+    }
+    let mut written = Written::default();
 
     if list {
         for l in list_levels(&file) {
@@ -101,6 +142,7 @@ fn run() -> Result<bool, String> {
                 Ok((level, rep)) => {
                     clean &= summarize(index, &level, &rep);
                     write_file(&dir.join(format!("{index:03}_{}.json", slug(&level.name))), &level.to_json())?;
+                    written.write(&dir, &rep)?;
                 }
                 Err(e) => {
                     println!("level {index}: FAILED: {e}");
@@ -108,12 +150,13 @@ fn run() -> Result<bool, String> {
                 }
             }
         }
-        println!("wrote levels to {}", dir.display());
+        println!("wrote levels to {}; {} textures", dir.display(), written.all.len());
     } else if let Some(n) = level_n {
         let (level, rep) = import_level(&file, n, &opts).map_err(|e| format!("level {n}: {e}"))?;
         let path = out.unwrap_or_else(|| PathBuf::from("import-cache").join(format!("{n:03}_{}.json", slug(&level.name))));
         clean = summarize(n, &level, &rep);
         write_file(&path, &level.to_json())?;
+        written.write(path.parent().unwrap_or(Path::new(".")), &rep)?;
         println!("wrote {}", path.display());
         if let Some(sp) = svg_out {
             write_file(&sp, &svg::to_svg(&level))?;
@@ -121,6 +164,12 @@ fn run() -> Result<bool, String> {
         }
     } else {
         return Err("need --list, --level N or --all".into());
+    }
+    if let Some(sp) = sheet {
+        let mut items = written.all.clone();
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        write_bytes(&sp, &contact_sheet(&items, 8, 128))?;
+        println!("wrote contact sheet of {} textures to {}", items.len(), sp.display());
     }
     Ok(clean)
 }
