@@ -9,12 +9,20 @@ use sl_map::{
     Cell, Edge, Level, Light, LightAnim, LightAnimKind, Material, Medium, Platform, Spawn, Surface,
     SurfaceMode, FORMAT_VERSION,
 };
+use crate::tex::{Orient, Rendered, TexKey, TextureSource};
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Leave doors closed at rest instead of open.
     pub closed_doors: bool,
+    /// Shapes-file bitmaps to export as textures; without it materials are flat colours.
+    pub textures: Option<Rc<TextureSource>>,
+    /// Old contract: wall u along the edge from its first vertex (right to left seen from
+    /// inside), which needs mirrored wall images. Default is the current contract, u left to
+    /// right seen from inside, with upright images.
+    pub legacy_mirrored_walls: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -24,6 +32,8 @@ pub struct Report {
     /// Counts of anything odd that was repaired or approximated.
     pub counts: BTreeMap<&'static str, usize>,
     pub notes: Vec<String>,
+    /// Textures this level's materials refer to, one entry per file.
+    pub textures: Vec<Rc<Rendered>>,
 }
 
 impl Report {
@@ -53,22 +63,36 @@ struct Materials {
 }
 
 impl Materials {
-    fn get(&mut self, desc: u16) -> u32 {
+    /// Material for `name`; `make` builds it on first use.
+    fn get(&mut self, name: &str, make: impl FnOnce() -> Material) -> u32 {
+        if let Some(&id) = self.by_key.get(name) {
+            return id;
+        }
+        let id = self.list.len() as u32;
+        self.list.push(make());
+        self.by_key.insert(name.to_string(), id);
+        id
+    }
+
+    fn flat(&mut self, desc: u16) -> u32 {
         let name = if desc == UNONE {
             "tex_none".to_string()
         } else {
             format!("tex_c{}_b{}", (desc >> 8) & 31, desc & 255)
         };
-        if let Some(&id) = self.by_key.get(&name) {
-            return id;
-        }
-        let id = self.list.len() as u32;
         let color = if desc == UNONE { [0.35, 0.35, 0.35] } else { name_color(&name) };
-        self.list.push(Material { name: name.clone(), color, texture: None, emissive: [0.0; 3] });
-        self.by_key.insert(name, id);
-        id
+        self.get(&name.clone(), || Material { name, color, texture: None, emissive: [0.0; 3] })
     }
 }
+
+/// Where a surface sits, which decides how its texture is oriented.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Floor,
+    Wall { cutout: bool },
+}
+
+const WORLD: i32 = 1024;
 
 /// Stable muted colour from a name (FNV-1a hash -> HSV).
 pub fn name_color(name: &str) -> [f32; 3] {
@@ -109,6 +133,12 @@ struct Ctx<'a> {
     raw: &'a RawLevel,
     mats: Materials,
     rep: Report,
+    tex: Option<Rc<TextureSource>>,
+    /// Length of the edge whose wall surfaces are being built, in map units.
+    edge_len: f64,
+    /// Wall images for this edge are mirrored relative to the stored bitmap.
+    edge_mirrored: bool,
+    legacy_mirrored_walls: bool,
 }
 
 impl Ctx<'_> {
@@ -123,25 +153,76 @@ impl Ctx<'_> {
         }
     }
 
-    fn surface(&mut self, tex: u16, offset: [i16; 2], light: i16, xfer: i16) -> Surface {
-        Surface {
-            material: self.mats.get(tex),
-            offset: [offset[0] as i32, offset[1] as i32],
-            light: self.light(light),
-            mode: mode_for(xfer),
+    fn surface(&mut self, tex: u16, offset: [i16; 2], light: i16, xfer: i16, place: Place) -> Surface {
+        let mode = mode_for(xfer);
+        let (material, offset) = self.material(tex, offset, mode, place);
+        Surface { material, offset, light: self.light(light), mode }
+    }
+
+    /// Material and native texture offset for a source descriptor and offset.
+    ///
+    /// Source conventions, from the engine's rasteriser: a wall's texture column grows from the
+    /// line's first endpoint (source order) by `x0`, its row grows downward from the top of the
+    /// wall piece by `y0`; a floor samples stored column `world_y + oy`, position `world_x + ox`.
+    /// Native: u grows left to right as seen from inside, i.e. from the edge's second vertex
+    /// toward its first; floor uv = (x, y) with +y north. Native edges run against the source
+    /// line in practice (source polygons are clockwise), so walls keep the upright image and
+    /// `u0 = x0`. Edges that kept the source direction (never seen) get a mirrored image and
+    /// `u0 = -(len + x0)`. Floors get a transposed image and `v0 = -oy`; everything mod 1024.
+    fn material(&mut self, tex: u16, offset: [i16; 2], mode: SurfaceMode, place: Place) -> (u32, [i32; 2]) {
+        let raw = [offset[0] as i32, offset[1] as i32];
+        let Some(src) = self.tex.clone().filter(|_| tex != UNONE) else {
+            return (self.mats.flat(tex), raw);
+        };
+        let orient = match (mode, place) {
+            (SurfaceMode::Sky, _) => Orient::Sky,
+            (_, Place::Floor) => Orient::Floor,
+            (_, Place::Wall { .. }) if self.edge_mirrored => Orient::Wall,
+            _ => Orient::WallPlain,
+        };
+        let cutout = matches!(place, Place::Wall { cutout: true });
+        let key = TexKey { desc: tex, orient, cutout };
+        let (x, y) = (raw[0], raw[1]);
+        let off = match orient {
+            Orient::Wall => [-(self.edge_len.round() as i32 + x), y],
+            Orient::WallPlain => [x, y],
+            Orient::Floor => [x, -y],
+            Orient::Sky => raw,
+        }
+        .map(|v| v.rem_euclid(WORLD));
+        match src.get(key) {
+            Ok(r) => {
+                let id = self.mats.get(&r.name, || Material {
+                    name: r.name.clone(),
+                    color: r.average,
+                    texture: Some(r.path.clone()),
+                    emissive: [0.0; 3],
+                });
+                if !self.rep.textures.iter().any(|t| t.name == r.name) {
+                    self.rep.textures.push(r);
+                }
+                (id, off)
+            }
+            Err(why) => {
+                self.rep.bump("texture_unavailable");
+                if self.rep.notes.len() < 20 && !self.rep.notes.contains(&why) {
+                    self.rep.notes.push(why);
+                }
+                (self.mats.flat(tex), raw)
+            }
         }
     }
 
-    fn from_tex(&mut self, t: Tex, light: i16, xfer: i16) -> Surface {
-        self.surface(t.texture, [t.x0, t.y0], light, xfer)
+    fn from_tex(&mut self, t: Tex, light: i16, xfer: i16, cutout: bool) -> Surface {
+        self.surface(t.texture, [t.x0, t.y0], light, xfer, Place::Wall { cutout })
     }
 
     /// Primary texture, falling back to the secondary if the primary is unset.
     fn primary(&mut self, s: &RawSide) -> Surface {
         if s.primary.texture == UNONE && s.secondary.texture != UNONE {
-            self.from_tex(s.secondary, s.secondary_light, s.secondary_xfer)
+            self.from_tex(s.secondary, s.secondary_light, s.secondary_xfer, false)
         } else {
-            self.from_tex(s.primary, s.primary_light, s.primary_xfer)
+            self.from_tex(s.primary, s.primary_light, s.primary_xfer, false)
         }
     }
 
@@ -149,12 +230,12 @@ impl Ctx<'_> {
         if s.secondary.texture == UNONE {
             self.primary(s)
         } else {
-            self.from_tex(s.secondary, s.secondary_light, s.secondary_xfer)
+            self.from_tex(s.secondary, s.secondary_light, s.secondary_xfer, false)
         }
     }
 
     fn none_surface(&mut self) -> Surface {
-        self.surface(UNONE, [0, 0], NONE, 0)
+        self.surface(UNONE, [0, 0], NONE, 0, Place::Wall { cutout: false })
     }
 }
 
@@ -202,6 +283,10 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
         raw,
         mats: Materials { list: Vec::new(), by_key: HashMap::new() },
         rep: Report::default(),
+        tex: opts.textures.clone(),
+        edge_len: 0.0,
+        edge_mirrored: false,
+        legacy_mirrored_walls: opts.legacy_mirrored_walls,
     };
     let np = raw.polys.len();
 
@@ -317,13 +402,14 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
         })
         .collect();
 
-    // Vertices actually used, compacted.
-    let mut vmap: HashMap<i16, u32> = HashMap::new();
+    // Vertices actually used, compacted; distinct endpoints at identical coordinates share one.
+    let mut vmap: HashMap<[i32; 2], u32> = HashMap::new();
     let mut vertices: Vec<[i32; 2]> = Vec::new();
-    let mut vid = |ep: i16, vmap: &mut HashMap<i16, u32>| -> u32 {
-        *vmap.entry(ep).or_insert_with(|| {
-            let pt = raw.points[ep as usize];
-            vertices.push([pt[0] as i32, -(pt[1] as i32)]);
+    let mut vid = |ep: i16, vmap: &mut HashMap<[i32; 2], u32>| -> u32 {
+        let pt = raw.points[ep as usize];
+        let pos = [pt[0] as i32, -(pt[1] as i32)];
+        *vmap.entry(pos).or_insert_with(|| {
+            vertices.push(pos);
             (vertices.len() - 1) as u32
         })
     };
@@ -345,6 +431,11 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
                 cx.rep.bump("edges_without_side");
             }
             let nb = neighbor_of(pi, e, &mut cx).map(|q| polys[q].cell);
+            {
+                let (a, b) = (raw.points[p.ep[e] as usize], raw.points[p.ep[(e + 1) % n] as usize]);
+                cx.edge_len = ((a[0] as f64 - b[0] as f64).hypot(a[1] as f64 - b[1] as f64)).max(0.0);
+                cx.edge_mirrored = polys[pi].reverse == cx.legacy_mirrored_walls;
+            }
             let mut edge = Edge::default();
             match (nb, side) {
                 (None, Some(s)) => edge.wall = Some(cx.primary(&s)),
@@ -360,7 +451,7 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
                                 _ => cx.primary(&s),
                             });
                             if s.transparent.texture != UNONE {
-                                edge.wall = Some(cx.from_tex(s.transparent, s.transparent_light, s.transparent_xfer));
+                                edge.wall = Some(cx.from_tex(s.transparent, s.transparent_light, s.transparent_xfer, true));
                             }
                         }
                         None => {
@@ -400,8 +491,8 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
         if p.media_index >= 0 && medium.is_none() {
             cx.rep.bump("media_index_out_of_range");
         }
-        let floor = cx.surface(p.floor_tex, p.floor_origin, p.floor_light, p.floor_xfer);
-        let ceiling = cx.surface(p.ceil_tex, p.ceil_origin, p.ceil_light, p.ceil_xfer);
+        let floor = cx.surface(p.floor_tex, p.floor_origin, p.floor_light, p.floor_xfer, Place::Floor);
+        let ceiling = cx.surface(p.ceil_tex, p.ceil_origin, p.ceil_light, p.ceil_xfer, Place::Floor);
         let mut verts = verts;
         if polys[pi].reverse {
             cx.rep.bump("polygons_reversed_to_ccw");
@@ -566,13 +657,40 @@ fn platform_for(cx: &mut Ctx, pi: usize, p: &RawPoly, adj: &[usize], opts: &Opti
 }
 
 fn inside(level: &Level, cell: usize, x: i64, y: i64) -> bool {
+    inside_by(level, cell, x, y, 0)
+}
+
+/// Point-in-cell with every edge's cross product required to be at least `min`.
+fn inside_by(level: &Level, cell: usize, x: i64, y: i64, min: i64) -> bool {
     let c = &level.cells[cell];
     let n = c.verts.len();
     (0..n).all(|i| {
         let a = level.vertices[c.verts[i] as usize];
         let b = level.vertices[c.verts[(i + 1) % n] as usize];
-        (b[0] as i64 - a[0] as i64) * (y - a[1] as i64) - (b[1] as i64 - a[1] as i64) * (x - a[0] as i64) >= 0
+        (b[0] as i64 - a[0] as i64) * (y - a[1] as i64) - (b[1] as i64 - a[1] as i64) * (x - a[0] as i64) >= min
     })
+}
+
+/// A point on an edge (or vertex) of its cell moved toward the cell's centre until it is
+/// strictly inside; `None` if it is already strictly inside or no such move was found.
+fn nudge_inside(level: &Level, cell: usize, x: i64, y: i64) -> Option<(i64, i64)> {
+    if inside_by(level, cell, x, y, 1) {
+        return None;
+    }
+    let c = &level.cells[cell];
+    let n = c.verts.len() as f64;
+    let (cx, cy) = c.verts.iter().fold((0.0, 0.0), |a, &v| {
+        (a.0 + level.vertices[v as usize][0] as f64 / n, a.1 + level.vertices[v as usize][1] as f64 / n)
+    });
+    let mut t = 1.0 / 512.0;
+    while t <= 1.0 {
+        let p = ((x as f64 + (cx - x as f64) * t).round() as i64, (y as f64 + (cy - y as f64) * t).round() as i64);
+        if inside_by(level, cell, p.0, p.1, 1) {
+            return Some(p);
+        }
+        t *= 2.0;
+    }
+    None
 }
 
 fn make_spawn(cx: &mut Ctx, level: &Level, polys: &[Poly]) -> Option<Spawn> {
@@ -610,6 +728,13 @@ fn make_spawn(cx: &mut Ctx, level: &Level, polys: &[Poly]) -> Option<Spawn> {
                 hint.unwrap_or(0)
             }
         },
+    };
+    let (x, y) = match nudge_inside(level, cell, x, y).filter(|_| inside(level, cell, x, y)) {
+        Some(p) => {
+            cx.rep.bump("spawn_nudged_off_cell_edge");
+            p
+        }
+        None => (x, y),
     };
     Some(Spawn { kind: "player".into(), cell: cell as u32, pos: [x as i32, y as i32, 0], yaw })
 }

@@ -78,6 +78,11 @@ fn poly(v: &mut Vec<u8>, eps: [i16; 4], lines: [i16; 4], floor: i16, ceil: i16) 
 
 /// Two unit squares side by side, drawn clockwise on a y-down page, sharing one line.
 fn two_square_level() -> Vec<u8> {
+    two_square_level_with_floor(-1, [0, 0])
+}
+
+/// As `two_square_level`, with a texture descriptor and origin on the first polygon's floor.
+fn two_square_level_with_floor(floor_tex: i16, origin: [i16; 2]) -> Vec<u8> {
     let mut pnts = Vec::new();
     for (x, y) in [(0, 0), (1024, 0), (1024, 1024), (0, 1024), (2048, 0), (2048, 1024)] {
         be16(&mut pnts, x);
@@ -89,6 +94,8 @@ fn two_square_level() -> Vec<u8> {
     }
     let mut polys = Vec::new();
     poly(&mut polys, [0, 1, 2, 3], [0, 1, 2, 3], 0, 1024);
+    polys[40..42].copy_from_slice(&floor_tex.to_be_bytes());
+    polys[108..112].copy_from_slice(&[origin[0].to_be_bytes(), origin[1].to_be_bytes()].concat());
     poly(&mut polys, [1, 4, 5, 2], [4, 5, 6, 1], 256, 2048);
     let mut objs = Vec::new();
     for v in [3, 0, 128, 0, 512, 512, 0, 0] {
@@ -165,4 +172,94 @@ fn macbinary_wrapper_is_unwrapped() {
     f.extend_from_slice(&[7u8; 300]); // resource fork, ignored
     let file = WadFile::parse(f).unwrap();
     assert_eq!(list_levels(&file)[0].name, "Wrapped");
+}
+
+/// Palette index i has red channel 16 * i, so pixels can be told apart by their red byte.
+fn ramp() -> Vec<[u16; 3]> {
+    (0..5u16).map(|i| [(i * 16) << 8, 0, 0]).collect()
+}
+
+#[test]
+fn shapes_bitmap_decodes_in_each_orientation() {
+    use crate::shapes::{synthetic_file, ShapesFile};
+    use crate::tex::{Orient, TexKey, TextureSource};
+    // Column-order 2x2 bitmap: column 0 is [1, 2], column 1 is [3, 4] (top to bottom).
+    let file = synthetic_file(2, 2, true, false, &[1, 2, 3, 4], &ramp());
+    let src = TextureSource::new(ShapesFile::parse(file).unwrap());
+    let reds = |orient, cutout| {
+        let key = TexKey { desc: 17 << 8, orient, cutout };
+        let r = src.get(key).unwrap();
+        assert_eq!((r.width, r.height), (2, 2));
+        (r.rgba.chunks(4).map(|p| p[0] / 16).collect::<Vec<_>>(), r.rgba.chunks(4).map(|p| p[3]).collect::<Vec<_>>())
+    };
+    assert_eq!(reds(Orient::WallPlain, false).0, [1, 3, 2, 4]); // row-major: top row first
+    assert_eq!(reds(Orient::Wall, false).0, [3, 1, 4, 2]); // mirrored left-right
+    assert_eq!(reds(Orient::Floor, false).0, [3, 4, 1, 2]);
+    assert_eq!(reds(Orient::Sky, false).0, [1, 2, 3, 4]);
+    // Index 0 is only transparent when asked for (or in run-length data).
+    let zero = synthetic_file(2, 2, true, false, &[0, 2, 3, 4], &ramp());
+    let src = TextureSource::new(ShapesFile::parse(zero).unwrap());
+    let alpha = |cutout| src.get(TexKey { desc: 17 << 8, orient: Orient::WallPlain, cutout }).unwrap().rgba[3];
+    assert_eq!((alpha(false), alpha(true)), (255, 0));
+    // Bad requests are errors, not panics.
+    assert!(src.get(TexKey { desc: 17 << 8 | 9, orient: Orient::Wall, cutout: false }).is_err());
+    assert!(src.get(TexKey { desc: 3 << 8, orient: Orient::Wall, cutout: false }).is_err());
+    // Run-length bitmaps read the same way, and truncated or scribbled files never panic.
+    let rle = synthetic_file(2, 2, true, true, &[1, 2, 3, 4], &ramp());
+    let src = TextureSource::new(ShapesFile::parse(rle.clone()).unwrap());
+    let key = TexKey { desc: 17 << 8, orient: Orient::WallPlain, cutout: false };
+    assert_eq!(src.get(key).unwrap().rgba[0] / 16, 1);
+    for cut in 0..rle.len() {
+        if let Ok(f) = ShapesFile::parse(rle[..cut].to_vec()) {
+            let _ = TextureSource::new(f).get(key);
+        }
+    }
+}
+
+#[test]
+fn floor_materials_get_textures_and_converted_offsets() {
+    use crate::shapes::{synthetic_file, ShapesFile};
+    use crate::tex::TextureSource;
+    let shapes = synthetic_file(2, 2, true, false, &[1, 2, 3, 4], &ramp());
+    let file = WadFile::parse(container(&two_square_level_with_floor(17 << 8, [16, 24]), "Tex")).unwrap();
+    let opts = Options { textures: Some(TextureSource::new(ShapesFile::parse(shapes).unwrap())), ..Default::default() };
+    let (level, report) = crate::import_level(&file, 0, &opts).unwrap();
+    let floor = &level.cells[0].floor;
+    let m = &level.materials[floor.material as usize];
+    assert_eq!((m.name.as_str(), m.texture.as_deref()), ("tex_c17_b0_f", Some("textures/tex_c17_b0_f.png")));
+    assert_eq!(floor.offset, [16, 1024 - 24]); // v is negated: native +y is the source's -y
+    assert_eq!(report.textures.len(), 1);
+    assert!(m.color.iter().any(|&c| c > 0.0));
+    // Without a shapes file the same level keeps flat colours and raw offsets.
+    let (flat, _) = crate::import_level(&file, 0, &Options::default()).unwrap();
+    assert!(flat.materials.iter().all(|m| m.texture.is_none()));
+    assert_eq!(flat.cells[0].floor.offset, [16, 24]);
+}
+
+#[test]
+fn coincident_vertices_merge_and_edge_spawn_moves_inside() {
+    // Two squares that do not share endpoint indices but touch along x = 1024 at equal coordinates.
+    let mut pnts = Vec::new();
+    for (x, y) in [(0, 0), (1024, 0), (1024, 1024), (0, 1024), (1024, 0), (2048, 0), (2048, 1024), (1024, 1024)] {
+        be16(&mut pnts, x);
+        be16(&mut pnts, y);
+    }
+    let mut lins = Vec::new();
+    for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4)] {
+        line(&mut lins, a, b);
+    }
+    let mut polys = Vec::new();
+    poly(&mut polys, [0, 1, 2, 3], [0, 1, 2, 3], 0, 1024);
+    poly(&mut polys, [4, 5, 6, 7], [4, 5, 6, 7], 0, 1024);
+    let mut objs = Vec::new();
+    for v in [3, 0, 0, 0, 0, 512, 0, 0] {
+        be16(&mut objs, v); // player start exactly on the first square's west edge
+    }
+    let level = chunk_chain(&[(b"PNTS", pnts), (b"LINS", lins), (b"POLY", polys), (b"OBJS", objs)]);
+    let file = WadFile::parse(container(&level, "Merge")).unwrap();
+    let (level, report) = crate::import_level(&file, 0, &Options::default()).unwrap();
+    assert_eq!(level.vertices.len(), 6);
+    let s = &level.spawns[0];
+    assert!(s.pos[0] > 0 && convert::spawn_inside(&level, s));
+    assert_eq!(report.counts.get("spawn_nudged_off_cell_edge"), Some(&1));
 }
