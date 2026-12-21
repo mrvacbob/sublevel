@@ -25,6 +25,11 @@ fn portals(l: &Level, c: CellId) -> Vec<(V, V, CellId)> {
     (0..n)
         .filter_map(|i| {
             let nb = cell.edges[i].neighbor?;
+            // Glass middles are solid to the walker (see sl_sim::segments).
+            let glass = cell.edges[i].wall.as_ref().and_then(|w| l.materials.get(w.material as usize)).is_some_and(|m| m.kind.as_deref() == Some("glass"));
+            if glass {
+                return None;
+            }
             Some((pt(l, cell.verts[i]), pt(l, cell.verts[(i + 1) % n]), nb))
         })
         .collect()

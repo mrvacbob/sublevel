@@ -115,6 +115,8 @@ pub struct Walker {
     sites: Vec<Site>,
     /// Sites by cell.
     sites_in: Vec<Vec<usize>>,
+    /// Sites the player touched last tick.
+    touched_sites: Vec<usize>,
     /// Per light: whether it is on, and its other look (intensity, animation) to swap to.
     light_on: Vec<bool>,
     light_alt: Vec<(f32, Option<LightAnim>)>,
@@ -192,6 +194,7 @@ impl Walker {
             motor_of,
             sites,
             sites_in,
+            touched_sites: Vec::new(),
             light_on: l.lights.iter().map(|x| !x.starts_off).collect(),
             light_alt: l.lights.iter().map(|x| (x.flip_to.unwrap_or(0.), None)).collect(),
             rules: Rules::Explore,
@@ -327,6 +330,10 @@ impl Walker {
             }
             SwitchKind::Channel => {
                 let chan = switch.target;
+                // Channel 0 means "none"; never let a bad switch flip every untagged platform.
+                if chan == 0 {
+                    return false;
+                }
                 let on: Vec<usize> = (0..self.motors.len())
                     .filter(|&i| l.cells[self.motors[i].id as usize].platform.as_ref().is_some_and(|p| p.channel == chan))
                     .collect();
@@ -397,17 +404,27 @@ impl Walker {
     }
 
     /// Walking up to a panel presses it, once per approach.
+    /// Only panels in the current cell can be touched, so only those and the ones touched last
+    /// tick are looked at.
     fn touch_panels(&mut self, l: &mut Level) -> bool {
         let mut changed = false;
-        let near = self.nearby_sites(l);
-        for i in 0..self.sites.len() {
+        // Left the cell: those panels count as let go (re-entering and touching presses again).
+        for i in std::mem::take(&mut self.touched_sites) {
+            if self.sites[i].cell != self.cell {
+                self.sites[i].touching = false;
+            }
+        }
+        for k in 0..self.sites_in[self.cell as usize].len() {
+            let i = self.sites_in[self.cell as usize][k];
             let st = &self.sites[i];
-            let touching = st.cell == self.cell && nearest(self.xy, st.a, st.b).distance(self.xy) < R + TOUCH;
+            let touching = nearest(self.xy, st.a, st.b).distance(self.xy) < R + TOUCH;
             let rising = touching && !st.touching;
-            let kind = st.switch.kind;
+            let sw = st.switch;
             self.sites[i].touching = touching;
-            if rising && near.contains(&i) && matches!(kind, SwitchKind::Platform | SwitchKind::Light | SwitchKind::Channel) {
-                let sw = self.sites[i].switch;
+            if touching {
+                self.touched_sites.push(i);
+            }
+            if rising && matches!(sw.kind, SwitchKind::Platform | SwitchKind::Light | SwitchKind::Channel) {
                 changed |= self.press(l, sw);
             }
         }
