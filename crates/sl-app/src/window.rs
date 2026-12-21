@@ -374,6 +374,8 @@ impl App {
                     | KeyCode::KeyK
                     | KeyCode::KeyM
                     | KeyCode::KeyO
+                    | KeyCode::KeyJ
+                    | KeyCode::KeyU
                     | KeyCode::KeyL => {
                         if let Some(g) = &mut self.gfx {
                             let l = &mut g.renderer.look;
@@ -386,6 +388,8 @@ impl App {
                                 KeyCode::KeyL => l.glow = !l.glow,
                                 KeyCode::KeyM => l.materials = !l.materials,
                                 KeyCode::KeyO => l.transparent = !l.transparent,
+                                KeyCode::KeyJ => l.lights = l.lights.next(),
+                                KeyCode::KeyU => l.shadows = !l.shadows,
                                 _ => l.textures = !l.textures,
                             }
                             self.opts.look = Look { time: self.opts.look.time, ..*l };
