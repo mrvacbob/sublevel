@@ -199,9 +199,13 @@ fn inferred_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lv: vec
         let w1 = max(1.0 - q * q, 0.0);
         let lobe = 1.0 - length(e.d.xyz) + max(dot(e.d.xyz, -l), 0.0);
         let lid = bitcast<u32>(e.d.w);
-        let anim = select(1.0, lights[min(lid, MAX_LIGHTS - 1u)].w * e.r.x, lid < nl && lid != light) * ratio;
-        let f = w1 * w1 / (d2 + e.c.w) * lobe * ndl * anim;
-        if f <= 0.0 {
+        // Light animation relative to the reference intensity the emitter was solved at,
+        // capped so a light that loads dark (reference near 0) and is switched on stays sane.
+        let anim = min(select(1.0, lights[min(lid, MAX_LIGHTS - 1u)].w * e.r.x, lid < nl && lid != light), 4.0);
+        // Everything static first: which emitters get shadow rays must not change as lights
+        // animate, or shadows would pop on and off.
+        let f0 = w1 * w1 / (d2 + e.c.w) * lobe * ndl * ratio;
+        if f0 <= 0.0 {
             continue;
         }
         if en.y != NO_PORTAL {
@@ -216,9 +220,16 @@ fn inferred_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lv: vec
                 continue;
             }
         }
-        var c = e.c.rgb * f;
-        if shadows && rays < max_rays && max(c.r, max(c.g, c.b)) > 0.015 {
+        let c0 = e.c.rgb * f0;
+        let ray = shadows && rays < max_rays && max(c0.r, max(c0.g, c0.b)) > 0.015;
+        if ray {
             rays += 1u;
+        }
+        if anim <= 0.0 {
+            continue;
+        }
+        var c = c0 * anim;
+        if ray {
             c *= shadow_ray(origin, l, dist - 0.08, mask);
         }
         sum += c;
