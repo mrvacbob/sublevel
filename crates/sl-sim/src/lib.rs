@@ -762,6 +762,7 @@ mod tests {
         let mut l = hangar();
         let id = manual_lift(&mut l);
         let mut w = Walker::new(&l, id, [1536., 5300., EYE]);
+        w.rules = Rules::Strict;
         for _ in 0..120 {
             w.tick(&mut l, V::ZERO, false, false);
         }
@@ -778,6 +779,7 @@ mod tests {
         };
         let mid = (a + b) / 2.;
         let mut w = Walker::new(&l, id, [mid.x, mid.y, EYE]);
+        w.rules = Rules::Strict;
         // Step in from the wall a little so the walker is inside the cell, then face it.
         let inward = -(b - a).perp().normalize();
         let at = mid + inward * 0.5 * U;
@@ -796,6 +798,7 @@ mod tests {
         l.cells[from as usize].trigger = Some(sl_map::Trigger { effect: TriggerEffect::PlatformOn, target: id });
         let at = cell_centroid(&l, &l.cells[from as usize]);
         let mut w = Walker::new(&l, id, [at.x, at.y, EYE]);
+        w.rules = Rules::Strict;
         // Moving into the trigger cell (here by placement) fires it once.
         w.place(&l, from, [at.x, at.y, l.cells[from as usize].floor_h as f64 + EYE]);
         for _ in 0..120 {
