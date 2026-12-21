@@ -72,7 +72,7 @@ const PIXEL_EPS: f32 = 0.006;
 pub const PIXEL_MAX: usize = 6;
 
 /// Saturation kept in the light cast by guessed emitters, and by the sky.
-pub const LIGHT_SATURATION: f32 = 0.3;
+pub const LIGHT_SATURATION: f32 = 0.2;
 
 pub fn lift(x: f32) -> f32 {
     LIFT + (1.0 - LIFT) * x
@@ -1273,7 +1273,7 @@ mod tests {
 
     /// Lightmap texels of coplanar neighbouring polygons share grid points (no seams at cell
     /// boundaries), every texel lies on its chart's plane, and the hangar's emissive strips
-    /// become area emitters, with fills only for the rooms they miss.
+    /// become area emitters, with no invented ones.
     #[test]
     fn atlas_is_world_aligned_and_hangar_uses_its_own_lights() {
         let level = Level::from_json(include_str!("../../../levels/hangar.json")).unwrap();
@@ -1296,10 +1296,11 @@ mod tests {
             assert!((t.index as usize) < (atlas.width * atlas.height) as usize);
         }
         assert!(scene.stats.surfaces > 10, "{:?}", scene.stats);
-        // Fills only for the few rooms the strips miss (control room, storage).
-        assert!(scene.stats.fills < scene.stats.surfaces, "{:?}", scene.stats);
-        for l in &scene.lists {
+        // No invented emitters: every emitter is one of the level's own.
+        assert_eq!(scene.emitters.len(), scene.stats.surfaces + scene.stats.glows + scene.stats.liquids + scene.stats.fixtures, "{:?}", scene.stats);
+        for (l, &np) in scene.lists.iter().zip(&scene.npix) {
             assert!(l.len() <= MAX_LIST && l.iter().all(|&i| (i as usize) < scene.emitters.len()));
+            assert!(np as usize <= PIXEL_MAX.min(l.len()));
         }
         for v in &mesh.vertices {
             assert!(v.lm[0] < atlas.width as f32 && v.lm[1] < atlas.height as f32);

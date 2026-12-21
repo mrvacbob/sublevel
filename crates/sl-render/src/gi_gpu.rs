@@ -15,7 +15,7 @@ pub const PER_UPDATE: u32 = 1 << 18;
 pub const SLOTS: u32 = 64;
 const SLOT_STRIDE: u64 = 256;
 /// Cells measured below this share of their (lifted) authored light get the rest as ambient.
-const AMB_SHARE: f32 = 0.8;
+const AMB_SHARE: f32 = 0.95;
 /// Least light, as a share of the authored light (`GI_FLOOR` in scene_gi.wgsl), and how far
 /// ambient occlusion takes it down (`GI_FLOOR_AO`).
 const FLOOR: f32 = 0.85;
@@ -85,8 +85,8 @@ pub struct GiCalibration {
     pub ambient_cells: usize,
     /// Display exposure matching the authored mean brightness.
     pub exposure: f32,
-    /// Mean sqrt of the light (max channel) of authored and inferred over all texels, after the
-    /// match.
+    /// Mean sqrt of the light (max channel) of authored and inferred over the middle half of all
+    /// texels, after the match.
     pub authored_mean: f32,
     pub inferred_mean: f32,
 }
@@ -680,7 +680,10 @@ impl GiGpu {
             logs.last().map(|l| l.0)
         };
         let sky_m = median(&|c| cal.sky_cell[c]);
-        let fit_m = median(&|c| cal.fit_cell[c]);
+        // Only cells the emitters actually light: the rest get measured ambient afterwards, and
+        // must not pull the gain up (that would blow out the lamps that are there).
+        let lit_by_emitters = |c: usize| cal.fit_cell[c] && cnt[c] > 0 && (sum[c] / cnt[c] as f64) as f32 >= 0.2 * cal.target[c];
+        let fit_m = if (0..ncell).filter(|&c| lit_by_emitters(c)).count() >= 3 { median(&lit_by_emitters) } else { median(&|c| cal.fit_cell[c]) };
         // Outdoors (sky cells): the sun and sky, gently.
         if let Some(m) = sky_m {
             let k = m.exp().clamp(0.5, 2.5);
@@ -696,7 +699,7 @@ impl GiGpu {
             }
         }
         let gain = match fit_m {
-            Some(m) => (self.params.style[3] * m.exp()).clamp(0.25, 6.0),
+            Some(m) => (self.params.style[3] * m.exp()).clamp(0.25, 4.0),
             None => self.params.style[3],
         };
         self.params.style[3] = gain;
@@ -766,9 +769,17 @@ impl GiGpu {
                 Some((c, p(authored), maxc(*rgb), (0.85 + 0.15 * normal.y) * ao, floor))
             })
             .collect();
-        let n = samples.len().max(1) as f32;
-        let want: f32 = samples.iter().map(|s| s.1).sum::<f32>() / n;
-        let mean_at = |e: f32| samples.iter().map(|s| p((e * (s.2 + need(s.0, e) * s.3)).max(s.4).max(0.06))).sum::<f32>() / n;
+        // Robust to hot spots: the mean of the middle half (25th..75th percentile), on a
+        // subsample.
+        let step = (samples.len() / 200_000).max(1);
+        let samples: Vec<_> = samples.into_iter().step_by(step).collect();
+        let mid_mean = |mut v: Vec<f32>| -> f32 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            let (a, b) = (v.len() / 4, (v.len() * 3 / 4).max(v.len() / 4 + 1).min(v.len()));
+            if a >= b { 0.0 } else { v[a..b].iter().sum::<f32>() / (b - a) as f32 }
+        };
+        let want = mid_mean(samples.iter().map(|s| s.1).collect());
+        let mean_at = |e: f32| mid_mean(samples.iter().map(|s| p((e * (s.2 + need(s.0, e) * s.3)).max(s.4).max(0.06))).collect());
         let e = if samples.is_empty() {
             1.0
         } else {
