@@ -700,9 +700,6 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
         level.spawns.push(sp);
     }
     level.materials = std::mem::take(&mut cx.mats.list);
-    if let Some(start) = level.spawns.first().map(|sp| sp.cell) {
-        unlock_stuck(&mut level, start, &mut cx.rep);
-    }
 
     (level, cx.rep)
 }
@@ -826,10 +823,8 @@ fn trigger_for(cx: &mut Ctx, p: &RawPoly, polys: &[Poly], np: usize, nlights: us
     }
 }
 
-/// Drop switch and trigger targets that turned out not to be platforms, then make sure no
-/// platform is left that nothing can ever start: one that is not player-controllable and that no
-/// switch, trigger, channel or chain reaches keeps proximity operation (it would otherwise be
-/// unreachable in a viewer without monsters).
+/// Drop switch and trigger targets that turned out not to be platforms, and count platforms that
+/// are not player-controllable and that no switch, trigger, channel or chain reaches.
 fn resolve_operation(cells: &mut [Cell], rep: &mut Report) {
     let n = cells.len();
     let is_plat: Vec<bool> = cells.iter().map(|c| c.platform.is_some()).collect();
@@ -878,133 +873,11 @@ fn resolve_operation(cells: &mut [Cell], rep: &mut Report) {
     for (i, c) in cells.iter_mut().enumerate() {
         if let Some(p) = &mut c.platform {
             if !p.auto && !operated[i] {
-                p.auto = true;
-                rep.bump("platform_unoperated_made_auto");
+                // Data stays as authored; the sim's Explore rules keep such platforms usable.
+                rep.bump("platform_unoperated_by_anything");
             } else if !p.auto {
                 rep.bump("platform_needs_switch_or_trigger");
             }
-        }
-    }
-}
-
-/// Standing room the player needs, and the highest step a jump gets up (map units), as in
-/// `sl-sim`.
-const WALK_HEIGHT: i32 = 819;
-const WALK_CLIMB: i32 = 1311;
-
-/// Cells the player can walk to from `start`, with platforms in `open` (and platforms that work
-/// by themselves) passable and other platforms shut.
-fn walk_region(level: &Level, start: usize, open: &[bool]) -> Vec<bool> {
-    let n = level.cells.len();
-    let mut seen = vec![false; n];
-    let mut stack = vec![start];
-    seen[start] = true;
-    let usable = |c: usize| level.cells[c].platform.as_ref().is_none_or(|p| p.auto || open[c]);
-    while let Some(a) = stack.pop() {
-        let ca = &level.cells[a];
-        let mut next: Vec<usize> = ca.teleport.map(|t| t as usize).into_iter().collect();
-        for (i, e) in ca.edges.iter().enumerate() {
-            let Some(b) = e.neighbor.map(|b| b as usize) else { continue };
-            let (Some(cb), Some(&p), Some(&q)) = (
-                level.cells.get(b),
-                level.vertices.get(ca.verts[i] as usize),
-                level.vertices.get(ca.verts[(i + 1) % ca.verts.len()] as usize),
-            ) else {
-                continue;
-            };
-            let len = ((p[0] - q[0]) as f64).hypot((p[1] - q[1]) as f64);
-            let through = if ca.platform.is_some() || cb.platform.is_some() {
-                usable(a) && usable(b)
-            } else {
-                ca.ceil_h.min(cb.ceil_h) - ca.floor_h.max(cb.floor_h) >= WALK_HEIGHT && cb.floor_h - ca.floor_h <= WALK_CLIMB
-            };
-            if through && len >= 100.0 {
-                next.push(b);
-            }
-        }
-        for b in next {
-            if b < n && !seen[b] {
-                seen[b] = true;
-                stack.push(b);
-            }
-        }
-    }
-    seen
-}
-
-/// A viewer has no puzzle progress, so a platform that only switches operate must not seal the
-/// level. Play the switches out from the player start: platforms whose switch or trigger is
-/// reachable open, and what they open exposes more. If the walkable region stops growing while
-/// platforms that need operating still border it, those platforms go back to proximity
-/// operation (`auto`), and the game goes on from there.
-fn unlock_stuck(level: &mut Level, start: u32, rep: &mut Report) {
-    let n = level.cells.len();
-    let start = start as usize;
-    if start >= n {
-        return;
-    }
-    let mut open = vec![false; n];
-    loop {
-        let region = walk_region(level, start, &open);
-        // Operators reachable from the region open their platforms.
-        let mut opened = false;
-        let mut channels: Vec<u32> = Vec::new();
-        // Operating a platform that ends up shut (a pillar rising to the ceiling) opens nothing.
-        let mut open_now = |t: usize, open: &mut Vec<bool>, opened: &mut bool| {
-            let ends_open = level.cells.get(t).is_some_and(|c| {
-                c.platform.as_ref().is_some_and(|p| {
-                    p.is_door
-                        || p.ceil_to.unwrap_or(c.ceil_h) - p.floor_to.unwrap_or(c.floor_h) >= WALK_HEIGHT
-                })
-            });
-            if ends_open && t < open.len() && !open[t] {
-                open[t] = true;
-                *opened = true;
-            }
-        };
-        for (ci, c) in level.cells.iter().enumerate() {
-            if let Some(t) = c.trigger.filter(|t| t.effect == TriggerEffect::PlatformOn)
-                && region[ci]
-            {
-                open_now(t.target as usize, &mut open, &mut opened);
-            }
-            // A panel works from its own cell or from the next one (a niche too low to enter).
-            let near = region[ci] || c.edges.iter().filter_map(|e| e.neighbor).any(|b| region[b as usize]);
-            for sw in c.edges.iter().filter_map(|e| e.switch).filter(|_| near) {
-                match sw.kind {
-                    SwitchKind::Platform => open_now(sw.target as usize, &mut open, &mut opened),
-                    SwitchKind::Channel => channels.push(sw.target),
-                    _ => {}
-                }
-            }
-        }
-        for ci in 0..n {
-            if level.cells[ci].platform.as_ref().is_some_and(|p| p.channel != 0 && channels.contains(&p.channel)) {
-                open_now(ci, &mut open, &mut opened);
-            }
-        }
-        for ci in 0..n {
-            if open[ci] && level.cells[ci].platform.as_ref().is_some_and(|p| p.chain) {
-                for b in level.cells[ci].edges.iter().filter_map(|e| e.neighbor) {
-                    open_now(b as usize, &mut open, &mut opened);
-                }
-            }
-        }
-        if opened {
-            continue;
-        }
-        // Stuck: free the shut platforms that border the region.
-        let mut freed = false;
-        for ci in 0..n {
-            let shut = level.cells[ci].platform.as_ref().is_some_and(|p| !p.auto && !open[ci]);
-            if shut && level.cells[ci].edges.iter().filter_map(|e| e.neighbor).any(|b| region[b as usize]) {
-                level.cells[ci].platform.as_mut().unwrap().auto = true;
-                rep.bump("platform_made_auto_to_unseal_level");
-                freed = true;
-            }
-        }
-        if !freed {
-            return;
         }
     }
 }

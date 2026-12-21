@@ -6,7 +6,7 @@
 //! stopped. Asserts the walker never leaves its cell, sinks through a floor, or goes NaN.
 use glam::DVec2 as V;
 use sl_map::{CellId, Level, SwitchKind, TriggerEffect, UNITS};
-use sl_sim::{EYE, HEIGHT, Input, R, REACH, USE_REACH, Walker};
+use sl_sim::{EYE, HEIGHT, Input, R, REACH, Rules, USE_REACH, Walker};
 use std::collections::BinaryHeap;
 
 const U: f64 = UNITS as f64;
@@ -218,13 +218,18 @@ struct Run {
     why: String,
 }
 
-fn walk(level: &Level, goal: CellId) -> Run {
+fn walk(level: &Level, goal: CellId, strict: bool) -> Run {
     let mut l = level.clone();
+    if !strict {
+        // Explore rules: everything opens on approach, so the planner has nothing to operate.
+        l.cells.iter_mut().filter_map(|c| c.platform.as_mut()).for_each(|p| p.auto = true);
+    }
     let mut blocked = vec![];
     let mut d = dist_to(&l, goal, false, &blocked);
     let s = l.spawns.iter().find(|s| s.kind == "player").unwrap_or(&l.spawns[0]);
     let eye = [s.pos[0] as f64, s.pos[1] as f64, (l.cells[s.cell as usize].floor_h + s.pos[2]) as f64 + EYE];
     let mut w = Walker::new(&l, s.cell, eye);
+    w.rules = if strict { Rules::Strict } else { Rules::Explore };
     let route = d[s.cell as usize];
     let (mut best, mut since, mut visited, mut stops) = (route, 0usize, vec![s.cell], Vec::<String>::new());
     let mut best_ever = route;
@@ -419,7 +424,8 @@ fn walk(level: &Level, goal: CellId) -> Run {
 }
 
 fn main() {
-    for path in std::env::args().skip(1) {
+    let strict = std::env::args().any(|a| a == "--strict");
+    for path in std::env::args().skip(1).filter(|a| !a.starts_with("--")) {
         let l = Level::from_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let Some(s) = l.spawns.iter().find(|s| s.kind == "player").or(l.spawns.first()) else { continue };
         // Goals: the farthest reachable cell overall and in each quadrant around the spawn.
@@ -456,7 +462,7 @@ fn main() {
         }
         println!("  graph frontier: {high} ledges above jump reach, {low} openings too low, {narrow} too narrow");
         for g in goals {
-            let r = walk(&l, g);
+            let r = walk(&l, g, strict);
             println!(
                 "  -> cell {g:5}: {} {:5.1}/{:5.1} wu in {:5.1}s, {} cells visited, {} jumps{}{}",
                 if r.reached { "REACHED" } else { "stopped" },

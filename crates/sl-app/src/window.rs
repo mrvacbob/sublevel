@@ -317,6 +317,13 @@ impl App {
                         }
                     }
                     KeyCode::Space if self.walking => self.jump = true,
+                    // R: platforms obey their flags (strict) or also open on approach (explore).
+                    KeyCode::KeyR => {
+                        self.walker.rules = match self.walker.rules {
+                            sl_sim::Rules::Explore => sl_sim::Rules::Strict,
+                            sl_sim::Rules::Strict => sl_sim::Rules::Explore,
+                        };
+                    }
                     KeyCode::KeyF => {
                         self.walking = !self.walking;
                         self.jump = false;

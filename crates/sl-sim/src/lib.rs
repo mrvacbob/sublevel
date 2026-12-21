@@ -13,6 +13,19 @@ const GRAVITY: f64 = 16. * U;
 const JUMP: f64 = 5.5 * U;
 /// Highest ledge a standing jump gets the feet onto: the apex plus a step.
 pub const REACH: f64 = JUMP * JUMP / (2. * GRAVITY) + STEP;
+/// How platforms are operated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rules {
+    /// Every platform also works by stepping on or approaching it, whatever its `auto` flag;
+    /// switches, triggers and channels work on top. `once` is ignored, and a platform that
+    /// blocks the player lets go after the usual short hold. The viewer never gets less
+    /// explorable than without switches.
+    #[default]
+    Explore,
+    /// Platforms obey their flags: those that are not `auto` need a switch, trigger or channel.
+    Strict,
+}
+
 /// Seconds a door stays open after the player leaves, and a lift waits at its far end.
 const HOLD: f64 = 1.5;
 /// Seconds a platform started by a switch, trigger or chain stays out before it returns.
@@ -100,6 +113,7 @@ pub struct Walker {
     /// Per light: whether it is on, and its other look (intensity, animation) to swap to.
     light_on: Vec<bool>,
     light_alt: Vec<(f32, Option<LightAnim>)>,
+    pub rules: Rules,
     jump_held: bool,
     use_held: bool,
     last_cell: CellId,
@@ -175,6 +189,7 @@ impl Walker {
             sites_in,
             light_on: l.lights.iter().map(|x| !x.starts_off).collect(),
             light_alt: l.lights.iter().map(|x| (x.flip_to.unwrap_or(0.), None)).collect(),
+            rules: Rules::Explore,
             jump_held: false,
             use_held: false,
             last_cell: cell,
@@ -234,13 +249,16 @@ impl Walker {
             let id = self.motors[i].id;
             let Some(p) = l.cells[id as usize].platform.as_ref() else { continue };
             let m = &mut self.motors[i];
-            if p.once && m.used {
+            let once = p.once && self.rules == Rules::Strict;
+            if once && m.used {
                 continue;
             }
             let idle = m.phase == 0. && m.hold <= 0.;
             m.used = true;
+            // Explore: a lift started from afar returns at once, so it never strands anyone.
+            let hold = if self.rules == Rules::Explore && !p.is_door { hold.min(HOLD) } else { hold };
             // A platform that works once goes out and stays there.
-            m.hold = if p.once { f64::INFINITY } else { m.hold.max(hold) };
+            m.hold = if once { f64::INFINITY } else { m.hold.max(hold) };
             if !p.is_door {
                 m.dir = 1.;
             }
@@ -263,9 +281,10 @@ impl Walker {
     }
 
     fn toggle(&mut self, l: &Level, i: usize) {
-        if self.away(i) {
+        // Explore: brushing a panel never sends away a platform the player may be riding.
+        if self.away(i) && self.rules == Rules::Strict {
             self.stop(i)
-        } else {
+        } else if !self.away(i) {
             self.start(l, i, HOLD_SWITCH)
         }
     }
@@ -307,7 +326,9 @@ impl Walker {
                     .filter(|&i| l.cells[self.motors[i].id as usize].platform.as_ref().is_some_and(|p| p.channel == chan))
                     .collect();
                 if on.iter().any(|&i| self.away(i)) {
-                    on.iter().for_each(|&i| self.stop(i));
+                    if self.rules == Rules::Strict {
+                        on.iter().for_each(|&i| self.stop(i));
+                    }
                 } else {
                     on.iter().for_each(|&i| self.start(l, i, HOLD_SWITCH));
                 }
@@ -329,7 +350,7 @@ impl Walker {
         match t.effect {
             TriggerEffect::PlatformOn | TriggerEffect::PlatformOff => {
                 if let Some(i) = self.motor_of.get(t.target as usize).copied().flatten() {
-                    if t.effect == TriggerEffect::PlatformOn { self.start(l, i, HOLD_SWITCH) } else { self.stop(i) }
+                    if t.effect == TriggerEffect::PlatformOn { self.start(l, i, HOLD_SWITCH) } else if self.rules == Rules::Strict { self.stop(i) }
                 }
                 false
             }
@@ -393,21 +414,23 @@ impl Walker {
     // other end when stepped on or walked into, wait HOLD seconds, and return.
     fn animate(&mut self, l: &mut Level) -> bool {
         let mut dirty = false;
+        let strict = self.rules == Rules::Strict;
         for m in &mut self.motors {
             let c = &l.cells[m.id as usize];
             let p = c.platform.as_ref().unwrap();
             // Only within the platform's height span, so stacked rooms don't trigger it.
             let span = m.rest[0].min(m.target[0]) as f64 - U..=m.rest[1].max(m.target[1]) as f64;
-            let auto = p.auto;
+            let auto = p.auto || !strict;
+            let once = p.once && strict;
             let near = |reach: f64| {
                 (span.contains(&self.feet) || span.contains(&(self.feet + HEIGHT)))
                     && (self.cell == m.id
                         || segments(l, c).any(|(a, b, _)| nearest(self.xy, a, b).distance(self.xy) < reach))
             };
             if p.is_door {
-                m.hold = if auto && !(p.once && m.used) && near(1.5 * U) {
+                m.hold = if auto && !(once && m.used) && near(1.5 * U) {
                     m.used = true;
-                    if p.once { f64::INFINITY } else { m.hold.max(HOLD) }
+                    if once { f64::INFINITY } else { m.hold.max(HOLD) }
                 } else {
                     m.hold - DT
                 };
@@ -416,8 +439,8 @@ impl Walker {
                 m.dir = if (m.hold > 0.) != reversed { 1. } else { -1. };
             } else {
                 let touch = auto && near(R + 0.1 * U);
-                if touch && !m.touched && !(p.once && m.used) {
-                    (m.dir, m.hold, m.used) = (1., if p.once { f64::INFINITY } else { m.hold.max(HOLD) }, true);
+                if touch && !m.touched && !(once && m.used) {
+                    (m.dir, m.hold, m.used) = (1., if once { f64::INFINITY } else { m.hold.max(HOLD) }, true);
                 }
                 m.touched = touch;
                 if m.phase == 1. {
@@ -426,6 +449,11 @@ impl Walker {
                         m.dir = -1.;
                     }
                 }
+            }
+            // Explore: a platform that is in the player's way (a lift raised to the ceiling,
+            // started by a trigger) goes back after the short hold, not the long one.
+            if !strict && m.hold > HOLD && !p.is_door && (c.ceil_h - c.floor_h) as f64 <= HEIGHT && near(1.5 * U) {
+                m.hold = HOLD;
             }
             let speed = if p.speed > 0 { p.speed as f64 } else { U };
             let phase = (m.phase + m.dir * speed * DT / m.travel).clamp(0., 1.);
