@@ -400,6 +400,7 @@ impl LevelBuilder {
             lights: self.lights,
             media: vec![],
             spawns: self.spawns,
+            ..Default::default()
         }
     }
 }

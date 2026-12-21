@@ -389,3 +389,29 @@ fn switches_triggers_and_platform_flags_are_imported() {
     let (level, _) = convert(&raw, &Options::default());
     assert!(level.cells[0].trigger.is_none() && level.cells[0].edges.iter().all(|e| e.switch.is_none()));
 }
+
+#[test]
+fn lamp_blob_found_in_a_dark_fixture_and_not_in_plain_junk() {
+    // 24x32 sprite: dark metal body, a 6x8 hot yellow-white lamp near the top.
+    let (w, h) = (24usize, 32usize);
+    let mut img = vec![0u8; w * h * 4];
+    for y in 4..30 {
+        for x in 4..20 {
+            img[(y * w + x) * 4..][..4].copy_from_slice(&[50, 52, 58, 255]);
+        }
+    }
+    let plain = img.clone();
+    for y in 8..16 {
+        for x in 9..15 {
+            img[(y * w + x) * 4..][..4].copy_from_slice(&[255, 240, 150, 255]);
+        }
+    }
+    let extent = [-0.25, 0.25, 0.0, 0.7];
+    let lamp = crate::scenery::find_lamp(w, h, &img, extent, "short light").expect("lamp found");
+    assert!(lamp.from_pixels && lamp.color[0] >= 0.99 && lamp.color[2] < lamp.color[0]);
+    assert!(lamp.y_frac > 0.2 && lamp.y_frac < 0.5, "lit part is in the upper half: {}", lamp.y_frac);
+    assert!(lamp.radius > 0.02 && lamp.radius < 0.2);
+    assert!(crate::scenery::find_lamp(w, h, &plain, extent, "rocks").is_none());
+    // A white highlight on something not called a lamp does not count.
+    assert!(crate::scenery::find_lamp(w, h, &img, extent, "ribcage").is_none());
+}

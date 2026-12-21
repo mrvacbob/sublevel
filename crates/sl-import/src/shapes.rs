@@ -38,6 +38,10 @@ pub struct Collection<'a> {
     pub clut_count: usize,
     /// `clut_count * color_count` entries, table-major.
     pub colors: Vec<Rgb>,
+    /// Parallel to `colors`: the entry is flagged self-luminescent (0x80), i.e. lit parts.
+    pub luminous: Vec<bool>,
+    hl_offsets: Vec<u32>,
+    ll_offsets: Vec<u32>,
     /// bitmap index per low-level shape.
     shape_bitmap: Vec<i16>,
     bitmap_offsets: Vec<u32>,
@@ -189,8 +193,8 @@ impl ShapesFile {
         let color_count = r.i16()?;
         let clut_count = r.i16()?;
         let color_off = r.i32()?;
-        let _hl_count = r.i16()?;
-        let _hl_off = r.i32()?;
+        let hl_count = r.i16()?;
+        let hl_off = r.i32()?;
         let ll_count = r.i16()?;
         let ll_off = r.i32()?;
         let bm_count = r.i16()?;
@@ -202,11 +206,13 @@ impl ShapesFile {
         let (ll_count, bm_count) = (count(ll_count, "shape")?, count(bm_count, "bitmap")?);
         let at = |off: i32| usize::try_from(off).ok().filter(|&o| o <= data.len()).ok_or(ImportError::Truncated("collection table"));
 
+        let hl_count = count(hl_count, "high-level shape")?;
         let mut colors = Vec::with_capacity(color_count * clut_count);
+        let mut luminous = Vec::with_capacity(color_count * clut_count);
         if color_count * clut_count > 0 {
             let mut c = Reader::new(&data[at(color_off)?..], "colour table");
             for _ in 0..color_count * clut_count {
-                c.skip(2)?; // flags, value
+                luminous.push(c.take(2)?[0] & 0x80 != 0); // flags, value
                 colors.push([(c.u16()? >> 8) as u8, (c.u16()? >> 8) as u8, (c.u16()? >> 8) as u8]);
             }
         }
@@ -215,9 +221,12 @@ impl ShapesFile {
             let mut t = Reader::new(&data[at(off)?..], what);
             (0..n).map(|_| t.u32()).collect()
         };
+        let hl_offsets = if hl_count > 0 { offsets(hl_off, hl_count, "high-level shape offset table")? } else { Vec::new() };
         let mut shape_bitmap = Vec::with_capacity(ll_count);
+        let mut ll_offsets = Vec::new();
         if ll_count > 0 {
-            for o in offsets(ll_off, ll_count, "shape offset table")? {
+            ll_offsets = offsets(ll_off, ll_count, "shape offset table")?;
+            for &o in &ll_offsets {
                 let rec = data.get(o as usize..).ok_or(ImportError::Truncated("low-level shape"))?;
                 let mut s = Reader::new(rec, "low-level shape");
                 s.skip(2 + 4)?; // flags, minimum light
@@ -225,11 +234,57 @@ impl ShapesFile {
             }
         }
         let bitmap_offsets = if bm_count > 0 { offsets(bm_off, bm_count, "bitmap offset table")? } else { Vec::new() };
-        Ok(Collection { data, color_count, clut_count, colors, shape_bitmap, bitmap_offsets, m1: self.m1 })
+        Ok(Collection { data, color_count, clut_count, colors, luminous, hl_offsets, ll_offsets, shape_bitmap, bitmap_offsets, m1: self.m1 })
     }
 }
 
+/// A high-level shape reduced to its first view and frame.
+#[derive(Debug, Clone)]
+pub struct HighShape {
+    pub name: String,
+    /// Low-level shape index of the first view's first frame.
+    pub low: usize,
+}
+
+/// What a sprite needs from a low-level shape: bitmap and world-space extent
+/// (map units, relative to the sprite's origin; `top` is above `bottom`).
+#[derive(Debug, Clone, Copy)]
+pub struct LowShape {
+    pub bitmap: usize,
+    pub x_mirrored: bool,
+    pub left: i16,
+    pub right: i16,
+    pub top: i16,
+    pub bottom: i16,
+}
+
 impl Collection<'_> {
+    pub fn high_shape_count(&self) -> usize {
+        self.hl_offsets.len()
+    }
+
+    /// High-level shape `index` (what object shape descriptors name), first view and frame.
+    pub fn high_shape(&self, index: usize) -> Option<HighShape> {
+        let off = *self.hl_offsets.get(index)? as usize;
+        let mut r = Reader::new(self.data.get(off..)?, "high-level shape");
+        r.skip(4).ok()?; // type, flags
+        let name = crate::wad::c_string(r.take(34).ok()?.get(1..).unwrap_or(&[]));
+        r.skip(2 + 2 + 2 + 2 + 2 + 2 + 6 + 2 + 2 + 28).ok()?; // views .. unused
+        let low = usize::try_from(r.i16().ok()?).ok().filter(|&l| l < self.ll_offsets.len())?;
+        Some(HighShape { name, low })
+    }
+
+    pub fn low_shape(&self, index: usize) -> Option<LowShape> {
+        let off = *self.ll_offsets.get(index)? as usize;
+        let mut r = Reader::new(self.data.get(off..)?, "low-level shape");
+        let flags = r.u16().ok()?;
+        r.skip(4).ok()?; // minimum light
+        let bitmap = usize::try_from(r.i16().ok()?).ok().filter(|&b| b < self.bitmap_offsets.len())?;
+        r.skip(8).ok()?; // origin, key point
+        let (left, right, top, bottom) = (r.i16().ok()?, r.i16().ok()?, r.i16().ok()?, r.i16().ok()?);
+        Some(LowShape { bitmap, x_mirrored: flags & 0x8000 != 0, left, right, top, bottom })
+    }
+
     pub fn shape_count(&self) -> usize {
         self.shape_bitmap.len()
     }

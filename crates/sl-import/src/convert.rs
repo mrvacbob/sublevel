@@ -6,9 +6,10 @@
 
 use crate::raw::{RawLevel, RawObject, RawPoly, RawSide, Tex, LINE_SOLID, NONE, SIDE_PANEL, UNONE};
 use sl_map::{
-    Cell, Edge, Level, Light, LightAnim, LightAnimKind, Material, Medium, Platform, Spawn, Surface,
+    Cell, Edge, Fixture, Level, Light, LightAnim, LightAnimKind, Material, Medium, Platform, Prop, Spawn, Surface,
     SurfaceMode, Switch, SwitchKind, Trigger, TriggerEffect, FORMAT_VERSION,
 };
+use crate::scenery::{Catalog, SpriteImage};
 use crate::tex::{Orient, Rendered, TexKey, TextureSource};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -34,6 +35,12 @@ pub struct Report {
     pub notes: Vec<String>,
     /// Textures this level's materials refer to, one entry per file.
     pub textures: Vec<Rc<Rendered>>,
+    /// Scenery catalog used for this level (needs a shapes file), with how many objects of each
+    /// scenery type were placed, and how many of those hang from the ceiling: `(total, hanging)`.
+    pub catalog: Option<Rc<Catalog>>,
+    pub scenery_used: BTreeMap<i16, (usize, usize)>,
+    /// Sprite pictures the level's props refer to, one entry per file.
+    pub sprites: Vec<Rc<SpriteImage>>,
 }
 
 impl Report {
@@ -710,10 +717,13 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
         lights,
         media,
         spawns: Vec::new(),
+        fixtures: Vec::new(),
+        props: Vec::new(),
     };
     if let Some(sp) = make_spawn(&mut cx, &level, &polys) {
         level.spawns.push(sp);
     }
+    place_scenery(&mut cx, &mut level, &polys);
     level.materials = std::mem::take(&mut cx.mats.list);
 
     (level, cx.rep)
@@ -1117,6 +1127,81 @@ fn make_spawn(cx: &mut Ctx, level: &Level, polys: &[Poly]) -> Option<Spawn> {
         None => (x, y),
     };
     Some(Spawn { kind: "player".into(), cell: cell as u32, pos: [x as i32, y as i32, 0], yaw })
+}
+
+const OBJ_SCENERY: i16 = 1;
+const OBJ_HANGING: u16 = 0x0002;
+const OBJ_INVISIBLE: u16 = 0x0001;
+
+/// Scenery objects become props (every one with a known picture) and fixtures (those whose
+/// sprite is a light). Needs the shapes file; without it there is nothing to classify. Heights:
+/// the object's z is a delta from the ceiling (hanging objects) or the floor, and is stored as
+/// a height above the cell floor. Fixtures sit at the centre of the lit part of the sprite.
+fn place_scenery(cx: &mut Ctx, level: &mut Level, polys: &[Poly]) {
+    let Some(tex) = cx.tex.clone() else { return };
+    let catalog = tex.scenery(cx.raw.data_version == 0);
+    cx.rep.catalog = Some(catalog.clone());
+    let mut sprites: Vec<Rc<SpriteImage>> = Vec::new();
+    for o in cx.raw.objects.iter().filter(|o| o.otype == OBJ_SCENERY) {
+        let Some(ty) = catalog.get(o.index) else {
+            cx.rep.bump("scenery_unknown_type");
+            continue;
+        };
+        if o.flags & OBJ_INVISIBLE != 0 {
+            cx.rep.bump("scenery_invisible_skipped");
+            continue;
+        }
+        let (x, y) = (o.x as i64, -(o.y as i64));
+        let hint = usize::try_from(o.polygon).ok().and_then(|p| polys.get(p)).filter(|p| p.ok).map(|p| p.cell as usize);
+        let cell = match hint.filter(|&c| inside(level, c, x, y)) {
+            Some(c) => c,
+            None => match (0..level.cells.len()).find(|&c| inside(level, c, x, y)) {
+                Some(c) => c,
+                None => {
+                    cx.rep.bump("scenery_outside_cells");
+                    continue;
+                }
+            },
+        };
+        let (px, py) = nudge_inside(level, cell, x, y).unwrap_or((x, y));
+        let c = &level.cells[cell];
+        let height = (c.ceil_h - c.floor_h) as i64;
+        let hanging = o.flags & OBJ_HANGING != 0;
+        let z = if hanging { height + o.z as i64 } else { o.z as i64 };
+        let facing = -(o.facing.rem_euclid(512) as f32) * std::f32::consts::TAU / 512.0;
+        let u = cx.rep.scenery_used.entry(o.index).or_insert((0, 0));
+        u.0 += 1;
+        u.1 += hanging as usize;
+        if let Some(sp) = &ty.sprite {
+            if !sprites.iter().any(|s| s.name == sp.name) {
+                sprites.push(sp.clone());
+            }
+            level.props.push(Prop {
+                cell: cell as u32,
+                pos: [px as i32, py as i32, z.clamp(i32::MIN as i64, i32::MAX as i64) as i32],
+                facing,
+                sprite: Some(sp.path.clone()),
+                extent: Some(ty.extent),
+            });
+        }
+        if let Some(kind) = ty.fixture_kind(hanging) {
+            let lamp = ty.lamp.as_ref().expect("kind implies lamp");
+            let [_, _, bottom, top] = ty.extent;
+            let lit = z as f32 + (top - lamp.y_frac * (top - bottom)) * 1024.0;
+            let h = (lit.round() as i64).clamp(1, (height - 1).max(1)) as i32;
+            let light = if hanging { c.ceiling.light } else { c.floor.light };
+            level.fixtures.push(Fixture {
+                cell: cell as u32,
+                pos: [px as i32, py as i32, h],
+                kind: kind.to_string(),
+                color: lamp.color,
+                intensity: lamp.intensity,
+                radius: lamp.radius,
+                light,
+            });
+        }
+    }
+    cx.rep.sprites = sprites;
 }
 
 /// Verify the spawn sits inside its cell (used by the sanity check).

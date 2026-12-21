@@ -100,6 +100,8 @@ pub struct Glow {
 pub struct TextureSource {
     shapes: ShapesFile,
     cache: RefCell<HashMap<TexKey, Result<Rc<Rendered>, String>>>,
+    /// Scenery catalogs built from this shapes file, keyed by `m1` (see `scenery.rs`).
+    pub(crate) scenery: RefCell<HashMap<bool, Rc<crate::scenery::Catalog>>>,
 }
 
 impl fmt::Debug for TextureSource {
@@ -110,7 +112,11 @@ impl fmt::Debug for TextureSource {
 
 impl TextureSource {
     pub fn new(shapes: ShapesFile) -> Rc<TextureSource> {
-        Rc::new(TextureSource { shapes, cache: RefCell::new(HashMap::new()) })
+        Rc::new(TextureSource { shapes, cache: RefCell::new(HashMap::new()), scenery: RefCell::new(HashMap::new()) })
+    }
+
+    pub fn shapes(&self) -> &ShapesFile {
+        &self.shapes
     }
 
     pub fn get(&self, key: TexKey) -> Result<Rc<Rendered>, String> {
