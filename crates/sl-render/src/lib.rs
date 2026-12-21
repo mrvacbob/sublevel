@@ -1203,6 +1203,7 @@ impl Renderer {
     /// Record the frame into `encoder`: draw `visible` cells (in order, each clipped to its
     /// region) into the HDR target, bloom it, then tonemap into `output` (which must have
     /// `output_format` and the given size). Unknown cell ids are ignored. The caller submits.
+    /// `visible[0]` must be the camera's cell (it decides the underwater tint).
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,

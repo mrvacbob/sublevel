@@ -190,7 +190,12 @@ pub fn draw_list(level: &Level, mode: VisMode, pose: &Pose, (w, h): (u32, u32)) 
                 .collect()
         }
         VisMode::Bfs(d) => nav::bfs_cells(level, pose.cell, d).into_iter().map(DrawCell::unclipped).collect(),
-        VisMode::All => (0..level.cells.len() as CellId).map(DrawCell::unclipped).collect(),
+        // Camera cell first: the renderer takes the first draw as the camera's cell (underwater).
+        VisMode::All => std::iter::once(pose.cell)
+            .filter(|&c| (c as usize) < level.cells.len())
+            .chain((0..level.cells.len() as CellId).filter(|&c| c != pose.cell))
+            .map(DrawCell::unclipped)
+            .collect(),
     }
 }
 
