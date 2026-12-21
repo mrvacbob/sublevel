@@ -46,12 +46,6 @@ pub fn run(
         li.shadow_triangles,
         li.as_millis
     );
-    if let Some(gs) = &li.gi {
-        eprintln!(
-            "ray-traced lighting: {} texels in {} charts ({}x{} atlas, texel {:.3}), {} surface + {} glow + {} liquid + {} fixture + {} fill emitters, gain {:.2}, fit error {:.2} (log), {} full lists, build {:.1} ms",
-            gs.texels, gs.charts, gs.atlas.0, gs.atlas.1, gs.texel, gs.surfaces, gs.glows, gs.liquids, gs.fixtures, gs.fills, gs.gain, gs.mean_log_error, gs.full_lists, gs.millis
-        );
-    }
     renderer.look = look;
 
     let target = g.device.create_texture(&wgpu::TextureDescriptor {
@@ -97,7 +91,19 @@ pub fn run(
         let t0 = std::time::Instant::now();
         renderer.gi_accumulate(&g.device, &g.queue, accumulate);
         g.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("poll: {e}"))?;
-        eprintln!("accumulate: {accumulate} sweeps x {} updates in {:.0} ms, exposure {:.2}", renderer.gi_sweep(), t0.elapsed().as_secs_f64() * 1000.0, renderer.gi_exposure().unwrap_or(1.0));
+        eprintln!("accumulate: {accumulate} sweeps x {} updates in {:.0} ms, emitter gain {:.2}", renderer.gi_sweep(), t0.elapsed().as_secs_f64() * 1000.0, renderer.gi_exposure().unwrap_or(1.0));
+    }
+    if let Some(gs) = &renderer.light_info().gi {
+        eprintln!(
+            "ray-traced lighting: {} texels in {} charts ({}x{} atlas, texel {:.3}), {} surface + {} glow + {} liquid + {} fixture emitters ({} hard), gain {:.2}, fit error {:.2} (log), {} full lists, build {:.1} ms",
+            gs.texels, gs.charts, gs.atlas.0, gs.atlas.1, gs.texel, gs.surfaces, gs.glows, gs.liquids, gs.fixtures, gs.hard, gs.gain, gs.mean_log_error, gs.full_lists, gs.millis
+        );
+    }
+    if let Some(c) = renderer.gi_calibration() {
+        eprintln!(
+            "calibration: emitter gain {:.2}, ambient in {} cells, exposure {:.2} (mean light authored {:.3}, inferred {:.3})",
+            c.gain, c.ambient_cells, c.exposure, c.authored_mean, c.inferred_mean
+        );
     }
     let t0 = std::time::Instant::now();
     let cells = draw_list(level, vis, &pose, (w, h));

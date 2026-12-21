@@ -16,10 +16,15 @@
 //!
 //! Emitters, trusted first: the level's fixtures ([`level_fixtures`], spheres), emissive surfaces
 //! (their real polygons), glow-mask blobs (small quads where the mask is bright), emissive
-//! liquids. Where none of those visibly reach a cell that should be lit (a 2D portal walk checks
-//! the line of sight), an invisible luminous ceiling fills in: a large, soft source with no
-//! contour of its own. Levels lit by their own emitters get fills only where nothing reaches.
-//! The scene shader also keeps every pixel at least `GI_FLOOR` of the authored light there.
+//! liquids. Small, strong emitters are "hard": the scene shader evaluates them exactly per pixel,
+//! bands them and traces crisp shadows at their penumbrae (cartoony, clean edges); the rest are
+//! "soft" and stay in the lightmap, smooth and unbanded.
+//!
+//! Rooms the emitters do not light enough get no invented light source: after a calibration
+//! accumulation the lightmap is measured per cell, and cells far below their authored light get
+//! a measured ambient term in the authored light's colour ([`ambient_texels`]), blended smoothly
+//! across cell boundaries and darkened by ambient occlusion in the scene shader. It has no shape
+//! of its own (no pools or arcs on walls).
 //!
 //! Strength: emitter radiance is the surface's display emission times one global gain fitted to
 //! the authored per-cell light (log-space median), then gently corrected per emitter (a bounded
@@ -56,6 +61,15 @@ pub const LIFT: f32 = 0.1;
 const DIRECT_SHARE: f32 = 0.72;
 /// Irradiance ("lit" units: what multiplies albedo) below which an emitter is out of range.
 const RANGE_EPS: f32 = 0.0025;
+
+/// Emitters at most this big (bounding radius, world units) can be hard (spheres always can).
+const HARD_RADIUS: f32 = 0.45;
+/// ... and must reach this much light ("lit" units) somewhere.
+const HARD_PEAK: f32 = 0.12;
+/// A hard emitter is in a cell's per-pixel list where it reaches at least this much.
+const PIXEL_EPS: f32 = 0.006;
+/// Most hard emitters per cell (`GI_PIXEL_MAX` in scene_gi.wgsl).
+pub const PIXEL_MAX: usize = 6;
 
 /// Saturation kept in the light cast by guessed emitters, and by the sky.
 pub const LIGHT_SATURATION: f32 = 0.3;
@@ -176,6 +190,8 @@ pub struct Atlas {
     /// Chart of each mesh polygon at build time ([`NO_CHART`]: none).
     pub poly_chart: Vec<u32>,
     by_key: HashMap<u64, u32>,
+    /// Key of every build-mesh polygon.
+    keys: Vec<u64>,
 }
 
 /// Polygons that get a lightmap: opaque-pass and glass geometry, not sky, not liquid.
@@ -231,7 +247,8 @@ impl Atlas {
                 poly_chart[c.poly] = k as u32;
                 by_key.insert(mesh.polys[c.poly].key, k as u32);
             }
-            return Some(Atlas { width, height, texel, charts, poly_chart, by_key });
+            let keys = mesh.polys.iter().map(|p| p.key).collect();
+            return Some(Atlas { width, height, texel, charts, poly_chart, by_key, keys });
         }
     }
 
@@ -249,6 +266,11 @@ impl Atlas {
 
     pub fn texels(&self) -> usize {
         self.charts.iter().map(|c| (c.w * c.h) as usize).sum()
+    }
+
+    /// Polygon key a chart was made for.
+    pub fn key_of(&self, c: &Chart) -> u64 {
+        self.keys[c.poly]
     }
 }
 
@@ -304,35 +326,138 @@ fn closest_on_boundary(pts: &[Vec2], p: Vec2) -> Vec2 {
 
 /// Texels of every chart, in chart order.
 pub fn texels(mesh: &LevelMesh, atlas: &Atlas) -> Vec<Texel> {
-    let h = atlas.texel;
     let mut out = Vec::with_capacity(atlas.texels());
     for c in &atlas.charts {
-        let pts = poly2(mesh, c);
-        let area: f32 = (0..pts.len()).map(|i| pts[i].perp_dot(pts[(i + 1) % pts.len()])).sum();
-        let sign = area.signum();
-        let ctr = pts.iter().copied().sum::<Vec2>() / pts.len() as f32;
-        let cell = mesh.polys[c.poly].cell;
-        for j in 0..c.h {
-            for i in 0..c.w {
-                let s = (c.i0 + i as i32) as f32 * h + 0.5 * h;
-                let t = (c.j0 + j as i32) as f32 * h + 0.5 * h;
-                let mut p = Vec2::new(s, t);
-                let full = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].iter().all(|&(a, b)| inside2(&pts, sign, p + Vec2::new(a, b) * 0.5 * h, 0.002));
-                if !full && !inside2(&pts, sign, p, 0.002) {
-                    let q = closest_on_boundary(&pts, p);
-                    let to_c = ctr - q;
-                    p = q + to_c.normalize_or_zero() * to_c.length().min(0.01);
-                }
-                let jit = if full { h } else { 0.0 };
-                out.push(Texel {
-                    pos: c.u * p.x + c.v * p.y + c.n * c.d,
-                    normal: c.n,
-                    cell,
-                    index: (c.off[1] + j) * atlas.width + c.off[0] + i,
-                    ju: c.u * jit,
-                    jv: c.v * jit,
-                });
+        chart_texels(mesh, atlas, c, c.poly, &mut out);
+    }
+    out
+}
+
+/// Texels of chart `c` on mesh polygon `pi` (the chart's own, or the same polygon in a rebuilt
+/// mesh after geometry moved: the grid stays, points are clamped into the polygon as it is now).
+pub fn chart_texels(mesh: &LevelMesh, atlas: &Atlas, c: &Chart, pi: usize, out: &mut Vec<Texel>) {
+    let h = atlas.texel;
+    let c = &Chart { poly: pi, d: Vec3::from(mesh.vertices[mesh.polys[pi].first as usize].pos).dot(c.n), ..c.clone() };
+    let pts = poly2(mesh, c);
+    let area: f32 = (0..pts.len()).map(|i| pts[i].perp_dot(pts[(i + 1) % pts.len()])).sum();
+    let sign = area.signum();
+    let ctr = pts.iter().copied().sum::<Vec2>() / pts.len() as f32;
+    let cell = mesh.polys[c.poly].cell;
+    for j in 0..c.h {
+        for i in 0..c.w {
+            let s = (c.i0 + i as i32) as f32 * h + 0.5 * h;
+            let t = (c.j0 + j as i32) as f32 * h + 0.5 * h;
+            let mut p = Vec2::new(s, t);
+            let full = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].iter().all(|&(a, b)| inside2(&pts, sign, p + Vec2::new(a, b) * 0.5 * h, 0.002));
+            if !full && !inside2(&pts, sign, p, 0.002) {
+                let q = closest_on_boundary(&pts, p);
+                let to_c = ctr - q;
+                p = q + to_c.normalize_or_zero() * to_c.length().min(0.01);
             }
+            let jit = if full { h } else { 0.0 };
+            out.push(Texel {
+                pos: c.u * p.x + c.v * p.y + c.n * c.d,
+                normal: c.n,
+                cell,
+                index: (c.off[1] + j) * atlas.width + c.off[0] + i,
+                ju: c.u * jit,
+                jv: c.v * jit,
+            });
+        }
+    }
+}
+
+/// Ambient blends between neighbouring cells over this distance (world units).
+pub const AMB_BLEND: f32 = 1.0;
+
+/// f32 to IEEE half (round to nearest, no denormals: tiny values flush to zero).
+pub fn f32_to_half(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let e = ((b >> 23) & 0xff) as i32 - 127 + 15;
+    if x.is_nan() {
+        return 0x7e00;
+    }
+    if e >= 31 {
+        return sign | 0x7bff;
+    }
+    if e <= 0 {
+        return sign;
+    }
+    let m = (b & 0x7f_ffff) + 0x1000;
+    if m & 0x80_0000 != 0 {
+        return if e + 1 >= 31 { sign | 0x7bff } else { sign | (((e + 1) as u16) << 10) };
+    }
+    sign | ((e as u16) << 10) | (m >> 13) as u16
+}
+
+/// Measured ambient per lightmap texel (rgba16f words, atlas `width` x `height`): each cell's
+/// ambient `amb` (linear rgb), blended with its portal neighbours' over [`AMB_BLEND`] so cell
+/// boundaries never show, slightly stronger on up-facing surfaces (light from above).
+/// `texels`: (atlas index, cell, position, normal).
+pub fn ambient_texels(level: &Level, texels: &[(u32, u32, Vec3, Vec3)], amb: &[[f32; 3]], width: u32, height: u32) -> Vec<[u16; 4]> {
+    let mut out = vec![[0u16; 4]; (width * height) as usize];
+    let ncell = level.cells.len();
+    if amb.iter().all(|a| a.iter().all(|&x| x <= 0.0)) {
+        return out;
+    }
+    let u = UNITS as f32;
+    let pts: Vec<Vec<Vec2>> = level.cells.iter().map(|c| lights::cell_points(level, c).into_iter().map(|p| p / u).collect()).collect();
+    let span: Vec<(f32, f32)> = level.cells.iter().map(|c| (c.floor_h as f32 / u, c.ceil_h as f32 / u)).collect();
+    let bounds: Vec<(Vec2, Vec2)> = pts.iter().map(|p| p.iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(lo, hi), q| (lo.min(*q), hi.max(*q)))).collect();
+    // Portal neighbours within reach (bounding boxes), breadth first.
+    let near: Vec<Vec<usize>> = (0..ncell)
+        .map(|c| {
+            let mut seen = vec![c];
+            let mut k = 0;
+            while k < seen.len() && seen.len() < 24 {
+                let a = seen[k];
+                k += 1;
+                for nb in level.cells[a].edges.iter().filter_map(|e| e.neighbor).map(|n| n as usize) {
+                    if nb >= ncell || seen.contains(&nb) || pts[nb].len() < 3 {
+                        continue;
+                    }
+                    let gap = (bounds[nb].0 - bounds[c].1).max(bounds[c].0 - bounds[nb].1).max(Vec2::ZERO).length();
+                    if gap < AMB_BLEND {
+                        seen.push(nb);
+                    }
+                }
+            }
+            seen
+        })
+        .collect();
+    let dist = |j: usize, p: Vec3| -> f32 {
+        let q = Vec2::new(p.x, -p.z);
+        let poly = &pts[j];
+        let n = poly.len();
+        let inside = (0..n).all(|i| (poly[(i + 1) % n] - poly[i]).perp_dot(q - poly[i]) >= -1e-4);
+        let d2 = if inside { 0.0 } else { closest_on_boundary(poly, q).distance(q) };
+        let dy = (span[j].0 - p.y).max(p.y - span[j].1).max(0.0);
+        (d2 * d2 + dy * dy).sqrt()
+    };
+    let zero = |a: &[f32; 3]| a.iter().all(|&x| x <= 0.0);
+    for &(index, cell, pos, normal) in texels {
+        let c = cell as usize;
+        let Some(cand) = near.get(c) else { continue };
+        if cand.iter().all(|&j| zero(&amb[j])) {
+            continue;
+        }
+        let (mut sw, mut sa) = (0.0, [0.0f32; 3]);
+        for &j in cand {
+            let w = if j == c {
+                1.0
+            } else {
+                let t = (dist(j, pos) / AMB_BLEND).clamp(0.0, 1.0);
+                1.0 - t * t * (3.0 - 2.0 * t)
+            };
+            sw += w;
+            for k in 0..3 {
+                sa[k] += w * amb[j][k];
+            }
+        }
+        let dirk = 0.85 + 0.15 * normal.y;
+        if let Some(o) = out.get_mut(index as usize) {
+            *o = [f32_to_half(sa[0] / sw * dirk), f32_to_half(sa[1] / sw * dirk), f32_to_half(sa[2] / sw * dirk), 0];
         }
     }
     out
@@ -348,8 +473,6 @@ pub enum EmitterKind {
     Glow,
     /// Emissive liquid surface.
     Liquid,
-    /// Invisible luminous ceiling for a lit cell with no source near (last resort).
-    Fill,
 }
 
 #[derive(Debug, Clone)]
@@ -461,7 +584,8 @@ pub struct GiStats {
     pub surfaces: usize,
     pub glows: usize,
     pub liquids: usize,
-    pub fills: usize,
+    /// Hard emitters (per-pixel, banded, crisp shadows).
+    pub hard: usize,
     /// Cells whose list hit [`MAX_LIST`].
     pub full_lists: usize,
     pub gain: f32,
@@ -494,7 +618,38 @@ pub struct GiScene {
     /// counts the cell.
     pub target: Vec<f32>,
     pub fit_cell: Vec<bool>,
+    /// Per cell: hard emitters at the head of its list (evaluated per pixel).
+    pub npix: Vec<u32>,
+    /// Per cell: authored light (reference intensity, unlifted) and its colour (max channel 1).
+    pub authored: Vec<f32>,
+    pub light_color: Vec<[f32; 3]>,
     pub stats: GiStats,
+}
+
+/// What the lightmap build needs from the level's textures (small: kept so the build can wait
+/// for the first use of ray-traced lighting).
+#[derive(Debug, Clone, Default)]
+pub struct GiTex {
+    /// Mean linear albedo per texture image.
+    pub albedo: Vec<[f32; 3]>,
+    /// Glow-mask blobs per texture image.
+    pub blobs: Vec<Vec<lights::Blob>>,
+    /// The sky panorama and its texture layer.
+    pub sky: Option<crate::textures::Image>,
+    pub sky_layer: Option<u32>,
+}
+
+impl GiTex {
+    pub fn new(level: &Level, textures: &LevelTextures, material_layer: &[Option<u32>]) -> GiTex {
+        let blobs = (0..textures.images.len())
+            .map(|i| match textures.glow.get(i).and_then(|g| g.as_ref()) {
+                Some(g) => lights::glow_blobs(g, &textures.images[i]),
+                None => Vec::new(),
+            })
+            .collect();
+        let sky_layer = crate::sky_material_layer(level, material_layer).filter(|&l| (l as usize) < textures.images.len());
+        GiTex { albedo: mean_albedo(textures), blobs, sky: sky_layer.map(|l| textures.images[l as usize].clone()), sky_layer }
+    }
 }
 
 /// Mean linear albedo of every texture image.
@@ -518,54 +673,6 @@ fn mean_albedo(textures: &LevelTextures) -> Vec<[f32; 3]> {
         .collect()
 }
 
-/// Whether the straight line from `from` (map units: x, y, h) in cell `start` reaches cell
-/// `goal` (or the point `to`) through open portals. `pts_of`: every cell's corners, map units.
-fn portal_walk(level: &Level, pts_of: &[Vec<Vec2>], start: usize, from: Vec3, goal: usize, to: Vec3) -> bool {
-    let (p, q) = (Vec2::new(from.x, from.y), Vec2::new(to.x, to.y));
-    let d = q - p;
-    let mut cur = start;
-    let mut t0 = 0.0f32;
-    for _ in 0..256 {
-        if cur == goal {
-            return true;
-        }
-        let pts = &pts_of[cur];
-        let n = pts.len();
-        if n < 3 {
-            return false;
-        }
-        // Exit edge: the first edge the segment leaves through (cells wind counter-clockwise).
-        let mut best = (f32::MAX, usize::MAX);
-        for k in 0..n {
-            let (a, b) = (pts[k], pts[(k + 1) % n]);
-            let out = Vec2::new(b.y - a.y, a.x - b.x);
-            let den = out.dot(d);
-            if den > 1e-9 {
-                let t = out.dot(a - p) / den;
-                if t > t0 - 1e-4 && t < best.0 {
-                    best = (t, k);
-                }
-            }
-        }
-        if best.0 >= 1.0 || best.1 == usize::MAX {
-            // The end point lies in this cell.
-            return true;
-        }
-        let (t, k) = best;
-        let Some(nb) = level.cells[cur].edges.get(k).and_then(|e| e.neighbor).map(|n| n as usize).filter(|&n| n < level.cells.len()) else {
-            return false;
-        };
-        let h = from.z + (to.z - from.z) * t;
-        let (lo, hi) = level.cells[cur].opening(&level.cells[nb]);
-        if h < lo as f32 - 1.0 || h > hi as f32 + 1.0 {
-            return false;
-        }
-        cur = nb;
-        t0 = t;
-    }
-    false
-}
-
 /// Split a convex polygon into fans of at most [`MAX_VERTS`] vertices.
 fn split(verts: &[Vec3]) -> Vec<Vec<Vec3>> {
     if verts.len() <= MAX_VERTS {
@@ -583,40 +690,45 @@ fn split(verts: &[Vec3]) -> Vec<Vec<Vec3>> {
     out
 }
 
+/// Per mesh triangle: (albedo, chart or [`NO_CHART`]), for bounce hits.
+fn tri_albedo(mesh: &LevelMesh, atlas: &Atlas, gt: &GiTex) -> Vec<([f32; 3], u32)> {
+    let mut out = vec![([0.0; 3], NO_CHART); mesh.indices.len() / 3];
+    for p in &mesh.polys {
+        let v = &mesh.vertices[p.first as usize];
+        let layer = v.info & INFO_LAYER_MASK;
+        let albedo = match (layer != NO_LAYER).then(|| gt.albedo.get(layer as usize)).flatten() {
+            Some(a) => *a,
+            None => v.color,
+        };
+        let chart = atlas.by_key.get(&p.key).copied().filter(|&k| atlas.charts[k as usize].n.dot(p.normal) > 0.99).unwrap_or(NO_CHART);
+        let t0 = p.first_index / 3;
+        for t in t0..t0 + p.count.saturating_sub(2) {
+            if let Some(slot) = out.get_mut(t as usize) {
+                *slot = (albedo, chart);
+            }
+        }
+    }
+    out
+}
+
 impl GiScene {
+    /// Geometry moved: per-triangle albedo and charts for the rebuilt `mesh`.
+    pub fn set_mesh(&mut self, mesh: &LevelMesh, gt: &GiTex) {
+        self.tri_albedo = tri_albedo(mesh, &self.atlas, gt);
+    }
+
     /// `prim_tris`: mesh triangle of every acceleration-structure primitive (see
     /// `rt::RayScene::prim_tris`). `fixtures` are trusted and used as given.
-    pub fn build(level: &Level, mesh: &LevelMesh, atlas: Atlas, textures: &LevelTextures, material_layer: &[Option<u32>], fixtures: &[Fixture]) -> GiScene {
+    pub fn build(level: &Level, mesh: &LevelMesh, atlas: Atlas, gt: &GiTex, fixtures: &[Fixture]) -> GiScene {
         let t0 = std::time::Instant::now();
         let ncell = level.cells.len();
         let mut stats = GiStats { atlas: (atlas.width, atlas.height), texel: atlas.texel, charts: atlas.charts.len(), ..Default::default() };
         let texels = texels(mesh, &atlas);
         stats.texels = texels.len();
-        let albedo_img = mean_albedo(textures);
+        let albedo_img = &gt.albedo;
         let lref = |l: u32| level.lights.get(l as usize).map_or(1.0, |l| 1.0 / lights::light_ref(l).max(1e-3));
 
-        // Albedo of every mesh polygon, and per triangle with its chart.
-        let poly_albedo: Vec<[f32; 3]> = mesh
-            .polys
-            .iter()
-            .map(|p| {
-                let v = &mesh.vertices[p.first as usize];
-                let layer = v.info & INFO_LAYER_MASK;
-                match (layer != NO_LAYER).then(|| albedo_img.get(layer as usize)).flatten() {
-                    Some(a) => *a,
-                    None => v.color,
-                }
-            })
-            .collect();
-        let mut tri_albedo = vec![([0.0; 3], NO_CHART); mesh.indices.len() / 3];
-        for (pi, p) in mesh.polys.iter().enumerate() {
-            let t0 = p.first_index / 3;
-            for t in t0..t0 + p.count.saturating_sub(2) {
-                if let Some(slot) = tri_albedo.get_mut(t as usize) {
-                    *slot = (poly_albedo[pi], atlas.poly_chart[pi]);
-                }
-            }
-        }
+        let tri_albedo = tri_albedo(mesh, &atlas, gt);
 
         // ---- Emitters --------------------------------------------------------------------
         let mut emitters: Vec<AreaEmitter> = Vec::new();
@@ -639,12 +751,7 @@ impl GiScene {
             });
             stats.fixtures += 1;
         }
-        let blobs: Vec<Vec<lights::Blob>> = (0..textures.images.len())
-            .map(|i| match textures.glow.get(i).and_then(|g| g.as_ref()) {
-                Some(g) => lights::glow_blobs(g, &textures.images[i]),
-                None => Vec::new(),
-            })
-            .collect();
+        let blobs = &gt.blobs;
         for p in mesh.polys.iter() {
             if emitters.len() >= MAX_EMITTERS {
                 break;
@@ -677,7 +784,7 @@ impl GiScene {
                 }
                 continue;
             }
-            let layer = (v0.info & INFO_LAYER_MASK != NO_LAYER).then_some(v0.info & INFO_LAYER_MASK).filter(|&l| (l as usize) < textures.images.len());
+            let layer = (v0.info & INFO_LAYER_MASK != NO_LAYER).then_some(v0.info & INFO_LAYER_MASK).filter(|&l| (l as usize) < gt.albedo.len());
             let Some(mat) = level.materials.get(v0.material as usize) else { continue };
             let em = mat.emissive;
             if em[0].max(em[1]).max(em[2]) > 0.25 {
@@ -757,8 +864,8 @@ impl GiScene {
         let any_sky = level.cells.iter().any(|c| {
             c.ceiling.mode == SurfaceMode::Sky || c.floor.mode == SurfaceMode::Sky || c.edges.iter().flat_map(|e| [&e.wall, &e.upper, &e.lower]).flatten().any(|s| s.mode == SurfaceMode::Sky)
         });
-        let sky_layer = crate::sky_material_layer(level, material_layer).filter(|&l| (l as usize) < textures.images.len());
-        let sky_img = sky_layer.map(|l| &textures.images[l as usize]);
+        let sky_layer = gt.sky_layer;
+        let sky_img = gt.sky.as_ref();
         let sky_mat_color = level
             .cells
             .iter()
@@ -820,24 +927,7 @@ impl GiScene {
                 return Vec::new();
             }
             let bit = 1u8 << layer[start];
-            // Fills are local stand-ins: they reach through portals only, so they never pile up
-            // in the lists of distant cells.
-            let candidates: Vec<usize> = if e.kind == EmitterKind::Fill {
-                let mut seen = vec![start];
-                let mut k = 0;
-                while k < seen.len() && seen.len() < 256 {
-                    let c = seen[k];
-                    k += 1;
-                    for nb in level.cells[c].edges.iter().filter_map(|ed| ed.neighbor).map(|n| n as usize) {
-                        if nb < ncell && !seen.contains(&nb) && (e.center.clamp(bounds[nb].0, bounds[nb].1) - e.center).length() - e.radius < e.range {
-                            seen.push(nb);
-                        }
-                    }
-                }
-                seen
-            } else {
-                (0..ncell).collect()
-            };
+            let candidates: Vec<usize> = (0..ncell).collect();
             candidates
                 .into_iter()
                 .filter(|&c| {
@@ -958,89 +1048,55 @@ impl GiScene {
             }
         }
 
-        // ---- Fills: soft ceiling-area lights where no emitter reaches a cell that should be lit --
-        // The deficit counts only emitters the cell can see through portals (the lists ignore
-        // walls: a strip on the far side of one lights nothing here). Strongest first, stopping
-        // once the cell has enough.
-        let sees = |c: usize, e: &AreaEmitter| -> bool {
-            let cell = &level.cells[c];
-            let ctr = lights::centroid(&pts_of[c]);
-            let from = Vec3::new(ctr.x, ctr.y, 0.5 * (cell.floor_h + cell.ceil_h) as f32);
-            // Just in front of the emitter, in map units (x, y, h).
-            let q = e.center + if e.sphere > 0.0 { Vec3::ZERO } else { e.normal * 0.05 };
-            portal_walk(level, &pts_of, c, from, e.cell as usize, Vec3::new(q.x * u, -q.z * u, q.y * u))
-        };
-        // Levels lit by their own emitters get fills only where nothing at all reaches; others
-        // wherever the visible light falls short.
-        let lit_share = {
-            let (mut ok, mut all) = (0.0, 0.0);
-            for &c in &lit_cells {
-                all += cell_area[c];
-                if direct_of(c, &emitters, &lists, &units, 1.0) >= 0.35 * DIRECT_SHARE * target[c] {
-                    ok += cell_area[c];
-                }
-            }
-            if all > 0.0 { ok / all } else { 1.0 }
-        };
-        let short = if lit_share < 0.6 { 0.3 } else { 0.05 };
-        let first_fill = emitters.len();
-        {
-            for &c in &lit_cells {
-                let cell = &level.cells[c];
-                let want = DIRECT_SHARE * target[c];
-                let mut order: Vec<(f32, u32)> = lists[c]
-                    .iter()
-                    .zip(&units[c])
-                    .map(|(&i, u)| (u * if trusted(&emitters[i as usize]) { 1.0 } else { emitters[i as usize].scale }, i))
-                    .collect();
-                order.sort_by(|a, b| b.0.total_cmp(&a.0));
-                let mut r = 0.0;
-                for (l, i) in order.into_iter().take(32) {
-                    if r >= short * want || l < 1e-4 {
-                        break;
-                    }
-                    if sees(c, &emitters[i as usize]) {
-                        r += l;
-                    }
-                }
-                if r >= short * want || want < 0.08 || cell.ceil_h - cell.floor_h <= 64 || pts_of[c].len() < 3 || emitters.len() >= MAX_EMITTERS {
-                    continue;
-                }
-                if std::env::var_os("SL_GI_DEBUG").is_some() {
-                    eprintln!("fill cell {c}: visible {r:.3} of wanted {want:.3}, list {}", lists[c].len());
-                }
-                // The ceiling polygon, just below the ceiling, glowing downward.
-                let h = cell.ceil_h as f32 / u - 0.02;
-                let verts: Vec<Vec3> = pts_of[c].iter().rev().map(|p| Vec3::new(p.x / u, h, -p.y / u)).collect();
-                for part in split(&verts) {
-                    let mut e = AreaEmitter::polygon(part, Vec3::NEG_Y, [1.0, 0.95, 0.86], cell.ceiling.light.or(cell.floor.light).filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT), c as u32, EmitterKind::Fill);
-                    e.inv_ref = lref(e.light);
-                    e.range = 2.0 + 2.0 * e.radius + (cell.ceil_h - cell.floor_h) as f32 / u * 2.0;
-                    let u0 = unit_at(&e, c);
-                    if u0 <= 1e-5 {
-                        continue;
-                    }
-                    // Fill the deficit, softly (the bounce adds some).
-                    e.scale = ((want - r) * 0.85 / u0).clamp(0.0, 50.0);
-                    emitters.push(e);
-                    stats.fills += 1;
-                }
-            }
-            add_lists(&mut lists, &mut units, &emitters, first_fill..emitters.len());
-        }
-
         // ---- Final ranges and lists --------------------------------------------------------
-        let mut final_lists: Vec<Vec<u32>> = vec![Vec::new(); ncell];
+        // Hard emitters: small (fixture balls, lamp blobs) and strong somewhere. Evaluated per
+        // pixel, wherever they reach noticeably, so a hard emitter never switches to the soft
+        // path at a cell boundary (only where its light is negligible).
+        let hard_radius = std::env::var("SL_GI_HARD_RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(HARD_RADIUS);
+        let peak_at = |e: &AreaEmitter, c: usize| -> f32 { samp[c].iter().map(|(x, n)| unit_light(e, *x, *n)).fold(0.0, f32::max) * lum(e.radiance) * e.scale };
+        let mut peak = vec![0f32; emitters.len()];
+        let mut peaks: Vec<Vec<f32>> = vec![Vec::new(); ncell];
         for c in 0..ncell {
-            let mut order: Vec<(f32, u32)> = lists[c].iter().zip(&units[c]).map(|(&i, u)| (u * emitters[i as usize].scale, i)).collect();
+            peaks[c] = lists[c].iter().map(|&i| peak_at(&emitters[i as usize], c)).collect();
+            for (&i, &p) in lists[c].iter().zip(&peaks[c]) {
+                peak[i as usize] = peak[i as usize].max(p);
+            }
+        }
+        let hard: Vec<bool> = emitters
+            .iter()
+            .enumerate()
+            .map(|(i, e)| e.kind != EmitterKind::Liquid && (e.sphere > 0.0 || e.radius <= hard_radius) && peak[i] >= HARD_PEAK)
+            .collect();
+        stats.hard = hard.iter().filter(|&&h| h).count();
+        let mut final_lists: Vec<Vec<u32>> = vec![Vec::new(); ncell];
+        let mut npix = vec![0u32; ncell];
+        for c in 0..ncell {
+            let mut pix: Vec<(f32, u32)> = Vec::new();
+            let mut order: Vec<(f32, u32)> = Vec::new();
+            for ((&i, u), &p) in lists[c].iter().zip(&units[c]).zip(&peaks[c]) {
+                if hard[i as usize] && p >= PIXEL_EPS {
+                    pix.push((p, i));
+                } else {
+                    order.push((u * emitters[i as usize].scale, i));
+                }
+            }
+            pix.sort_by(|a, b| b.0.total_cmp(&a.0));
+            if pix.len() > PIXEL_MAX {
+                // Too many: the weakest go soft (lightmap).
+                for &(p, i) in &pix[PIXEL_MAX..] {
+                    order.push((p, i));
+                }
+                pix.truncate(PIXEL_MAX);
+            }
             order.sort_by(|a, b| b.0.total_cmp(&a.0));
             // Drop negligible entries (their light is below the range epsilon everywhere).
             order.retain(|(s, i)| *s > 0.25 * RANGE_EPS || emitters[*i as usize].cell == c as u32);
-            if order.len() > MAX_LIST {
+            if pix.len() + order.len() > MAX_LIST {
                 stats.full_lists += 1;
-                order.truncate(MAX_LIST);
+                order.truncate(MAX_LIST - pix.len());
             }
-            final_lists[c] = order.into_iter().map(|(_, i)| i).collect();
+            npix[c] = pix.len() as u32;
+            final_lists[c] = pix.into_iter().chain(order).map(|(_, i)| i).collect();
         }
 
         // Error report: direct (unshadowed) plus the expected bounce share.
@@ -1065,7 +1121,30 @@ impl GiScene {
         let sky_gain = sky_share * t_sky / sky_mean / 0.8;
         stats.millis = t0.elapsed().as_secs_f64() * 1000.0;
         let fit_cell = (0..ncell).map(|c| !samp[c].is_empty() && !sky_cell[c]).collect();
+        // Authored light per cell (unlifted, for the exposure match) and its colour (max channel 1).
+        let authored: Vec<f32> = level
+            .cells
+            .iter()
+            .map(|c| match (lref_opt(c.floor.light), lref_opt(c.ceiling.light)) {
+                (Some(a), Some(b)) => 0.5 * (a + b),
+                (Some(a), None) | (None, Some(a)) => a,
+                (None, None) => 1.0,
+            })
+            .collect();
+        let light_color: Vec<[f32; 3]> = level
+            .cells
+            .iter()
+            .map(|c| {
+                c.floor.light.or(c.ceiling.light).and_then(|l| level.lights.get(l as usize)).map_or([1.0; 3], |l| {
+                    let m = l.color[0].max(l.color[1]).max(l.color[2]);
+                    if m > 1e-3 { l.color.map(|x| (x / m).max(0.0)) } else { [1.0; 3] }
+                })
+            })
+            .collect();
         GiScene {
+            npix,
+            authored,
+            light_color,
             fit_cell,
             atlas,
             texels,
@@ -1150,14 +1229,14 @@ impl GiScene {
         (out, [vert_base, prim_base, chart_base])
     }
 
-    /// Per cell four words (first list entry, count, shadow ray mask, 1 if sky cell), then
+    /// Per cell four words (first list entry, count, shadow ray mask, sky cell | hard count << 8), then
     /// the list entries.
     pub fn list_words(&self, ray_masks: &[u8]) -> Vec<u32> {
         let n = self.lists.len();
         let mut out = Vec::with_capacity(n * 4 + self.lists.iter().map(|l| l.len()).sum::<usize>());
         let mut first = (n * 4) as u32;
         for (c, l) in self.lists.iter().enumerate() {
-            out.extend_from_slice(&[first, l.len() as u32, ray_masks.get(c).copied().unwrap_or(0xff) as u32, self.sky_cell[c] as u32]);
+            out.extend_from_slice(&[first, l.len() as u32, ray_masks.get(c).copied().unwrap_or(0xff) as u32, self.sky_cell[c] as u32 | self.npix[c] << 8]);
             first += l.len() as u32;
         }
         for l in &self.lists {
@@ -1169,20 +1248,6 @@ impl GiScene {
         out
     }
 
-    /// Four vec4 per texel: (pos, cell bits), (normal, atlas index bits), (jitter u), (jitter v).
-    pub fn texel_words(&self) -> Vec<[f32; 4]> {
-        let mut out = Vec::with_capacity(self.texels.len() * 4 + 4);
-        for t in &self.texels {
-            out.push([t.pos.x, t.pos.y, t.pos.z, f32::from_bits(t.cell)]);
-            out.push([t.normal.x, t.normal.y, t.normal.z, f32::from_bits(t.index)]);
-            out.push([t.ju.x, t.ju.y, t.ju.z, 0.0]);
-            out.push([t.jv.x, t.jv.y, t.jv.z, 0.0]);
-        }
-        if out.is_empty() {
-            out.resize(4, [0.0; 4]);
-        }
-        out
-    }
 }
 
 #[cfg(test)]
@@ -1219,7 +1284,7 @@ mod tests {
             assert!(c.off[0] + c.w <= atlas.width && c.off[1] + c.h <= atlas.height);
         }
         let tex = LevelTextures::none(&level);
-        let scene = GiScene::build(&level, &mesh, atlas.clone(), &tex, &[], &[]);
+        let scene = GiScene::build(&level, &mesh, atlas.clone(), &GiTex::new(&level, &tex, &[]), &[]);
         let h = atlas.texel;
         for t in &scene.texels {
             let s = t.pos.dot(if t.normal.y.abs() > 0.5 { Vec3::X } else { Vec3::new(-t.normal.z, 0.0, t.normal.x) });

@@ -285,6 +285,8 @@ pub struct Look {
     /// Ray-query shadows for inferred lights (sun and the strongest few emitters per pixel).
     /// Ignored when the device has no ray queries.
     pub shadows: bool,
+    /// Ambient occlusion in ray-traced inferred lighting (corners, joins, under ledges).
+    pub ao: bool,
 }
 
 /// Number of steps above `Look::bright_threshold` when bright bands are on. Must match the
@@ -328,6 +330,7 @@ impl Default for Look {
             transparent: true,
             lights: LightMode::Authored,
             shadows: true,
+            ao: true,
         }
     }
 }
@@ -496,6 +499,60 @@ const GI_WARMUP: u32 = 24;
 /// Sweeps accumulated for the exposure fit.
 const GI_CALIBRATE: u32 = 16;
 
+/// Buffers of the old (per-pixel) inferred lights, bound with the ray-traced lighting.
+struct LightBufs {
+    ubuf: wgpu::Buffer,
+    ebuf: wgpu::Buffer,
+    cbuf: wgpu::Buffer,
+    lbuf: wgpu::Buffer,
+    pbuf: wgpu::Buffer,
+    rbuf: wgpu::Buffer,
+}
+
+/// What building the ray-traced lighting needs, kept until its first use (and for rebuilding
+/// the acceleration structure when geometry moves).
+struct GiSource {
+    /// The level as last seen (cell heights and lights follow `refresh_geometry`).
+    level: Level,
+    tex: gi::GiTex,
+    fixtures: Vec<gi::Fixture>,
+    shadow_layers: Vec<u8>,
+    shadow_masks: Vec<u8>,
+    ext: gi_gpu::GiExternal,
+    /// Cell heights the lightmap texels were placed for.
+    heights: Vec<(i32, i32)>,
+}
+
+struct GiDummy {
+    params: wgpu::Buffer,
+    view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    storage: wgpu::Buffer,
+}
+
+impl GiDummy {
+    fn new(device: &wgpu::Device) -> GiDummy {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gi stand-in"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let buf = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+        GiDummy {
+            params: buf("gi stand-in params", std::mem::size_of::<gi_gpu::GiParams>() as u64, wgpu::BufferUsages::UNIFORM),
+            view: tex.create_view(&Default::default()),
+            sampler: device.create_sampler(&Default::default()),
+            storage: buf("gi stand-in storage", 64, wgpu::BufferUsages::STORAGE),
+        }
+    }
+}
+
 /// Per-cell index ranges.
 #[derive(Debug, Clone, Default)]
 struct CellRanges {
@@ -519,11 +576,22 @@ pub struct Renderer {
     /// Inferred lights: emitters, per-cell lists, portals, sun (group 3).
     light_bg: wgpu::BindGroup,
     light_info: LightInfo,
-    /// Kept alive for `light_bg`.
-    _ray_scene: Option<rt::RayScene>,
-    /// Ray-traced lighting (with ray queries): lightmap layout, GPU state, pipelines.
-    gi_atlas: Option<gi::Atlas>,
+    light_bgl: wgpu::BindGroupLayout,
+    light_bufs: LightBufs,
+    /// Shadow rays and ray-traced lighting (with ray queries); rebuilt when geometry moves.
+    ray_scene: Option<rt::RayScene>,
+    /// Ray-traced lighting (with ray queries), built on first use: what the build needs, the
+    /// scene (lightmap layout, emitters; texels only on the GPU), GPU state, pipelines.
+    gi_src: Option<GiSource>,
+    gi_scene: Option<gi::GiScene>,
     gi: Option<gi_gpu::GiGpu>,
+    /// Stand-in lightmap resources bound until the real ones exist.
+    gi_dummy: Option<GiDummy>,
+    /// The lightmap did not fit: inferred lights keep the old per-pixel path.
+    gi_failed: bool,
+    /// Geometry moved since the acceleration structure was built (rebuilt on the next inferred
+    /// frame).
+    geo_pending: Option<LevelMesh>,
     scene_gi_pipeline: Option<wgpu::RenderPipeline>,
     glass_gi_pipeline: Option<wgpu::RenderPipeline>,
     /// Fills pixels no cell covered with the level's sky (when it has a textured one).
@@ -774,16 +842,28 @@ impl Renderer {
     }
 
     /// Refresh moving floors, ceilings and adjoining walls without reloading textures.
+    /// With ray queries the acceleration structure (and the lightmap texels on moved surfaces)
+    /// follow on the next inferred-lights frame.
     pub fn refresh_geometry(&mut self, device: &wgpu::Device, level: &Level) {
         let mut mesh = LevelMesh::build_with(level, &self.material_layer, &self.translucent_layer);
-        if let Some(a) = &self.gi_atlas {
-            a.assign(&mut mesh);
+        if let Some(s) = &self.gi_scene {
+            s.atlas.assign(&mut mesh);
         }
         (self.vbuf, self.ibuf) = Self::geometry_buffers(device, &mesh);
         self.cell_ranges = Self::ranges(&mesh);
         self.cell_media = Self::media(level);
         // Light switches and triggers change intensities and animations in place.
         self.lights = level.lights.iter().take(MAX_LIGHTS).cloned().collect();
+        if let Some(src) = &mut self.gi_src {
+            for (d, c) in src.level.cells.iter_mut().zip(&level.cells) {
+                d.floor_h = c.floor_h;
+                d.ceil_h = c.ceil_h;
+            }
+            src.level.lights.clone_from(&level.lights);
+            if self.ray_scene.is_some() {
+                self.geo_pending = Some(mesh);
+            }
+        }
     }
 
     fn ranges(mesh: &LevelMesh) -> Vec<CellRanges> {
@@ -818,40 +898,14 @@ impl Renderer {
         let glow_tex = upload_glow(device, queue, textures, texture_layers);
         let normal_tex = upload_normals(device, queue, textures, texture_layers);
         let translucent_layer: Vec<bool> = textures.images.iter().map(|i| i.has_partial_alpha()).collect();
-        let mut mesh = LevelMesh::build_with(level, &material_layer, &translucent_layer);
+        let mesh = LevelMesh::build_with(level, &material_layer, &translucent_layer);
 
         let (shadow_layers, shadow_masks) = rt::overlap_layers(level);
         let ray_scene = rt::build(device, queue, &mesh, &shadow_layers);
         let rq = ray_scene.is_some();
-        // Ray-traced lighting needs ray queries: lightmap charts go into the vertices.
-        // Skipped (old inferred path) when the atlas or its buffers would not fit the device, or
-        // with SL_NO_GI=1.
-        let gi_scene = ray_scene
-            .as_ref()
-            .filter(|_| std::env::var_os("SL_NO_GI").is_none())
-            .and_then(|_| gi::Atlas::build(&mesh))
-            .filter(|a| {
-                let lim = device.limits();
-                let texel_bytes = a.texels() as u64 * 64;
-                let atlas_bytes = a.width as u64 * a.height as u64 * 8;
-                let fits = a.width <= lim.max_texture_dimension_2d
-                    && a.height <= lim.max_texture_dimension_2d
-                    && texel_bytes.max(atlas_bytes) <= lim.max_buffer_size.min(lim.max_storage_buffer_binding_size as u64);
-                if !fits {
-                    eprintln!("ray-traced lighting off: lightmap {}x{} ({} texels) exceeds device limits", a.width, a.height, a.texels());
-                }
-                fits
-            })
-            .map(|atlas| {
-                atlas.assign(&mut mesh);
-                gi::GiScene::build(level, &mesh, atlas, textures, &material_layer, &gi::level_fixtures(level))
-            });
-        if let (Ok(v), Some(g)) = (std::env::var("SL_GI_DEBUG"), &gi_scene) {
-            for c in v.split(',').filter_map(|c| c.parse::<usize>().ok()) {
-                g.debug_cell(c);
-            }
-        }
-        let gi_src = if gi_scene.is_some() { include_str!("scene_gi.wgsl") } else { include_str!("gi_none.wgsl") };
+        // Ray-traced lighting needs ray queries; it is built on first use (`ensure_gi`). The
+        // scene shader carries its entry points whenever ray queries are there.
+        let gi_src = if rq { include_str!("scene_gi.wgsl") } else { include_str!("gi_none.wgsl") };
         let scene_src = if rq {
             format!("enable wgpu_ray_query;\n{}{}{}", include_str!("scene.wgsl"), include_str!("shadow_rq.wgsl"), gi_src)
         } else {
@@ -983,16 +1037,18 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let gi = match (&gi_scene, &ray_scene) {
-            (Some(gs), Some(rs)) => {
-                let tri_normal = |t: u32| Vec3::from(mesh.vertices[mesh.indices[t as usize * 3] as usize].normal);
-                Some(gi_gpu::GiGpu::new(device, gs, rs, &tri_normal, &shadow_masks, &lights_buf, level.lights.len().min(MAX_LIGHTS), &tex_view, &sky_sampler))
-            }
-            _ => None,
-        };
-        let (light_bgl, light_bg, mut light_info) = Self::light_setup(device, level, textures, ray_scene.as_ref(), &shadow_masks, gi.as_ref());
-        light_info.gi = gi_scene.as_ref().map(|g| g.stats.clone());
-        let gi_atlas = gi_scene.map(|g| g.atlas);
+        let (light_bgl, light_bufs, light_info) = Self::light_setup(device, level, textures, ray_scene.as_ref(), &shadow_masks);
+        let gi_dummy = rq.then(|| GiDummy::new(device));
+        let light_bg = Self::light_bind_group(device, &light_bgl, &light_bufs, ray_scene.as_ref(), None, gi_dummy.as_ref());
+        let gi_source = rq.then(|| GiSource {
+            level: level.clone(),
+            tex: gi::GiTex::new(level, textures, &material_layer),
+            fixtures: gi::level_fixtures(level),
+            shadow_layers: shadow_layers.clone(),
+            shadow_masks: shadow_masks.clone(),
+            ext: gi_gpu::GiExternal { lights_buf: lights_buf.clone(), light_count: level.lights.len().min(MAX_LIGHTS), sky_view: tex_view.clone(), sky_sampler: sky_sampler.clone() },
+            heights: level.cells.iter().map(|c| (c.floor_h, c.ceil_h)).collect(),
+        });
         let trans_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("transparent"),
             bind_group_layouts: &[Some(&globals_bgl), Some(&clip_bgl), Some(&depth_bgl), Some(&light_bgl)],
@@ -1058,7 +1114,7 @@ impl Renderer {
         });
         let scene_pipeline = scene_pipeline_for("fs_main");
         let scene_inferred_pipeline = scene_pipeline_for("fs_main_inferred");
-        let scene_gi_pipeline = gi.as_ref().map(|_| scene_pipeline_for("fs_main_gi"));
+        let scene_gi_pipeline = rq.then(|| scene_pipeline_for("fs_main_gi"));
         let backdrop_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sky backdrop"),
             layout: Some(&scene_layout),
@@ -1135,7 +1191,7 @@ impl Renderer {
         };
         let glass_pipeline = trans_pipeline("glass", "fs_glass");
         let glass_inferred_pipeline = trans_pipeline("glass inferred", "fs_glass_inferred");
-        let glass_gi_pipeline = gi.as_ref().map(|_| trans_pipeline("glass gi", "fs_glass_gi"));
+        let glass_gi_pipeline = rq.then(|| trans_pipeline("glass gi", "fs_glass_gi"));
         let liquid_pipeline = trans_pipeline("liquid", "fs_liquid");
         let underwater_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("underwater"),
@@ -1200,9 +1256,15 @@ impl Renderer {
             translucent_layer,
             light_bg,
             light_info,
-            _ray_scene: ray_scene,
-            gi_atlas,
-            gi,
+            light_bgl,
+            light_bufs,
+            ray_scene,
+            gi_src: gi_source,
+            gi_scene: None,
+            gi: None,
+            gi_dummy,
+            gi_failed: false,
+            geo_pending: None,
             scene_gi_pipeline,
             glass_gi_pipeline,
             backdrop_pipeline,
@@ -1231,16 +1293,9 @@ impl Renderer {
         }
     }
 
-    /// Derive inferred lights and upload them: (layout, bind group, info). With `ray` the
-    /// layout also carries the acceleration structure for shadow rays.
-    fn light_setup(
-        device: &wgpu::Device,
-        level: &Level,
-        textures: &LevelTextures,
-        ray: Option<&rt::RayScene>,
-        shadow_masks: &[u8],
-        gi: Option<&gi_gpu::GiGpu>,
-    ) -> (wgpu::BindGroupLayout, wgpu::BindGroup, LightInfo) {
+    /// Derive inferred lights and upload them: (layout, buffers, info). With `ray` the layout
+    /// also carries the acceleration structure for shadow rays and the ray-traced lighting.
+    fn light_setup(device: &wgpu::Device, level: &Level, textures: &LevelTextures, ray: Option<&rt::RayScene>, shadow_masks: &[u8]) -> (wgpu::BindGroupLayout, LightBufs, LightInfo) {
         let inf = lights::infer(level, textures);
         let storage = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -1250,21 +1305,16 @@ impl Renderer {
         };
         let mut entries = vec![uniform_entry(0, wgpu::ShaderStages::FRAGMENT), storage(1), storage(2), storage(3), storage(4), storage(6)];
         if ray.is_some() {
-            entries.push(wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
-                count: None,
-            });
-        }
-        if gi.is_some() {
             let fs = wgpu::ShaderStages::FRAGMENT;
+            entries.push(wgpu::BindGroupLayoutEntry { binding: 5, visibility: fs, ty: wgpu::BindingType::AccelerationStructure { vertex_return: false }, count: None });
             entries.push(uniform_entry(7, fs));
             entries.push(texture_entry(8, true, wgpu::TextureViewDimension::D2));
             entries.push(texture_entry(9, true, wgpu::TextureViewDimension::D2));
             entries.push(sampler_entry(10));
             entries.push(storage(11));
             entries.push(storage(12));
+            entries.push(texture_entry(13, true, wgpu::TextureViewDimension::D2));
+            entries.push(texture_entry(14, true, wgpu::TextureViewDimension::D2));
         }
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("inferred lights"), entries: &entries });
         let (sun_dir, sun_col) = match inf.sun {
@@ -1278,34 +1328,16 @@ impl Renderer {
             params: [lights::AMBIENT_INDOOR, lights::AMBIENT_SKY, lights::LIFT, SHADOW_RAYS],
         };
         let buf = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
-        let ubuf = buf("light globals", bytemuck::bytes_of(&lgl), wgpu::BufferUsages::UNIFORM);
         let st = wgpu::BufferUsages::STORAGE;
-        let ebuf = buf("emitters", bytemuck::cast_slice(&inf.emitter_words(level)), st);
         let (cells, list, refs) = inf.cell_words(shadow_masks);
-        let rbuf = buf("light portal refs", bytemuck::cast_slice(&refs), st);
-        let cbuf = buf("cell lights", bytemuck::cast_slice(&cells), st);
-        let lbuf = buf("light entries", bytemuck::cast_slice(&list), st);
-        let pbuf = buf("light portals", bytemuck::cast_slice(&inf.portal_words()), st);
-        let mut bg_entries = vec![
-            wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: ebuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: cbuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: lbuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: pbuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 6, resource: rbuf.as_entire_binding() },
-        ];
-        if let Some(r) = ray {
-            bg_entries.push(wgpu::BindGroupEntry { binding: 5, resource: r.tlas.as_binding() });
-        }
-        if let Some(g) = gi {
-            bg_entries.push(wgpu::BindGroupEntry { binding: 7, resource: g.params_buf.as_entire_binding() });
-            bg_entries.push(wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&g.view_d) });
-            bg_entries.push(wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&g.view_i) });
-            bg_entries.push(wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&g.sampler) });
-            bg_entries.push(wgpu::BindGroupEntry { binding: 11, resource: g.geo_buf.as_entire_binding() });
-            bg_entries.push(wgpu::BindGroupEntry { binding: 12, resource: g.list_buf.as_entire_binding() });
-        }
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("inferred lights"), layout: &bgl, entries: &bg_entries });
+        let bufs = LightBufs {
+            ubuf: buf("light globals", bytemuck::bytes_of(&lgl), wgpu::BufferUsages::UNIFORM),
+            ebuf: buf("emitters", bytemuck::cast_slice(&inf.emitter_words(level)), st),
+            rbuf: buf("light portal refs", bytemuck::cast_slice(&refs), st),
+            cbuf: buf("cell lights", bytemuck::cast_slice(&cells), st),
+            lbuf: buf("light entries", bytemuck::cast_slice(&list), st),
+            pbuf: buf("light portals", bytemuck::cast_slice(&inf.portal_words()), st),
+        };
         let info = LightInfo {
             emitters: inf.emitters.len(),
             sun: inf.sun,
@@ -1316,7 +1348,149 @@ impl Renderer {
             stats: inf.stats,
             gi: None,
         };
-        (bgl, bg, info)
+        (bgl, bufs, info)
+    }
+
+    /// Group 3: inferred lights, the acceleration structure and the lightmap (or stand-ins).
+    fn light_bind_group(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, b: &LightBufs, ray: Option<&rt::RayScene>, gi: Option<&gi_gpu::GiGpu>, dummy: Option<&GiDummy>) -> wgpu::BindGroup {
+        let e = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+        let tv = wgpu::BindingResource::TextureView;
+        let mut entries = vec![
+            e(0, b.ubuf.as_entire_binding()),
+            e(1, b.ebuf.as_entire_binding()),
+            e(2, b.cbuf.as_entire_binding()),
+            e(3, b.lbuf.as_entire_binding()),
+            e(4, b.pbuf.as_entire_binding()),
+            e(6, b.rbuf.as_entire_binding()),
+        ];
+        if let Some(r) = ray {
+            entries.push(e(5, r.tlas.as_binding()));
+            match (gi, dummy) {
+                (Some(g), _) => entries.extend([
+                    e(7, g.params_buf.as_entire_binding()),
+                    e(8, tv(&g.view_d)),
+                    e(9, tv(&g.view_i)),
+                    e(10, wgpu::BindingResource::Sampler(&g.sampler)),
+                    e(11, g.geo_buf.as_entire_binding()),
+                    e(12, g.list_buf.as_entire_binding()),
+                    e(13, tv(&g.view_x)),
+                    e(14, tv(&g.view_a)),
+                ]),
+                (None, Some(d)) => entries.extend([
+                    e(7, d.params.as_entire_binding()),
+                    e(8, tv(&d.view)),
+                    e(9, tv(&d.view)),
+                    e(10, wgpu::BindingResource::Sampler(&d.sampler)),
+                    e(11, d.storage.as_entire_binding()),
+                    e(12, d.storage.as_entire_binding()),
+                    e(13, tv(&d.view)),
+                    e(14, tv(&d.view)),
+                ]),
+                (None, None) => unreachable!("ray queries come with lightmap stand-ins"),
+            }
+        }
+        device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("inferred lights"), layout: bgl, entries: &entries })
+    }
+
+    /// Build the ray-traced lighting on its first use (no-op once built, or without ray queries,
+    /// or when the lightmap does not fit the device: then inferred lights keep the old path).
+    pub fn ensure_gi(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.gi.is_some() || self.gi_failed || self.ray_scene.is_none() {
+            return;
+        }
+        let Some(src) = &self.gi_src else { return };
+        let t0 = std::time::Instant::now();
+        let mut mesh = LevelMesh::build_with(&src.level, &self.material_layer, &self.translucent_layer);
+        let atlas = (std::env::var_os("SL_NO_GI").is_none()).then(|| gi::Atlas::build(&mesh)).flatten().filter(|a| {
+            let lim = device.limits();
+            let texel_bytes = a.texels() as u64 * 64;
+            let atlas_bytes = a.width as u64 * a.height as u64 * 8;
+            let fits = a.width <= lim.max_texture_dimension_2d
+                && a.height <= lim.max_texture_dimension_2d
+                && texel_bytes.max(atlas_bytes) <= lim.max_buffer_size.min(lim.max_storage_buffer_binding_size as u64);
+            if !fits {
+                eprintln!("ray-traced lighting off: lightmap {}x{} ({} texels) exceeds device limits", a.width, a.height, a.texels());
+            }
+            fits
+        });
+        let Some(atlas) = atlas else {
+            self.gi_failed = true;
+            return;
+        };
+        atlas.assign(&mut mesh);
+        let mut scene = gi::GiScene::build(&src.level, &mesh, atlas, &src.tex, &src.fixtures);
+        if let Ok(v) = std::env::var("SL_GI_DEBUG") {
+            for c in v.split(',').filter_map(|c| c.parse::<usize>().ok()) {
+                scene.debug_cell(c);
+            }
+        }
+        // The acceleration structure must match this mesh (triangle order).
+        self.geo_pending = None;
+        self.ray_scene = rt::build(device, queue, &mesh, &src.shadow_layers);
+        let Some(ray) = &self.ray_scene else {
+            self.gi_failed = true;
+            return;
+        };
+        let tri_normal = |t: u32| Vec3::from(mesh.vertices[mesh.indices[t as usize * 3] as usize].normal);
+        let g = gi_gpu::GiGpu::new(device, &mut scene, ray, &tri_normal, &src.shadow_masks, src.ext.clone());
+        (self.vbuf, self.ibuf) = Self::geometry_buffers(device, &mesh);
+        self.cell_ranges = Self::ranges(&mesh);
+        let mut stats = scene.stats.clone();
+        stats.millis = t0.elapsed().as_secs_f64() * 1000.0;
+        self.light_info.gi = Some(stats);
+        self.light_bg = Self::light_bind_group(device, &self.light_bgl, &self.light_bufs, Some(ray), Some(&g), None);
+        let heights = src.level.cells.iter().map(|c| (c.floor_h, c.ceil_h)).collect();
+        if let Some(src) = &mut self.gi_src {
+            src.heights = heights;
+        }
+        self.gi = Some(g);
+        self.gi_scene = Some(scene);
+    }
+
+    /// Geometry moved (doors, lifts): rebuild the acceleration structure, rebind, and move the
+    /// lightmap texels of the cells that changed (and their neighbours), whose averages restart.
+    fn apply_geometry(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let Some(mesh) = self.geo_pending.take() else { return };
+        let Some(src) = &mut self.gi_src else { return };
+        self.ray_scene = rt::build(device, queue, &mesh, &src.shadow_layers);
+        let Some(ray) = &self.ray_scene else { return };
+        if let (Some(g), Some(scene)) = (&mut self.gi, &mut self.gi_scene) {
+            scene.set_mesh(&mesh, &src.tex);
+            let tri_normal = |t: u32| Vec3::from(mesh.vertices[mesh.indices[t as usize * 3] as usize].normal);
+            g.rebind(device, queue, scene, ray, &tri_normal);
+            // Cells whose heights changed, and their neighbours (walls joining them).
+            let lv = &src.level;
+            let mut changed = vec![false; lv.cells.len()];
+            for (c, cell) in lv.cells.iter().enumerate() {
+                if src.heights.get(c).is_some_and(|&h| h != (cell.floor_h, cell.ceil_h)) {
+                    changed[c] = true;
+                    for nb in cell.edges.iter().filter_map(|e| e.neighbor) {
+                        if let Some(x) = changed.get_mut(nb as usize) {
+                            *x = true;
+                        }
+                    }
+                }
+            }
+            if changed.iter().any(|&c| c) {
+                let by_key: std::collections::HashMap<u64, usize> = mesh.polys.iter().enumerate().map(|(i, p)| (p.key, i)).collect();
+                let mut first = 0u32;
+                let mut out = Vec::new();
+                for ch in &scene.atlas.charts {
+                    let n = ch.w * ch.h;
+                    if let Some(&pi) = by_key.get(&scene.atlas.key_of(ch)) {
+                        if changed.get(mesh.polys[pi].cell as usize).copied().unwrap_or(false) && mesh.polys[pi].count >= 3 {
+                            out.clear();
+                            gi::chart_texels(&mesh, &scene.atlas, ch, pi, &mut out);
+                            g.move_texels(queue, first, &out);
+                        }
+                    }
+                    first += n;
+                }
+                src.heights = lv.cells.iter().map(|c| (c.floor_h, c.ceil_h)).collect();
+            }
+        }
+        let ray = self.ray_scene.as_ref();
+        self.light_bg = Self::light_bind_group(device, &self.light_bgl, &self.light_bufs, ray, self.gi.as_ref(), self.gi_dummy.as_ref());
     }
 
     /// What inferred-light setup derived at load.
@@ -1326,7 +1500,7 @@ impl Renderer {
 
     /// Whether `--lights inferred` uses ray-traced lighting (a lightmap updated over frames).
     pub fn gi_active(&self) -> bool {
-        self.gi.is_some()
+        self.gi.is_some() || (self.gi_src.is_some() && self.ray_scene.is_some() && !self.gi_failed)
     }
 
     /// Lightmap updates for every texel to be touched once (1 unless the level is large).
@@ -1357,6 +1531,7 @@ impl Renderer {
     /// Run `sweeps` full lightmap updates now (submitting as it goes, no waiting), so a still
     /// frame rendered next is converged. No-op without ray-traced lighting.
     pub fn gi_accumulate(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, sweeps: u32) {
+        self.ensure_gi(device, queue);
         if self.gi.is_none() {
             return;
         }
@@ -1373,27 +1548,45 @@ impl Renderer {
         }
     }
 
-    /// Exposure fit on first use: a short accumulation, measure, start over.
+    /// Calibration on first use: a short accumulation, measure, fit the emitter gain, start
+    /// over; accumulate again, measure the ambient each cell lacks and the exposure that matches
+    /// the authored brightness, start over.
     fn gi_calibrate(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if self.gi.as_ref().is_none_or(|g| g.exposure.is_some()) {
+        if self.gi.as_ref().is_none_or(|g| g.calibration.is_some()) {
             return;
         }
         let q = self.gi.as_ref().expect("checked").quality;
         // Marks the fit as running (the accumulation below calls back here).
-        self.gi.as_mut().expect("checked").exposure = Some(1.0);
+        self.gi.as_mut().expect("checked").calibration = Some(Default::default());
         self.set_gi_quality(gi_gpu::GiQuality::STILL);
         self.gi_accumulate(device, queue, GI_CALIBRATE);
         let g = self.gi.as_mut().expect("checked");
-        g.exposure = Some(g.calibrate(device, queue));
+        g.calibrate_gain(device, queue);
+        let mut enc = device.create_command_encoder(&Default::default());
+        g.reset(&mut enc);
+        queue.submit([enc.finish()]);
+        self.gi_accumulate(device, queue, GI_CALIBRATE);
+        let level = &self.gi_src.as_ref().expect("gi built from a source").level;
+        let g = self.gi.as_mut().expect("checked");
+        let c = g.calibrate_ambient(device, queue, level);
+        if std::env::var_os("SL_GI_DEBUG").is_some() {
+            eprintln!("gi calibration: {c:?}");
+        }
+        g.calibration = Some(c);
         let mut enc = device.create_command_encoder(&Default::default());
         g.reset(&mut enc);
         queue.submit([enc.finish()]);
         g.quality = q;
     }
 
-    /// Exposure gain the ray-traced lighting settled on (after the first accumulation).
+    /// Emitter gain the ray-traced lighting settled on (after the first accumulation).
     pub fn gi_exposure(&self) -> Option<f32> {
-        self.gi.as_ref().and_then(|g| g.exposure)
+        self.gi.as_ref().and_then(|g| g.calibration).map(|c| c.gain)
+    }
+
+    /// What calibration found (after the first accumulation).
+    pub fn gi_calibration(&self) -> Option<gi_gpu::GiCalibration> {
+        self.gi.as_ref().and_then(|g| g.calibration)
     }
 
     fn clip_buffer(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, records: u64) -> (wgpu::Buffer, wgpu::BindGroup) {
@@ -1583,7 +1776,16 @@ impl Renderer {
         let look = self.look;
         self.upload_lights(queue);
         let inferred = look.lights == LightMode::Inferred;
+        if inferred {
+            self.ensure_gi(device, queue);
+            if self.geo_pending.is_some() {
+                self.apply_geometry(device, queue);
+            }
+        }
         let use_gi = inferred && self.gi.is_some();
+        if let Some(g) = &mut self.gi {
+            g.set_ao(queue, look.ao);
+        }
         if use_gi && self.debug_output == DebugOutput::Shaded {
             // First use: warm the lightmap up and fit the exposure (waits for the GPU once).
             if self.gi.as_ref().is_some_and(|g| g.updates == 0) {
@@ -1663,8 +1865,8 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(match (inferred, &self.scene_gi_pipeline) {
-                (true, Some(p)) => p,
-                (true, None) => &self.scene_inferred_pipeline,
+                (true, Some(p)) if use_gi => p,
+                (true, _) => &self.scene_inferred_pipeline,
                 (false, _) => &self.scene_pipeline,
             });
             pass.set_bind_group(0, &self.globals_bg, &[]);
@@ -1736,8 +1938,8 @@ impl Renderer {
                     }
                     if current != Some(liquid) {
                         let glass = match (inferred, &self.glass_gi_pipeline) {
-                            (true, Some(p)) => p,
-                            (true, None) => &self.glass_inferred_pipeline,
+                            (true, Some(p)) if use_gi => p,
+                            (true, _) => &self.glass_inferred_pipeline,
                             (false, _) => &self.glass_pipeline,
                         };
                         pass.set_pipeline(if liquid { &self.liquid_pipeline } else { glass });

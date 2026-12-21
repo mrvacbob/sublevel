@@ -2,8 +2,10 @@
 //
 // One invocation per lightmap texel. Each update: direct light from the cell's area emitters
 // (exact unshadowed irradiance per emitter, visibility from shadow rays to random points on
-// emitters picked by that irradiance), sun visibility, and cosine-weighted bounce rays whose
-// hits read last update's lightmap (so bounces add up over updates). Results go into a moving
+// emitters picked by that irradiance), kept apart for the hard emitters at the head of the list
+// (the scene shader evaluates those per pixel and only needs their visible fraction), sun
+// visibility, and cosine-weighted bounce rays whose hits read last update's lightmap (so bounces
+// add up over updates) and whose hit distances give ambient occlusion. Results go into a moving
 // average per texel (rgba16f packed in u32 pairs), copied to the textures the next update and
 // the scene shader sample.
 
@@ -20,8 +22,10 @@ struct GiParams {
     misc: vec4<f32>,
     // x emitter vertex base, y primitive base, z chart base (vec4 offsets into `geo`), w texels.
     offs: vec4<u32>,
-    // Scene shader only (scene_gi.wgsl).
+    // Scene shader only (scene_gi.wgsl), except w (exposure on the emitters).
     style: vec4<f32>,
+    // Scene shader only: x display exposure, y ambient occlusion on (0/1).
+    post: vec4<f32>,
 };
 
 struct GiFrame {
@@ -41,9 +45,10 @@ struct GiFrame {
 @group(0) @binding(1) var<uniform> F: GiFrame;
 // Four vec4 per texel: (pos, cell bits), (normal, atlas index bits), jitter u, jitter v.
 @group(0) @binding(2) var<storage, read> texels: array<vec4<f32>>;
-// Moving averages, rgba16f as two u32: direct (rgb emitters, a sun visibility) and indirect
-// (rgb, a unshadowed luminance of the first PIXEL_LIST emitters of the cell's list, which the
-// scene shader evaluates exactly per pixel and scales by the visible fraction).
+// Moving averages, rgba16f as two u32: direct (rgb soft emitters, a sun visibility), indirect
+// (rgb, a unshadowed luminance of the cell's hard emitters, which the scene shader evaluates
+// exactly per pixel and scales by the visible fraction) and extra (r ambient occlusion, gba
+// shadowed light of the hard emitters).
 @group(0) @binding(3) var<storage, read_write> acc_d: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read_write> acc_i: array<vec2<u32>>;
 // Samples taken per texel.
@@ -59,12 +64,15 @@ struct GiFrame {
 @group(0) @binding(11) var<uniform> lights: array<vec4<f32>, 1024>;
 @group(0) @binding(12) var sky_tex: texture_2d_array<f32>;
 @group(0) @binding(13) var sky_samp: sampler;
+@group(0) @binding(18) var<storage, read_write> acc_x: array<vec2<u32>>;
+@group(0) @binding(19) var lm_x: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
 const MAX_LIST: u32 = 64u;
 // Saturation kept in sky light (`LIGHT_SATURATION` in gi.rs).
 const SKY_SATURATION: f32 = 0.12;
-const PIXEL_LIST: u32 = 6u;
+// Bounce hits closer than this (world units) occlude.
+const AO_RADIUS: f32 = 0.6;
 const NO_LIGHT: u32 = 0xffffffffu;
 const NO_CHART: u32 = 0xffffffffu;
 const SKY_REPEATS: f32 = 4.0;
@@ -252,8 +260,9 @@ fn hit_radiance(p: vec3<f32>, pr: vec4<f32>, hn: vec3<f32>) -> vec3<f32> {
     let uv = t / P.misc.zw;
     let d = textureSampleLevel(lm_d, lm_samp, uv, 0.0);
     let ind = textureSampleLevel(lm_i, lm_samp, uv, 0.0);
+    let ex = textureSampleLevel(lm_x, lm_samp, uv, 0.0);
     let sun = P.sun_col.rgb * (d.a * max(dot(hn, P.sun_dir.xyz), 0.0) * P.sun_dir.w);
-    return pr.rgb * (d.rgb + ind.rgb + sun);
+    return pr.rgb * (d.rgb + ex.gba + ind.rgb + sun);
 }
 
 fn unpack4(v: vec2<u32>) -> vec4<f32> {
@@ -292,6 +301,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     let first = ch;
     let cnt = min(lists[min(cell, ncell - 1u) * 4u + 1u], MAX_LIST);
     let mask = lists[min(cell, ncell - 1u) * 4u + 2u];
+    let npix = min(lists[min(cell, ncell - 1u) * 4u + 3u] >> 8u, cnt);
 
     // Direct: exact unshadowed light per emitter, visibility sampled.
     var lumk: array<f32, 64>;
@@ -302,24 +312,40 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
         let e2 = geo[eb + 2u];
         let l = unit_light(eb, x, n) * anim_of(e2, geo[eb + 3u]) * lum3(e2.rgb);
         lumk[i] = l;
-        tot += l;
-        if i < PIXEL_LIST {
+        if i < npix {
             head += l;
+        } else {
+            tot += l;
         }
     }
-    // The strongest emitters get one shadow ray each (no selection noise: fully lit texels come
-    // out exact); one more ray samples the rest by their light.
+    // Hard emitters: one shadow ray each (they are small, so that is close to exact).
+    var hard = vec3<f32>(0.0);
+    for (var i = 0u; i < npix; i++) {
+        if lumk[i] <= 0.0 {
+            continue;
+        }
+        let eb = lists[first + i] * 4u;
+        let y = emitter_point(eb, x);
+        let dv = y - o;
+        let dist = length(dv);
+        let vis = shadow(o, dv / max(dist, 1e-6), dist - 0.003, mask);
+        let e2 = geo[eb + 2u];
+        hard += e2.rgb * (lumk[i] / max(lum3(e2.rgb), 1e-6)) * vis;
+    }
+    // Soft emitters: the strongest get one shadow ray each (no selection noise: fully lit texels
+    // come out exact); one more ray samples the rest by their light.
     var direct = vec3<f32>(0.0);
     if tot > 1e-6 {
         var used0 = 0u;
         var used1 = 0u;
         let ns = max(F.ns, 1u);
-        let m = select(ns - 1u, cnt, cnt <= ns);
+        let soft = cnt - npix;
+        let m = select(ns - 1u, soft, soft <= ns);
         var rest = tot;
         for (var j = 0u; j < m; j++) {
             var bi = 0u;
             var bl = -1.0;
-            for (var i = 0u; i < cnt; i++) {
+            for (var i = npix; i < cnt; i++) {
                 let bit = select(used0 & (1u << i), used1 & (1u << (i - 32u)), i >= 32u);
                 if bit == 0u && lumk[i] > bl {
                     bl = lumk[i];
@@ -343,10 +369,10 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
             let e2 = geo[eb + 2u];
             direct += e2.rgb * (bl / max(lum3(e2.rgb), 1e-6)) * vis;
         }
-        if cnt > m && rest > 1e-3 * tot {
+        if soft > m && rest > 1e-3 * tot {
             var r = rnd() * rest;
-            var i = 0u;
-            var last = 0u;
+            var i = npix;
+            var last = npix;
             for (; i < cnt; i++) {
                 let bit = select(used0 & (1u << i), used1 & (1u << (i - 32u)), i >= 32u);
                 if bit != 0u {
@@ -377,8 +403,9 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
         sunv = shadow(o, sd, 500.0, mask);
     }
 
-    // Bounce.
+    // Bounce, and ambient occlusion from the bounce rays' hit distances.
     var ind = vec3<f32>(0.0);
+    var ao = 0.0;
     let tb = normalize(select(cross(n, vec3<f32>(0.0, 1.0, 0.0)), cross(n, vec3<f32>(1.0, 0.0, 0.0)), abs(n.y) > 0.9));
     let bb = cross(n, tb);
     for (var b = 0u; b < F.nb; b++) {
@@ -397,7 +424,10 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
         var l = vec3<f32>(0.0);
         if hit.kind == RAY_QUERY_INTERSECTION_NONE {
             l = sky_radiance(d);
+            ao += 1.0;
         } else {
+            let k = min(hit.t / AO_RADIUS, 1.0);
+            ao += k * (2.0 - k);
             let pi = P.offs.y + (hit.instance_custom_data + hit.primitive_index) * 2u;
             let pr = geo[pi];
             let hn = geo[pi + 1u].xyz;
@@ -411,15 +441,18 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
         ind += l * min(1.0, 6.0 / max(ll, 1e-6));
     }
     ind /= f32(max(F.nb, 1u));
+    ao /= f32(max(F.nb, 1u));
 
     let old_d = unpack4(acc_d[idx]);
     let old_i = unpack4(acc_i[idx]);
+    let old_x = unpack4(acc_x[idx]);
     let cnt0 = acc_n[ti];
     let a = max(1.0 / f32(cnt0 + 1u), bitcast<f32>(F.alpha_min));
     // style.w: exposure on the emitters (see `GiGpu::calibrate`); the per-pixel head stays
     // unscaled, so the scene shader's visible fraction carries it.
     acc_d[idx] = pack4(mix(old_d, vec4<f32>(direct * P.style.w, sunv), a));
     acc_i[idx] = pack4(mix(old_i, vec4<f32>(ind, head), a));
+    acc_x[idx] = pack4(mix(old_x, vec4<f32>(ao, hard * P.style.w), a));
     acc_n[ti] = min(cnt0 + 1u, 1000000u);
 }
 
@@ -430,6 +463,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
 @group(0) @binding(15) var<storage, read> atlas_chart: array<u32>;
 @group(0) @binding(16) var<storage, read_write> pub_d: array<vec2<u32>>;
 @group(0) @binding(17) var<storage, read_write> pub_i: array<vec2<u32>>;
+@group(0) @binding(20) var<storage, read_write> pub_x: array<vec2<u32>>;
 
 @compute @workgroup_size(8, 8)
 fn publish(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -443,6 +477,7 @@ fn publish(@builtin(global_invocation_id) gid: vec3<u32>) {
     if ch == NO_CHART {
         pub_d[idx] = vec2<u32>(0u);
         pub_i[idx] = vec2<u32>(0u);
+        pub_x[idx] = vec2<u32>(0u);
         return;
     }
     let rect = geo[P.offs.z + ch * 3u + 2u];
@@ -450,6 +485,7 @@ fn publish(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hi = vec2<i32>(rect.zw);
     var sd = vec4<f32>(0.0);
     var si = vec4<f32>(0.0);
+    var sx = vec4<f32>(0.0);
     var sw = 0.0;
     let c = vec2<i32>(gid.xy);
     for (var dy = -2; dy <= 2; dy++) {
@@ -462,10 +498,12 @@ fn publish(@builtin(global_invocation_id) gid: vec3<u32>) {
             let j = u32(p.y) * w + u32(p.x);
             sd += unpack4(acc_d[j]) * wt;
             si += unpack4(acc_i[j]) * wt;
+            sx += unpack4(acc_x[j]) * wt;
             sw += wt;
         }
     }
     pub_d[idx] = pack4(sd / sw);
     pub_i[idx] = pack4(si / sw);
+    pub_x[idx] = pack4(sx / sw);
 }
 

@@ -1,10 +1,12 @@
 //! GPU side of ray-traced inferred lighting (see [`crate::gi`]): buffers, the lightmap update
-//! compute pass (`gi.wgsl`) and the lightmap textures the scene shader samples.
+//! compute pass (`gi.wgsl`), the lightmap textures the scene shader samples, and the
+//! calibration that reads the lightmap back (emitter gain, measured ambient, exposure match).
 
 use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
 use wgpu::util::DeviceExt;
 
-use crate::gi::GiScene;
+use crate::gi::{GiScene, Texel};
 use crate::rt::RayScene;
 
 /// Most lightmap texels one update touches (larger levels update round-robin).
@@ -12,6 +14,16 @@ pub const PER_UPDATE: u32 = 1 << 18;
 /// Update slots (dynamic uniform offsets) per submit.
 pub const SLOTS: u32 = 64;
 const SLOT_STRIDE: u64 = 256;
+/// Cells measured below this share of their (lifted) authored light get the rest as ambient.
+const AMB_SHARE: f32 = 0.8;
+/// Least light, as a share of the authored light (`GI_FLOOR` in scene_gi.wgsl), and how far
+/// ambient occlusion takes it down (`GI_FLOOR_AO`).
+const FLOOR: f32 = 0.85;
+const FLOOR_AO: f32 = 0.4;
+/// Ambient occlusion on the bounce light (`GI_AO_IND` in scene_gi.wgsl).
+const AO_IND: f32 = 0.6;
+/// The fixed key direction of the authored look (`KEY_DIR` in scene.wgsl).
+const KEY_DIR: Vec3 = Vec3::new(0.4468, 0.7745, 0.4170);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -22,6 +34,8 @@ pub struct GiParams {
     pub misc: [f32; 4],
     pub offs: [u32; 4],
     pub style: [f32; 4],
+    /// x display exposure (matches the authored image's brightness), y ambient occlusion on.
+    pub post: [f32; 4],
 }
 
 #[repr(C)]
@@ -39,7 +53,7 @@ struct GiFrame {
 /// Samples per update and the moving average's smallest weight.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GiQuality {
-    /// Shadow rays to emitters per texel.
+    /// Shadow rays to soft emitters per texel (hard emitters get one each).
     pub shadow: u32,
     /// Bounce rays per texel.
     pub bounce: u32,
@@ -55,44 +69,82 @@ impl GiQuality {
     pub const STILL: GiQuality = GiQuality { shadow: 8, bounce: 4, alpha_min: 1.0 / 96.0 };
 }
 
+/// What calibration found.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GiCalibration {
+    /// Gain on the guessed emitters.
+    pub gain: f32,
+    /// Cells given measured ambient.
+    pub ambient_cells: usize,
+    /// Display exposure matching the authored mean brightness.
+    pub exposure: f32,
+    /// Mean sqrt of the light (max channel) of authored and inferred over all texels, after the
+    /// match.
+    pub authored_mean: f32,
+    pub inferred_mean: f32,
+}
+
+/// Resources the update pass binds that live outside the lightmap.
+#[derive(Clone)]
+pub struct GiExternal {
+    pub lights_buf: wgpu::Buffer,
+    pub light_count: usize,
+    pub sky_view: wgpu::TextureView,
+    pub sky_sampler: wgpu::Sampler,
+}
+
 pub struct GiGpu {
     pipeline: wgpu::ComputePipeline,
     publish: wgpu::ComputePipeline,
+    bgl: wgpu::BindGroupLayout,
+    pbgl: wgpu::BindGroupLayout,
     pbg: wgpu::BindGroup,
+    bg: wgpu::BindGroup,
     pub_d: wgpu::Buffer,
     pub_i: wgpu::Buffer,
-    bg: wgpu::BindGroup,
+    pub_x: wgpu::Buffer,
     frame_buf: wgpu::Buffer,
     pub params_buf: wgpu::Buffer,
+    texel_buf: wgpu::Buffer,
+    chart_buf: wgpu::Buffer,
     acc_d: wgpu::Buffer,
     acc_i: wgpu::Buffer,
+    acc_x: wgpu::Buffer,
     acc_n: wgpu::Buffer,
     tex_d: wgpu::Texture,
     tex_i: wgpu::Texture,
+    tex_x: wgpu::Texture,
+    tex_a: wgpu::Texture,
     pub view_d: wgpu::TextureView,
     pub view_i: wgpu::TextureView,
+    pub view_x: wgpu::TextureView,
+    pub view_a: wgpu::TextureView,
     pub sampler: wgpu::Sampler,
     pub geo_buf: wgpu::Buffer,
     pub list_buf: wgpu::Buffer,
+    ext: GiExternal,
     width: u32,
     height: u32,
     total: u32,
     /// Updates run so far.
     pub updates: u64,
     pub quality: GiQuality,
-    /// Exposure from [`GiGpu::calibrate`], once run.
-    pub exposure: Option<f32>,
+    /// Calibration result, once run.
+    pub calibration: Option<GiCalibration>,
     params: GiParams,
     cal: Calibration,
 }
 
-/// What the exposure fit needs: interior texels (atlas index, cell, normal), per-cell targets.
+/// What calibration needs: every texel (atlas index, cell, position, normal, interior), per-cell
+/// targets and colours. Dropped after calibration.
 struct Calibration {
-    texels: Vec<(u32, u32, glam::Vec3)>,
+    texels: Vec<(u32, u32, Vec3, Vec3, bool)>,
     target: Vec<f32>,
+    authored: Vec<f32>,
+    light_color: Vec<[f32; 3]>,
     fit_cell: Vec<bool>,
     sky_cell: Vec<bool>,
-    sun: Option<(glam::Vec3, [f32; 3])>,
+    sun: Option<(Vec3, [f32; 3])>,
 }
 
 /// IEEE half to f32.
@@ -107,25 +159,35 @@ fn half_to_f32(h: u16) -> f32 {
     }
 }
 
+fn maxc(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2])
+}
+
+/// Four vec4 per texel: (pos, cell bits), (normal, atlas index bits), (jitter u), (jitter v).
+pub fn texel_words(texels: &[Texel]) -> Vec<[f32; 4]> {
+    let mut out = Vec::with_capacity(texels.len() * 4 + 4);
+    for t in texels {
+        out.push([t.pos.x, t.pos.y, t.pos.z, f32::from_bits(t.cell)]);
+        out.push([t.normal.x, t.normal.y, t.normal.z, f32::from_bits(t.index)]);
+        out.push([t.ju.x, t.ju.y, t.ju.z, 0.0]);
+        out.push([t.jv.x, t.jv.y, t.jv.z, 0.0]);
+    }
+    if out.is_empty() {
+        out.resize(4, [0.0; 4]);
+    }
+    out
+}
+
 impl GiGpu {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        device: &wgpu::Device,
-        scene: &GiScene,
-        ray: &RayScene,
-        tri_normal: &dyn Fn(u32) -> glam::Vec3,
-        ray_masks: &[u8],
-        lights_buf: &wgpu::Buffer,
-        light_count: usize,
-        sky_view: &wgpu::TextureView,
-        sky_sampler: &wgpu::Sampler,
-    ) -> GiGpu {
+    /// Upload `scene` (its `texels` are consumed: they only live on the GPU and, until
+    /// calibration, in a compact copy).
+    pub fn new(device: &wgpu::Device, scene: &mut GiScene, ray: &RayScene, tri_normal: &dyn Fn(u32) -> Vec3, ray_masks: &[u8], ext: GiExternal) -> GiGpu {
         let (geo, [vert_base, prim_base, chart_base]) = scene.geo_words(&ray.prim_tris, tri_normal);
         let _ = vert_base;
         let lists = scene.list_words(ray_masks);
-        let texels = scene.texel_words();
+        let texels = std::mem::take(&mut scene.texels);
         let (width, height) = (scene.atlas.width, scene.atlas.height);
-        let total = scene.texels.len() as u32;
+        let total = texels.len() as u32;
         let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let params = GiParams {
             sun_dir: match &scene.sun {
@@ -142,16 +204,17 @@ impl GiGpu {
                 scene.sky_color[2],
                 if !scene.any_sky { -2.0 } else { scene.sky_layer.map_or(-1.0, |l| l as f32) },
             ],
-            misc: [scene.sky_gain, light_count as f32, width as f32, height as f32],
+            misc: [scene.sky_gain, ext.light_count as f32, width as f32, height as f32],
             offs: [vert_base, prim_base, chart_base, total],
             style: [env("SL_GI_BAND_SUM", 0.0), env("SL_GI_IND", 1.0), env("SL_GI_DIRECT", 1.0), 1.0],
+            post: [1.0, 1.0, if std::env::var("SL_GI_SHOW").is_ok_and(|v| v == "ao") { 1.0 } else { 0.0 }, 0.0],
         };
         let buf = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
         let st = wgpu::BufferUsages::STORAGE;
         let params_buf = buf("gi params", bytemuck::bytes_of(&params), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
-        let geo_buf = buf("gi geometry", bytemuck::cast_slice(&geo), st);
+        let geo_buf = buf("gi geometry", bytemuck::cast_slice(&geo), st | wgpu::BufferUsages::COPY_DST);
         let list_buf = buf("gi lists", bytemuck::cast_slice(&lists), st);
-        let texel_buf = buf("gi texels", bytemuck::cast_slice(&texels), st);
+        let texel_buf = buf("gi texels", bytemuck::cast_slice(&texel_words(&texels)), st | wgpu::BufferUsages::COPY_DST);
         let acc_size = (width as u64 * height as u64 * 8).max(16);
         let acc = |label| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -163,8 +226,10 @@ impl GiGpu {
         };
         let acc_d = acc("gi direct average");
         let acc_i = acc("gi indirect average");
+        let acc_x = acc("gi extra average");
         let pub_d = acc("gi direct filtered");
         let pub_i = acc("gi indirect filtered");
+        let pub_x = acc("gi extra filtered");
         let mut chart_of = vec![crate::gi::NO_CHART; (width * height) as usize];
         for (k, c) in scene.atlas.charts.iter().enumerate() {
             for y in c.off[1]..c.off[1] + c.h {
@@ -174,6 +239,7 @@ impl GiGpu {
             }
         }
         let chart_buf = buf("gi atlas charts", bytemuck::cast_slice(&chart_of), st);
+        drop(chart_of);
         let acc_n = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gi sample counts"),
             size: (total as u64 * 4).max(16),
@@ -201,8 +267,12 @@ impl GiGpu {
         };
         let tex_d = tex("gi lightmap direct");
         let tex_i = tex("gi lightmap indirect");
+        let tex_x = tex("gi lightmap ao + hard");
+        let tex_a = tex("gi lightmap ambient");
         let view_d = tex_d.create_view(&Default::default());
         let view_i = tex_i.create_view(&Default::default());
+        let view_x = tex_x.create_view(&Default::default());
+        let view_a = tex_a.create_view(&Default::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("gi lightmap"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -257,52 +327,13 @@ impl GiGpu {
                 texture(12, wgpu::TextureViewDimension::D2Array),
                 sampler_e(13),
                 storage(14, false),
-            ],
-        });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gi update"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &frame_buf,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(std::mem::size_of::<GiFrame>() as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry { binding: 2, resource: texel_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: acc_d.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: acc_i.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: geo_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: list_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&view_d) },
-                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&view_i) },
-                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&sampler) },
-                wgpu::BindGroupEntry { binding: 10, resource: ray.tlas.as_binding() },
-                wgpu::BindGroupEntry { binding: 11, resource: lights_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(sky_view) },
-                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(sky_sampler) },
-                wgpu::BindGroupEntry { binding: 14, resource: acc_n.as_entire_binding() },
+                storage(18, false),
+                texture(19, wgpu::TextureViewDimension::D2),
             ],
         });
         let pbgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("gi publish"),
-            entries: &[uniform(0, false), storage(3, false), storage(4, false), storage(5, true), storage(15, true), storage(16, false), storage(17, false)],
-        });
-        let pbg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gi publish"),
-            layout: &pbgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: acc_d.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: acc_i.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: geo_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 15, resource: chart_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 16, resource: pub_d.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 17, resource: pub_i.as_entire_binding() },
-            ],
+            entries: &[uniform(0, false), storage(3, false), storage(4, false), storage(5, true), storage(15, true), storage(16, false), storage(17, false), storage(18, false), storage(20, false)],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gi.wgsl"), source: wgpu::ShaderSource::Wgsl(include_str!("gi.wgsl").into()) });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gi update"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
@@ -323,41 +354,179 @@ impl GiGpu {
             compilation_options: Default::default(),
             cache: None,
         });
+        let cal = Calibration {
+            texels: texels.iter().map(|t| (t.index, t.cell, t.pos, t.normal, t.ju != Vec3::ZERO)).collect(),
+            target: scene.target.clone(),
+            authored: scene.authored.clone(),
+            light_color: scene.light_color.clone(),
+            fit_cell: scene.fit_cell.clone(),
+            sky_cell: scene.sky_cell.clone(),
+            sun: scene.sun.as_ref().map(|s| (s.dir, [s.color[0] * scene.sun_k, s.color[1] * scene.sun_k, s.color[2] * scene.sun_k])),
+        };
+        drop(texels);
+        let (bg, pbg) = Self::bind_groups(device, &bgl, &pbgl, ray, &ext, &params_buf, &frame_buf, &texel_buf, &geo_buf, &list_buf, &chart_buf, [&acc_d, &acc_i, &acc_x, &acc_n], [&pub_d, &pub_i, &pub_x], [&view_d, &view_i, &view_x], &sampler);
         GiGpu {
             pipeline,
             publish,
+            bgl,
+            pbgl,
             pbg,
+            bg,
             pub_d,
             pub_i,
-            bg,
+            pub_x,
             frame_buf,
             params_buf,
+            texel_buf,
+            chart_buf,
             acc_d,
             acc_i,
+            acc_x,
             acc_n,
             tex_d,
             tex_i,
+            tex_x,
+            tex_a,
             view_d,
             view_i,
+            view_x,
+            view_a,
             sampler,
             geo_buf,
             list_buf,
+            ext,
             width,
             height,
             total,
             updates: 0,
             quality: GiQuality::REALTIME,
-            exposure: None,
+            calibration: None,
             params,
-            cal: Calibration {
-                // Floors: what the authored light levels describe best (ceilings under downward
-                // lights are dark in any lighting).
-                texels: scene.texels.iter().filter(|t| t.ju != glam::Vec3::ZERO && t.normal.y > 0.7).map(|t| (t.index, t.cell, t.normal)).collect(),
-                target: scene.target.clone(),
-                fit_cell: scene.fit_cell.clone(),
-                sky_cell: scene.sky_cell.clone(),
-                sun: scene.sun.as_ref().map(|s| (s.dir, [s.color[0] * scene.sun_k, s.color[1] * scene.sun_k, s.color[2] * scene.sun_k])),
-            },
+            cal,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_groups(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        pbgl: &wgpu::BindGroupLayout,
+        ray: &RayScene,
+        ext: &GiExternal,
+        params_buf: &wgpu::Buffer,
+        frame_buf: &wgpu::Buffer,
+        texel_buf: &wgpu::Buffer,
+        geo_buf: &wgpu::Buffer,
+        list_buf: &wgpu::Buffer,
+        chart_buf: &wgpu::Buffer,
+        [acc_d, acc_i, acc_x, acc_n]: [&wgpu::Buffer; 4],
+        [pub_d, pub_i, pub_x]: [&wgpu::Buffer; 3],
+        [view_d, view_i, view_x]: [&wgpu::TextureView; 3],
+        sampler: &wgpu::Sampler,
+    ) -> (wgpu::BindGroup, wgpu::BindGroup) {
+        let e = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gi update"),
+            layout: bgl,
+            entries: &[
+                e(0, params_buf.as_entire_binding()),
+                e(
+                    1,
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: frame_buf,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<GiFrame>() as u64),
+                    }),
+                ),
+                e(2, texel_buf.as_entire_binding()),
+                e(3, acc_d.as_entire_binding()),
+                e(4, acc_i.as_entire_binding()),
+                e(5, geo_buf.as_entire_binding()),
+                e(6, list_buf.as_entire_binding()),
+                e(7, wgpu::BindingResource::TextureView(view_d)),
+                e(8, wgpu::BindingResource::TextureView(view_i)),
+                e(9, wgpu::BindingResource::Sampler(sampler)),
+                e(10, ray.tlas.as_binding()),
+                e(11, ext.lights_buf.as_entire_binding()),
+                e(12, wgpu::BindingResource::TextureView(&ext.sky_view)),
+                e(13, wgpu::BindingResource::Sampler(&ext.sky_sampler)),
+                e(14, acc_n.as_entire_binding()),
+                e(18, acc_x.as_entire_binding()),
+                e(19, wgpu::BindingResource::TextureView(view_x)),
+            ],
+        });
+        let pbg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gi publish"),
+            layout: pbgl,
+            entries: &[
+                e(0, params_buf.as_entire_binding()),
+                e(3, acc_d.as_entire_binding()),
+                e(4, acc_i.as_entire_binding()),
+                e(5, geo_buf.as_entire_binding()),
+                e(15, chart_buf.as_entire_binding()),
+                e(16, pub_d.as_entire_binding()),
+                e(17, pub_i.as_entire_binding()),
+                e(18, acc_x.as_entire_binding()),
+                e(20, pub_x.as_entire_binding()),
+            ],
+        });
+        (bg, pbg)
+    }
+
+    /// Geometry moved: a new acceleration structure (and primitive table). Returns whether the
+    /// geometry buffer was replaced (the scene's light bind group must then be rebuilt).
+    pub fn rebind(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &GiScene, ray: &RayScene, tri_normal: &dyn Fn(u32) -> Vec3) -> bool {
+        let (geo, [_, prim_base, chart_base]) = scene.geo_words(&ray.prim_tris, tri_normal);
+        let bytes: &[u8] = bytemuck::cast_slice(&geo);
+        let replaced = bytes.len() as u64 != self.geo_buf.size();
+        if replaced {
+            self.geo_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gi geometry"),
+                contents: bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            });
+        } else {
+            queue.write_buffer(&self.geo_buf, 0, bytes);
+        }
+        self.params.offs[1] = prim_base;
+        self.params.offs[2] = chart_base;
+        queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.params));
+        (self.bg, self.pbg) = Self::bind_groups(
+            device,
+            &self.bgl,
+            &self.pbgl,
+            ray,
+            &self.ext,
+            &self.params_buf,
+            &self.frame_buf,
+            &self.texel_buf,
+            &self.geo_buf,
+            &self.list_buf,
+            &self.chart_buf,
+            [&self.acc_d, &self.acc_i, &self.acc_x, &self.acc_n],
+            [&self.pub_d, &self.pub_i, &self.pub_x],
+            [&self.view_d, &self.view_i, &self.view_x],
+            &self.sampler,
+        );
+        replaced
+    }
+
+    /// Move texels `first..first + texels.len()` (a chart whose polygon moved) and let them
+    /// follow quickly: their running averages restart at a weight of 1/3.
+    pub fn move_texels(&mut self, queue: &wgpu::Queue, first: u32, texels: &[Texel]) {
+        if texels.is_empty() || first as usize + texels.len() > self.total as usize {
+            return;
+        }
+        queue.write_buffer(&self.texel_buf, first as u64 * 64, bytemuck::cast_slice(&texel_words(texels)));
+        queue.write_buffer(&self.acc_n, first as u64 * 4, bytemuck::cast_slice(&vec![2u32; texels.len()]));
+    }
+
+    /// Ambient occlusion on or off (scene shader only).
+    pub fn set_ao(&mut self, queue: &wgpu::Queue, on: bool) {
+        let v = if on { 1.0 } else { 0.0 };
+        if self.params.post[1] != v {
+            self.params.post[1] = v;
+            queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.params));
         }
     }
 
@@ -403,62 +572,78 @@ impl GiGpu {
                 pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
             }
         }
-        {
-            for (buf, tex) in [(&self.pub_d, &self.tex_d), (&self.pub_i, &self.tex_i)] {
-                encoder.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: buf,
-                        layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.width * 8), rows_per_image: Some(self.height) },
-                    },
-                    wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                    wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
-                );
-            }
+        for (buf, tex) in [(&self.pub_d, &self.tex_d), (&self.pub_i, &self.tex_i), (&self.pub_x, &self.tex_x)] {
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo { buffer: buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.width * 8), rows_per_image: Some(self.height) } },
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+            );
         }
         self.updates += n as u64;
     }
 
-    /// Exposure: one gain on all emitters, so the lit level lands where the authored light
-    /// levels ask (log median over the floors of non-sky cells, which the sun and sky fit
-    /// separately). Reads the published lightmap back, so it includes shadows and bounce; waits
-    /// for the GPU. Takes effect on later updates (reset and accumulate again). Returns the gain.
-    pub fn calibrate(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> f32 {
-        let cal = &self.cal;
+    /// The published lightmap (direct, indirect, extra), as half floats. Waits for the GPU.
+    fn readback(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<[Vec<u16>; 3]> {
         let size = self.width as u64 * self.height as u64 * 8;
         let rb = |label| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let (rd, ri) = (rb("gi readback d"), rb("gi readback i"));
+        let bufs = [rb("gi readback d"), rb("gi readback i"), rb("gi readback x")];
         let mut enc = device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(&self.pub_d, 0, &rd, 0, size);
-        enc.copy_buffer_to_buffer(&self.pub_i, 0, &ri, 0, size);
+        for (src, dst) in [&self.pub_d, &self.pub_i, &self.pub_x].into_iter().zip(&bufs) {
+            enc.copy_buffer_to_buffer(src, 0, dst, 0, size);
+        }
         queue.submit([enc.finish()]);
-        for b in [&rd, &ri] {
+        for b in &bufs {
             b.map_async(wgpu::MapMode::Read, .., |_| {});
         }
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let read = |b: &wgpu::Buffer| -> Vec<u16> { b.get_mapped_range(..).map(|v| bytemuck::cast_slice(&v).to_vec()).unwrap_or_default() };
-        let (d, i) = (read(&rd), read(&ri));
-        rd.unmap();
-        ri.unmap();
-        if d.len() < self.width as usize * self.height as usize * 4 || i.len() < d.len() {
-            return 1.0;
+        let out = [read(&bufs[0]), read(&bufs[1]), read(&bufs[2])];
+        for b in &bufs {
+            b.unmap();
         }
+        let n = self.width as usize * self.height as usize * 4;
+        out.iter().all(|v| v.len() >= n).then_some(out)
+    }
+
+    /// Light at every calibration texel from the lightmap (linear rgb, before display exposure):
+    /// soft and hard emitters, bounce (with ambient occlusion as the scene shader applies it) and
+    /// sun; and the ambient occlusion.
+    fn measure(&self, [d, i, x]: &[Vec<u16>; 3]) -> Vec<([f32; 3], f32)> {
         let f = |h: u16| half_to_f32(h);
-        let sun = cal.sun;
+        self.cal
+            .texels
+            .iter()
+            .map(|&(index, _, _, normal, _)| {
+                let k = index as usize * 4;
+                let ao = f(x[k]).clamp(0.0, 1.0);
+                let aoi = 1.0 + AO_IND * (ao - 1.0);
+                let mut rgb: [f32; 3] = std::array::from_fn(|j| f(d[k + j]) + f(x[k + 1 + j]) + f(i[k + j]) * aoi);
+                if let Some((dir, col)) = self.cal.sun {
+                    let s = f(d[k + 3]) * normal.dot(dir).max(0.0);
+                    for j in 0..3 {
+                        rgb[j] += col[j] * s;
+                    }
+                }
+                (rgb.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }), ao)
+            })
+            .collect()
+    }
+
+    /// Step 1 of calibration: one gain on all guessed emitters, so the lit level lands where
+    /// the authored light levels ask (log median over the floors of non-sky cells), and a gentle
+    /// gain on sun and sky for sky cells. Takes effect on later updates (reset and accumulate
+    /// again). Waits for the GPU.
+    pub fn calibrate_gain(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> f32 {
+        let Some(rb) = self.readback(device, queue) else { return 1.0 };
+        let lit = self.measure(&rb);
+        let cal = &self.cal;
         let ncell = cal.target.len();
         let mut sum = vec![0f64; ncell];
         let mut cnt = vec![0u32; ncell];
-        for &(index, cell, normal) in &cal.texels {
+        for (&(_, cell, _, normal, interior), (rgb, _)) in cal.texels.iter().zip(&lit) {
             let c = cell as usize;
-            if c >= ncell {
+            if c >= ncell || !interior || normal.y <= 0.7 {
                 continue;
-            }
-            let k = index as usize * 4;
-            let mut rgb = [f(d[k]) + f(i[k]), f(d[k + 1]) + f(i[k + 1]), f(d[k + 2]) + f(i[k + 2])];
-            if let Some((dir, col)) = sun {
-                let s = f(d[k + 3]) * normal.dot(dir).max(0.0);
-                for j in 0..3 {
-                    rgb[j] += col[j] * s;
-                }
             }
             sum[c] += (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) as f64;
             cnt[c] += 1;
@@ -486,13 +671,10 @@ impl GiGpu {
             }
             logs.last().map(|l| l.0)
         };
-        if let Ok(v) = std::env::var("SL_GI_DEBUG") {
-            for c in v.split(',').filter_map(|c| c.parse::<usize>().ok()).filter(|&c| c < ncell) {
-                eprintln!("gi cell {c}: mean light {:.3} over {} texels, target {:.3}", sum[c] / cnt[c].max(1) as f64, cnt[c], cal.target[c]);
-            }
-        }
+        let sky_m = median(&|c| cal.sky_cell[c]);
+        let fit_m = median(&|c| cal.fit_cell[c]);
         // Outdoors (sky cells): the sun and sky, gently.
-        if let Some(m) = median(&|c| cal.sky_cell[c]) {
+        if let Some(m) = sky_m {
             let k = m.exp().clamp(0.5, 2.5);
             if std::env::var("SL_GI_DEBUG").is_ok() {
                 eprintln!("gi exposure: sun and sky x{k:.2} (wanted {:.2})", m.exp());
@@ -501,8 +683,11 @@ impl GiGpu {
                 self.params.sun_col[j] *= k;
             }
             self.params.misc[0] *= k;
+            if let Some((_, col)) = &mut self.cal.sun {
+                *col = col.map(|c| c * k);
+            }
         }
-        let gain = match median(&|c| cal.fit_cell[c]) {
+        let gain = match fit_m {
             Some(m) => (self.params.style[3] * m.exp()).clamp(0.25, 6.0),
             None => self.params.style[3],
         };
@@ -511,10 +696,108 @@ impl GiGpu {
         gain
     }
 
+    /// Step 2 of calibration, on a lightmap accumulated after [`GiGpu::calibrate_gain`]: cells
+    /// measured well below their authored light get the difference as ambient (in the authored
+    /// light's colour, blended across cell boundaries), then one display exposure makes the mean
+    /// light over all texels match the authored mean. Frees the calibration data.
+    pub fn calibrate_ambient(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, level: &sl_map::Level) -> GiCalibration {
+        let mut out = GiCalibration { gain: self.params.style[3], exposure: 1.0, ..Default::default() };
+        let Some(rb) = self.readback(device, queue) else { return out };
+        let lit = self.measure(&rb);
+        let cal = std::mem::replace(
+            &mut self.cal,
+            Calibration { texels: Vec::new(), target: Vec::new(), authored: Vec::new(), light_color: Vec::new(), fit_cell: Vec::new(), sky_cell: Vec::new(), sun: None },
+        );
+        let ncell = cal.target.len();
+        // Per cell: mean light (max channel) on its floors, else on everything.
+        let mut sum = vec![[0f64; 2]; ncell];
+        let mut cnt = vec![[0u32; 2]; ncell];
+        for (&(_, cell, _, normal, interior), (rgb, _)) in cal.texels.iter().zip(&lit) {
+            let c = cell as usize;
+            if c >= ncell || !interior {
+                continue;
+            }
+            let k = (normal.y > 0.7) as usize;
+            sum[c][k] += maxc(*rgb) as f64;
+            cnt[c][k] += 1;
+        }
+        let amb_k = std::env::var("SL_GI_AMB").ok().and_then(|v| v.parse().ok()).unwrap_or(AMB_SHARE);
+        let amb: Vec<[f32; 3]> = (0..ncell)
+            .map(|c| {
+                let k = if cnt[c][1] > 0 { 1 } else { 0 };
+                if cnt[c][k] == 0 {
+                    return [0.0; 3];
+                }
+                let mean = (sum[c][k] / cnt[c][k] as f64) as f32;
+                let a = (amb_k * cal.target[c] - mean).max(0.0);
+                if a <= 0.01 * cal.target[c] {
+                    return [0.0; 3];
+                }
+                out.ambient_cells += 1;
+                if std::env::var("SL_GI_DEBUG").is_ok() {
+                    eprintln!("gi ambient cell {c}: measured {mean:.3}, target {:.3}, ambient {a:.3}", cal.target[c]);
+                }
+                cal.light_color[c].map(|x| a * x)
+            })
+            .collect();
+        let tx: Vec<(u32, u32, Vec3, Vec3)> = cal.texels.iter().map(|&(i, c, p, n, _)| (i, c, p, n)).collect();
+        let words = crate::gi::ambient_texels(level, &tx, &amb, self.width, self.height);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.tex_a, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            bytemuck::cast_slice(&words),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.width * 8), rows_per_image: Some(self.height) },
+            wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+        );
+        // Exposure: authored light (with the look's key shading) against the inferred light the
+        // scene shader makes of the lightmap, including its floor at a share of the authored.
+        let samples: Vec<(f32, f32, f32)> = cal
+            .texels
+            .iter()
+            .zip(&lit)
+            .filter_map(|(&(index, cell, _, normal, _), (rgb, ao))| {
+                let c = cell as usize;
+                if c >= ncell {
+                    return None;
+                }
+                let shade = 0.78 + 0.22 * (normal.dot(KEY_DIR) * 0.5 + 0.5);
+                let authored = (cal.authored[c] * shade).max(0.06);
+                let a = &words[index as usize];
+                let amb = maxc([half_to_f32(a[0]), half_to_f32(a[1]), half_to_f32(a[2])]) * ao;
+                let floor = FLOOR * authored * (1.0 - FLOOR_AO * (1.0 - ao));
+                Some((authored, maxc(*rgb) + amb, floor))
+            })
+            .collect();
+        if !samples.is_empty() {
+            // In a roughly perceptual space (what the eye calls the image's brightness), with
+            // highlights clipped: a few hot walls next to lamps must not darken the whole level.
+            let p = |x: f32| x.clamp(0.0, 1.5).sqrt();
+            let n = samples.len() as f32;
+            let want: f32 = samples.iter().map(|s| p(s.0)).sum::<f32>() / n;
+            let mean_at = |e: f32| samples.iter().map(|s| p((s.1 * e).max(s.2).max(0.06))).sum::<f32>() / n;
+            let (mut lo, mut hi) = (0.25f32, 4.0f32);
+            for _ in 0..30 {
+                let mid = (lo * hi).sqrt();
+                if mean_at(mid) < want {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let e = (lo * hi).sqrt().clamp(0.7, 1.4);
+            out.exposure = e;
+            out.authored_mean = want;
+            out.inferred_mean = mean_at(e);
+        }
+        self.params.post[0] = out.exposure;
+        queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.params));
+        out
+    }
+
     /// Forget the accumulated light (the next updates start over).
     pub fn reset(&mut self, encoder: &mut wgpu::CommandEncoder) {
         encoder.clear_buffer(&self.acc_d, 0, None);
         encoder.clear_buffer(&self.acc_i, 0, None);
+        encoder.clear_buffer(&self.acc_x, 0, None);
         encoder.clear_buffer(&self.acc_n, 0, None);
         self.updates = 0;
     }

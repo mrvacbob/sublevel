@@ -542,7 +542,7 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
             // Floor: never much darker than the level's own light here (a room with no emitter
             // the lightmap could find still reads), made up in the authored light's colour.
             let have = max(r.direct.r, max(r.direct.g, r.direct.b)) + max(gi_ind.r, max(gi_ind.g, gi_ind.b));
-            gi_ind += lv.rgb * max(GI_FLOOR * max(authored, head) - have, 0.0);
+            gi_ind += lv.rgb * max(GI_FLOOR * r.floor_k * max(authored, head) - have, 0.0);
             if r.band_sum {
                 inf_rgb += gi_ind;
                 gi_ind = vec3<f32>(0.0);
