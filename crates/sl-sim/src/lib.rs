@@ -50,7 +50,12 @@ fn segments<'a>(l: &'a Level, c: &'a Cell) -> impl Iterator<Item = (V, V, Option
     c.edges
         .iter()
         .enumerate()
-        .map(move |(i, e)| (point(i), point(i + 1), e.neighbor))
+        .map(move |(i, e)| {
+            // A glass middle (observation window) is see-through but solid to the player;
+            // grates and other cutouts stay passable.
+            let glass = e.wall.as_ref().and_then(|w| l.materials.get(w.material as usize)).is_some_and(|m| m.kind.as_deref() == Some("glass"));
+            (point(i), point(i + 1), if glass { None } else { e.neighbor })
+        })
 }
 fn nearest(p: V, a: V, b: V) -> V {
     let e = b - a;
