@@ -18,6 +18,7 @@ fn room(verts: &[u32], material: u32) -> Cell {
         medium: None,
         platform: None,
         teleport: None,
+        trigger: None,
         tags: vec![],
     }
 }

@@ -33,7 +33,16 @@ pub struct RawSide {
     pub primary_light: i16,
     pub secondary_light: i16,
     pub transparent_light: i16,
+    /// Control panel: type index and permutation (only meaningful with `flags & SIDE_PANEL`).
+    pub panel_type: i16,
+    pub panel_perm: i16,
 }
+
+/// Side flag bits.
+pub const SIDE_PANEL: u16 = 1 << 1;
+pub const SIDE_REPAIR: u16 = 1 << 2;
+pub const SIDE_DESTRUCTIVE: u16 = 1 << 3;
+pub const SIDE_LIGHTED: u16 = 1 << 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RawPoly {
@@ -67,6 +76,8 @@ pub struct RawLight {
     pub anim: u8,
     pub period_ticks: i16,
     pub initially_active: bool,
+    /// Link tag shared with tag switches (0 = none; later record layout only).
+    pub tag: i16,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,6 +97,8 @@ pub struct RawPlat {
     pub min_height: i16,
     pub flags: u32,
     pub polygon: i16,
+    /// Link tag shared with tag switches (0 = none).
+    pub tag: i16,
     /// Preprocessed maps store the computed extents: (min floor, max floor, min ceiling, max
     /// ceiling) and the initial floor and ceiling heights.
     pub extents: Option<[i16; 4]>,
@@ -201,7 +214,9 @@ impl RawLevel {
             let primary = tex(&mut r)?;
             let secondary = tex(&mut r)?;
             let transparent = tex(&mut r)?;
-            r.skip(16 + 4)?; // exclusion zone, control panel
+            r.skip(16)?; // exclusion zone
+            let panel_type = r.i16()?;
+            let panel_perm = r.i16()?;
             let primary_xfer = r.i16()?;
             let secondary_xfer = r.i16()?;
             let transparent_xfer = r.i16()?;
@@ -222,6 +237,8 @@ impl RawLevel {
                 primary_light,
                 secondary_light,
                 transparent_light,
+                panel_type,
+                panel_perm,
             });
         }
 
@@ -297,7 +314,7 @@ impl RawLevel {
                     5 => 1,
                     _ => 0,
                 };
-                lvl.lights.push(RawLight { rest, alt, anim, period_ticks: period, initially_active: active });
+                lvl.lights.push(RawLight { rest, alt, anim, period_ticks: period, initially_active: active, tag: 0 });
             }
         } else {
             let (mut r, n) = records(&wad, b"LITE", 100, "LITE")?;
@@ -309,7 +326,9 @@ impl RawLevel {
                 r.skip(14)?; // secondary active
                 r.skip(14)?; // becoming active
                 let pi = light_spec(&mut r)?;
-                r.skip(14 + 14 + 2 + 8)?; // secondary/becoming inactive, tag, unused
+                r.skip(14 + 14)?; // secondary/becoming inactive
+                let tag = r.i16()?;
+                r.skip(8)?; // unused
                 let active = flags & 1 != 0;
                 let (cur, other) = if active { (pa, pi) } else { (pi, pa) };
                 let anim = match cur.0 {
@@ -323,6 +342,7 @@ impl RawLevel {
                     anim,
                     period_ticks: cur.1,
                     initially_active: active,
+                    tag,
                 });
             }
         }
@@ -350,8 +370,9 @@ impl RawLevel {
             let min_height = r.i16()?;
             let flags = r.u32()?;
             let polygon = r.i16()?;
-            r.skip(2 + 14)?;
-            lvl.plats.push(RawPlat { ptype, speed, max_height, min_height, flags, polygon, extents: None });
+            let tag = r.i16()?;
+            r.skip(14)?;
+            lvl.plats.push(RawPlat { ptype, speed, max_height, min_height, flags, polygon, tag, extents: None });
         }
         // Preprocessed (shipped) maps carry the 140-byte runtime records instead, with the
         // extents already worked out. They take precedence over the static ones.
@@ -364,8 +385,11 @@ impl RawLevel {
                 r.skip(2)?; // delay
                 let ext = [r.i16()?, r.i16()?, r.i16()?, r.i16()?];
                 let polygon = r.i16()?;
-                r.skip(140 - 2 - 4 - 2 - 2 - 8 - 2)?;
-                lvl.plats.push(RawPlat { ptype, speed, max_height: NONE, min_height: NONE, flags, polygon, extents: Some(ext) });
+                // Dynamic flags, heights, restart timer, endpoint owners (64), parent index.
+                r.skip(94 - 20)?;
+                let tag = r.i16()?;
+                r.skip(140 - 96)?;
+                lvl.plats.push(RawPlat { ptype, speed, max_height: NONE, min_height: NONE, flags, polygon, tag, extents: Some(ext) });
             }
         }
 

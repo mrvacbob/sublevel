@@ -1,6 +1,6 @@
 //! Fixed-step walking. Positions and velocities use map units and seconds.
 use glam::DVec2 as V;
-use sl_map::{Cell, CellId, Level, SurfaceMode, UNITS};
+use sl_map::{Cell, CellId, Level, LightAnim, Switch, SwitchKind, SurfaceMode, TriggerEffect, UNITS};
 
 const U: f64 = UNITS as f64;
 pub const DT: f64 = 1. / 120.;
@@ -13,8 +13,28 @@ const GRAVITY: f64 = 16. * U;
 const JUMP: f64 = 5.5 * U;
 /// Highest ledge a standing jump gets the feet onto: the apex plus a step.
 pub const REACH: f64 = JUMP * JUMP / (2. * GRAVITY) + STEP;
+/// How platforms are operated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rules {
+    /// Every platform also works by stepping on or approaching it, whatever its `auto` flag;
+    /// switches, triggers and channels work on top. `once` is ignored, and a platform that
+    /// blocks the player lets go after the usual short hold. The viewer never gets less
+    /// explorable than without switches.
+    #[default]
+    Explore,
+    /// Platforms obey their flags: those that are not `auto` need a switch, trigger or channel.
+    Strict,
+}
+
 /// Seconds a door stays open after the player leaves, and a lift waits at its far end.
 const HOLD: f64 = 1.5;
+/// Seconds a platform started by a switch, trigger or chain stays out before it returns.
+const HOLD_SWITCH: f64 = 20.0;
+/// How far from a wall panel "use" works, and how close touching it counts (plus the radius).
+pub const USE_REACH: f64 = 1.1 * U;
+const TOUCH: f64 = 0.12 * U;
+/// Half-angle of the cone in front of the player within which a panel can be used.
+const FACING_COS: f64 = 0.5;
 
 fn roof(c: &Cell) -> f64 {
     if c.ceiling.mode == SurfaceMode::Sky {
@@ -30,7 +50,12 @@ fn segments<'a>(l: &'a Level, c: &'a Cell) -> impl Iterator<Item = (V, V, Option
     c.edges
         .iter()
         .enumerate()
-        .map(move |(i, e)| (point(i), point(i + 1), e.neighbor))
+        .map(move |(i, e)| {
+            // A glass middle (observation window) is see-through but solid to the player;
+            // grates and other cutouts stay passable.
+            let glass = e.wall.as_ref().and_then(|w| l.materials.get(w.material as usize)).is_some_and(|m| m.kind.as_deref() == Some("glass"));
+            (point(i), point(i + 1), if glass { None } else { e.neighbor })
+        })
 }
 fn nearest(p: V, a: V, b: V) -> V {
     let e = b - a;
@@ -47,6 +72,33 @@ struct Motor {
     dir: f64,
     hold: f64,
     touched: bool,
+    /// Has been started at least once (for `once` platforms).
+    used: bool,
+    door: bool,
+}
+
+/// A wall panel: the cell and edge it is on, with the edge's end points.
+struct Site {
+    cell: CellId,
+    a: V,
+    b: V,
+    switch: Switch,
+    touching: bool,
+}
+
+/// One tick of player input.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Input {
+    /// Desired movement in map XY, length 0..=1.
+    pub direction: V,
+    /// Level input: a jump needs a fresh press (false then true), holding does not repeat.
+    pub jump: bool,
+    pub run: bool,
+    /// The "use" key is down. Acts on the press, not while held.
+    pub use_key: bool,
+    /// Where the player looks, radians (0 = +X, toward +Y), for aiming "use" at a panel. `None`
+    /// means unknown: any panel within reach counts.
+    pub yaw: Option<f64>,
 }
 
 pub struct Walker {
@@ -58,6 +110,20 @@ pub struct Walker {
     grounded: bool,
     eye_offset: f64,
     motors: Vec<Motor>,
+    /// Motor index by cell.
+    motor_of: Vec<Option<usize>>,
+    sites: Vec<Site>,
+    /// Sites by cell.
+    sites_in: Vec<Vec<usize>>,
+    /// Per light: whether it is on, and its other look (intensity, animation) to swap to.
+    light_on: Vec<bool>,
+    light_alt: Vec<(f32, Option<LightAnim>)>,
+    pub rules: Rules,
+    jump_held: bool,
+    use_held: bool,
+    last_cell: CellId,
+    /// Lights to switch on at the next tick (platforms that drive a light).
+    pending_lights: Vec<usize>,
     /// Seconds spent grounded inside a teleport cell, and whether the next one may trigger.
     tele_time: f64,
     tele_armed: bool,
@@ -74,7 +140,7 @@ pub fn cell_centroid(l: &Level, c: &Cell) -> V {
 
 impl Walker {
     pub fn new(l: &Level, cell: CellId, eye: [f64; 3]) -> Self {
-        let motors = l
+        let motors: Vec<Motor> = l
             .cells
             .iter()
             .enumerate()
@@ -92,9 +158,28 @@ impl Walker {
                     dir: -1.,
                     hold: 0.,
                     touched: false,
+                    used: false,
+                    door: p.is_door,
                 })
             })
             .collect();
+        let mut motor_of = vec![None; l.cells.len()];
+        for (i, m) in motors.iter().enumerate() {
+            motor_of[m.id as usize] = Some(i);
+        }
+        let mut sites = Vec::new();
+        let mut sites_in = vec![Vec::new(); l.cells.len()];
+        for (ci, c) in l.cells.iter().enumerate() {
+            let n = c.verts.len();
+            for (i, e) in c.edges.iter().enumerate() {
+                let Some(switch) = e.switch else { continue };
+                let (Some(&a), Some(&b)) = (l.vertices.get(c.verts[i] as usize), l.vertices.get(c.verts[(i + 1) % n] as usize)) else {
+                    continue;
+                };
+                sites_in[ci].push(sites.len());
+                sites.push(Site { cell: ci as CellId, a: V::from_array(a.map(f64::from)), b: V::from_array(b.map(f64::from)), switch, touching: false });
+            }
+        }
         let mut w = Self {
             cell,
             xy: V::ZERO,
@@ -104,10 +189,26 @@ impl Walker {
             grounded: false,
             eye_offset: 0.,
             motors,
+            motor_of,
+            sites,
+            sites_in,
+            light_on: l.lights.iter().map(|x| !x.starts_off).collect(),
+            light_alt: l.lights.iter().map(|x| (x.flip_to.unwrap_or(0.), None)).collect(),
+            rules: Rules::Explore,
+            jump_held: false,
+            use_held: false,
+            last_cell: cell,
+            pending_lights: Vec::new(),
             tele_time: 0.,
             tele_armed: true,
         };
         w.place(l, cell, eye);
+        // Platforms that run by themselves start at once.
+        for i in 0..w.motors.len() {
+            if l.cells[w.motors[i].id as usize].platform.as_ref().is_some_and(|p| p.start_active) {
+                w.start(l, i, HOLD);
+            }
+        }
         w
     }
     pub fn place(&mut self, l: &Level, cell: CellId, eye: [f64; 3]) {
@@ -127,30 +228,224 @@ impl Walker {
         [self.xy.x, self.xy.y, self.feet + EYE + self.eye_offset]
     }
 
+    /// Whether the platform in motor `i` is out of its rest state or about to leave it.
+    fn away(&self, i: usize) -> bool {
+        let m = &self.motors[i];
+        // A door is out (open) exactly while it is held; its rest end may be either position.
+        if m.door { m.hold > 0. } else { m.phase > 0. || m.hold > 0. || m.dir > 0. }
+    }
+
+    /// Whether the platform in `cell` is out at the moment: a door held open, a lift raised or
+    /// on its way.
+    pub fn platform_out(&self, cell: CellId) -> bool {
+        self.motor_of.get(cell as usize).copied().flatten().is_some_and(|i| self.away(i))
+    }
+
+    /// Start the platform of motor `i`, and, if it chains, those next to it. A door stays open
+    /// for `hold` seconds, a lift waits that long at its far end.
+    fn start(&mut self, l: &Level, i: usize, hold: f64) {
+        let mut stack = vec![i];
+        let mut seen = vec![];
+        while let Some(i) = stack.pop() {
+            if seen.contains(&i) {
+                continue;
+            }
+            seen.push(i);
+            let id = self.motors[i].id;
+            let Some(p) = l.cells[id as usize].platform.as_ref() else { continue };
+            let m = &mut self.motors[i];
+            let once = p.once && self.rules == Rules::Strict;
+            if once && m.used {
+                continue;
+            }
+            let idle = m.phase == 0. && m.hold <= 0.;
+            m.used = true;
+            // Explore: a lift started from afar returns at once, so it never strands anyone.
+            let hold = if self.rules == Rules::Explore && !p.is_door { hold.min(HOLD) } else { hold };
+            // A platform that works once goes out and stays there.
+            m.hold = if once { f64::INFINITY } else { m.hold.max(hold) };
+            if !p.is_door {
+                m.dir = 1.;
+            }
+            if p.drives_light {
+                let c = &l.cells[id as usize];
+                self.pending_lights.extend(c.floor.light.into_iter().chain(c.ceiling.light).map(|x| x as usize));
+            }
+            if p.chain && idle {
+                let c = &l.cells[id as usize];
+                stack.extend(c.edges.iter().filter_map(|e| e.neighbor).filter_map(|n| self.motor_of[n as usize]));
+            }
+        }
+    }
+
+    /// Stop the platform of motor `i`: a door closes, a lift goes back to rest.
+    fn stop(&mut self, i: usize) {
+        let m = &mut self.motors[i];
+        m.hold = 0.;
+        m.dir = -1.;
+    }
+
+    fn toggle(&mut self, l: &Level, i: usize) {
+        // Explore: brushing a panel never sends away a platform the player may be riding.
+        if self.away(i) && self.rules == Rules::Strict {
+            self.stop(i)
+        } else if !self.away(i) {
+            self.start(l, i, HOLD_SWITCH)
+        }
+    }
+
+    /// Put light `id` into the on or off state. Returns whether it changed.
+    fn set_light(&mut self, l: &mut Level, id: usize, on: bool) -> bool {
+        let (Some(state), Some(light)) = (self.light_on.get_mut(id), l.lights.get_mut(id)) else { return false };
+        if *state == on {
+            return false;
+        }
+        *state = on;
+        let alt = &mut self.light_alt[id];
+        std::mem::swap(&mut light.intensity, &mut alt.0);
+        std::mem::swap(&mut light.anim, &mut alt.1);
+        true
+    }
+
+    /// Whether light `id` is on.
+    pub fn light_is_on(&self, id: usize) -> bool {
+        self.light_on.get(id).copied().unwrap_or(false)
+    }
+
+    /// Operate a panel. Returns whether the level changed in a way the renderer must pick up.
+    fn press(&mut self, l: &mut Level, switch: Switch) -> bool {
+        match switch.kind {
+            SwitchKind::Platform => {
+                if let Some(i) = self.motor_of.get(switch.target as usize).copied().flatten() {
+                    self.toggle(l, i);
+                }
+                false
+            }
+            SwitchKind::Light => {
+                let on = !self.light_is_on(switch.target as usize);
+                self.set_light(l, switch.target as usize, on)
+            }
+            SwitchKind::Channel => {
+                let chan = switch.target;
+                let on: Vec<usize> = (0..self.motors.len())
+                    .filter(|&i| l.cells[self.motors[i].id as usize].platform.as_ref().is_some_and(|p| p.channel == chan))
+                    .collect();
+                if on.iter().any(|&i| self.away(i)) {
+                    if self.rules == Rules::Strict {
+                        on.iter().for_each(|&i| self.stop(i));
+                    }
+                } else {
+                    on.iter().for_each(|&i| self.start(l, i, HOLD_SWITCH));
+                }
+                let mut changed = false;
+                for id in 0..l.lights.len() {
+                    if l.lights[id].channel == chan {
+                        let want = !self.light_is_on(id);
+                        changed |= self.set_light(l, id, want);
+                    }
+                }
+                changed
+            }
+            SwitchKind::Terminal | SwitchKind::Recharger | SwitchKind::Other => false,
+        }
+    }
+
+    fn fire_trigger(&mut self, l: &mut Level, cell: CellId) -> bool {
+        let Some(t) = l.cells[cell as usize].trigger else { return false };
+        match t.effect {
+            TriggerEffect::PlatformOn | TriggerEffect::PlatformOff => {
+                if let Some(i) = self.motor_of.get(t.target as usize).copied().flatten() {
+                    if t.effect == TriggerEffect::PlatformOn { self.start(l, i, HOLD_SWITCH) } else if self.rules == Rules::Strict { self.stop(i) }
+                }
+                false
+            }
+            TriggerEffect::LightOn | TriggerEffect::LightOff => self.set_light(l, t.target as usize, t.effect == TriggerEffect::LightOn),
+        }
+    }
+
+    /// Panels the player could reach: those on this cell and on its portal neighbours.
+    fn nearby_sites(&self, l: &Level) -> Vec<usize> {
+        let mut out = self.sites_in[self.cell as usize].clone();
+        for nb in l.cells[self.cell as usize].edges.iter().filter_map(|e| e.neighbor) {
+            out.extend(&self.sites_in[nb as usize]);
+        }
+        out
+    }
+
+    /// Press the panel in front of the player, if any. Returns whether anything was pressed.
+    pub fn use_panel(&mut self, l: &mut Level, yaw: Option<f64>) -> (bool, bool) {
+        let facing = yaw.map(|y| V::new(y.cos(), y.sin()));
+        // The panel nearest the crosshair wins (nearest by distance when the view is unknown).
+        let best = self
+            .nearby_sites(l)
+            .into_iter()
+            .filter_map(|i| {
+                let st = &self.sites[i];
+                let q = nearest(self.xy, st.a, st.b);
+                let d = q.distance(self.xy);
+                let dot = facing.map_or(1., |f| if d < 0.05 * U { 1. } else { (q - self.xy).normalize_or_zero().dot(f) });
+                (d <= USE_REACH && dot >= FACING_COS).then_some((if facing.is_some() { -dot } else { d }, i))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        match best {
+            Some((_, i)) => {
+                let sw = self.sites[i].switch;
+                (true, self.press(l, sw))
+            }
+            None => (false, false),
+        }
+    }
+
+    /// Walking up to a panel presses it, once per approach.
+    fn touch_panels(&mut self, l: &mut Level) -> bool {
+        let mut changed = false;
+        let near = self.nearby_sites(l);
+        for i in 0..self.sites.len() {
+            let st = &self.sites[i];
+            let touching = st.cell == self.cell && nearest(self.xy, st.a, st.b).distance(self.xy) < R + TOUCH;
+            let rising = touching && !st.touching;
+            let kind = st.switch.kind;
+            self.sites[i].touching = touching;
+            if rising && near.contains(&i) && matches!(kind, SwitchKind::Platform | SwitchKind::Light | SwitchKind::Channel) {
+                let sw = self.sites[i].switch;
+                changed |= self.press(l, sw);
+            }
+        }
+        changed
+    }
+
     // Write live heights directly to the instance used for visibility and drawing.
     // Doors open while the player is near and close HOLD seconds after. Lifts run to their
     // other end when stepped on or walked into, wait HOLD seconds, and return.
     fn animate(&mut self, l: &mut Level) -> bool {
         let mut dirty = false;
+        let strict = self.rules == Rules::Strict;
         for m in &mut self.motors {
             let c = &l.cells[m.id as usize];
             let p = c.platform.as_ref().unwrap();
             // Only within the platform's height span, so stacked rooms don't trigger it.
             let span = m.rest[0].min(m.target[0]) as f64 - U..=m.rest[1].max(m.target[1]) as f64;
+            let auto = p.auto || !strict;
+            let once = p.once && strict;
             let near = |reach: f64| {
                 (span.contains(&self.feet) || span.contains(&(self.feet + HEIGHT)))
                     && (self.cell == m.id
                         || segments(l, c).any(|(a, b, _)| nearest(self.xy, a, b).distance(self.xy) < reach))
             };
             if p.is_door {
-                m.hold = if near(1.5 * U) { HOLD } else { m.hold - DT };
+                m.hold = if auto && !(once && m.used) && near(1.5 * U) {
+                    m.used = true;
+                    if once { f64::INFINITY } else { m.hold.max(HOLD) }
+                } else {
+                    m.hold - DT
+                };
                 // Some maps encode the closed position as the extended endpoint.
                 let reversed = m.target[1] - m.target[0] < m.rest[1] - m.rest[0];
                 m.dir = if (m.hold > 0.) != reversed { 1. } else { -1. };
             } else {
-                let touch = near(R + 0.1 * U);
-                if touch && !m.touched {
-                    (m.dir, m.hold) = (1., HOLD);
+                let touch = auto && near(R + 0.1 * U);
+                if touch && !m.touched && !(once && m.used) {
+                    (m.dir, m.hold, m.used) = (1., if once { f64::INFINITY } else { m.hold.max(HOLD) }, true);
                 }
                 m.touched = touch;
                 if m.phase == 1. {
@@ -160,6 +455,11 @@ impl Walker {
                     }
                 }
             }
+            // Explore: a platform that is in the player's way (a lift raised to the ceiling,
+            // started by a trigger) goes back after the short hold, not the long one.
+            if !strict && m.hold > HOLD && !p.is_door && (c.ceil_h - c.floor_h) as f64 <= HEIGHT && near(1.5 * U) {
+                m.hold = HOLD;
+            }
             let speed = if p.speed > 0 { p.speed as f64 } else { U };
             let phase = (m.phase + m.dir * speed * DT / m.travel).clamp(0., 1.);
             if phase == m.phase {
@@ -168,7 +468,12 @@ impl Walker {
             let at = |i: usize| (m.rest[i] as f64 + phase * (m.target[i] - m.rest[i]) as f64).round() as i32;
             let (floor, ceil) = (at(0), at(1));
             // Never squeeze the player: wait instead.
-            if self.cell == m.id && c.ceiling.mode != SurfaceMode::Sky && ((ceil - floor) as f64) < HEIGHT {
+            // (Opening up around a player who is stuck in a closed platform is fine.)
+            if self.cell == m.id
+                && c.ceiling.mode != SurfaceMode::Sky
+                && ((ceil - floor) as f64) < HEIGHT
+                && (ceil - floor) < c.ceil_h - c.floor_h
+            {
                 continue;
             }
             m.phase = phase;
@@ -274,9 +579,27 @@ impl Walker {
         }
     }
 
-    /// One tick. Direction is in map XY. Returns whether geometry changed.
+    /// One tick without panels: direction is in map XY. Returns whether geometry or lights
+    /// changed.
     pub fn tick(&mut self, l: &mut Level, direction: V, jump: bool, run: bool) -> bool {
-        let dirty = self.animate(l);
+        self.tick_input(l, &Input { direction, jump, run, use_key: false, yaw: None })
+    }
+
+    /// One tick. Returns whether geometry or lights changed (the renderer must pick it up).
+    pub fn tick_input(&mut self, l: &mut Level, input: &Input) -> bool {
+        let (direction, run) = (input.direction, input.run);
+        // A jump needs a fresh press.
+        let jump = input.jump && !self.jump_held;
+        self.jump_held = input.jump;
+        let mut dirty = false;
+        for id in std::mem::take(&mut self.pending_lights) {
+            dirty |= self.set_light(l, id, true);
+        }
+        if input.use_key && !self.use_held {
+            dirty |= self.use_panel(l, input.yaw).1;
+        }
+        self.use_held = input.use_key;
+        dirty |= self.animate(l);
         let c = &l.cells[self.cell as usize];
         let wet = c
             .medium
@@ -318,7 +641,7 @@ impl Walker {
                 self.tele_armed = true;
                 self.tele_time = 0.;
             }
-            // Never into a cell too low to stand in (a closed door opens once the player is in it).
+            // Never into a plain cell too low to stand in.
             Some(dest)
                 if self.tele_armed
                     && self.grounded
@@ -329,6 +652,12 @@ impl Walker {
                     let d = &l.cells[dest as usize];
                     let at = cell_centroid(l, d);
                     let floor = d.floor_h as f64;
+                    // A shut door or lift at the destination opens around the arriving player.
+                    if let Some(i) = self.motor_of[dest as usize]
+                        && roof(d) - floor < HEIGHT
+                    {
+                        self.start(l, i, HOLD_SWITCH);
+                    }
                     self.place(l, dest, [at.x, at.y, floor + EYE]);
                     self.tele_armed = false;
                     self.tele_time = 0.;
@@ -340,6 +669,12 @@ impl Walker {
                 }
             }
         }
+        // Entering a trigger cell fires it; standing in it does not.
+        if self.cell != self.last_cell {
+            self.last_cell = self.cell;
+            dirty |= self.fire_trigger(l, self.cell);
+        }
+        dirty |= self.touch_panels(l);
         dirty
     }
 }
@@ -380,6 +715,12 @@ mod tests {
             ceil_to: None,
             speed: 1024,
             is_door: false,
+            auto: true,
+            start_active: false,
+            channel: 0,
+            chain: false,
+            once: false,
+            drives_light: false,
         });
         let mut w = Walker::new(&l, id, [1536., 5300., EYE]);
         for _ in 0..90 {
@@ -395,6 +736,121 @@ mod tests {
             w.tick(&mut l, V::ZERO, false, false);
         }
         assert_eq!(l.cells[id as usize].floor_h, 0);
+    }
+
+    /// A lift in the spawn cell that only a switch (on the neighbouring cell's wall) or a
+    /// trigger cell may start.
+    fn manual_lift(l: &mut Level) -> CellId {
+        let id = l.spawns[0].cell;
+        l.cells[id as usize].platform = Some(sl_map::Platform {
+            floor_to: Some(512),
+            ceil_to: None,
+            speed: 1024,
+            is_door: false,
+            auto: false,
+            start_active: false,
+            channel: 0,
+            chain: false,
+            once: false,
+            drives_light: false,
+        });
+        id
+    }
+
+    #[test]
+    fn manual_platform_ignores_stepping_and_obeys_switch_and_trigger() {
+        let mut l = hangar();
+        let id = manual_lift(&mut l);
+        let mut w = Walker::new(&l, id, [1536., 5300., EYE]);
+        w.rules = Rules::Strict;
+        for _ in 0..120 {
+            w.tick(&mut l, V::ZERO, false, false);
+        }
+        assert_eq!(l.cells[id as usize].floor_h, 0, "standing on it does nothing");
+        // A panel on one of its own walls: pressing "use" facing it starts the lift.
+        let c = &mut l.cells[id as usize];
+        let n = c.edges.len();
+        let e = (0..n).find(|&i| c.edges[i].neighbor.is_none()).unwrap();
+        c.edges[e].switch = Some(Switch { kind: SwitchKind::Platform, target: id });
+        let (a, b) = {
+            let c = &l.cells[id as usize];
+            let p = |i: usize| V::from_array(l.vertices[c.verts[i % n] as usize].map(f64::from));
+            (p(e), p(e + 1))
+        };
+        let mid = (a + b) / 2.;
+        let mut w = Walker::new(&l, id, [mid.x, mid.y, EYE]);
+        w.rules = Rules::Strict;
+        // Step in from the wall a little so the walker is inside the cell, then face it.
+        let inward = -(b - a).perp().normalize();
+        let at = mid + inward * 0.5 * U;
+        w.place(&l, id, [at.x, at.y, EYE]);
+        let toward = mid - at;
+        let input = Input { use_key: true, yaw: Some(toward.y.atan2(toward.x)), ..Default::default() };
+        w.tick_input(&mut l, &input);
+        for _ in 0..120 {
+            w.tick(&mut l, V::ZERO, false, false);
+        }
+        assert!(l.cells[id as usize].floor_h > 0, "the switch started the lift");
+        // Trigger: entering another cell with a platform_on trigger starts it too.
+        let mut l = hangar();
+        let id = manual_lift(&mut l);
+        let from = (0..l.cells.len() as CellId).find(|&c| c != id && l.cells[c as usize].edges.iter().any(|e| e.neighbor == Some(id))).unwrap();
+        l.cells[from as usize].trigger = Some(sl_map::Trigger { effect: TriggerEffect::PlatformOn, target: id });
+        let at = cell_centroid(&l, &l.cells[from as usize]);
+        let mut w = Walker::new(&l, id, [at.x, at.y, EYE]);
+        w.rules = Rules::Strict;
+        // Moving into the trigger cell (here by placement) fires it once.
+        w.place(&l, from, [at.x, at.y, l.cells[from as usize].floor_h as f64 + EYE]);
+        for _ in 0..120 {
+            w.tick(&mut l, V::ZERO, false, false);
+        }
+        assert!(l.cells[id as usize].floor_h > 0, "the trigger started the lift");
+    }
+
+    #[test]
+    fn jump_needs_a_fresh_press() {
+        let mut l = hangar();
+        let id = l.spawns[0].cell;
+        let mut w = Walker::new(&l, id, [1536., 5300., EYE]);
+        let held = Input { jump: true, ..Default::default() };
+        let mut jumps = 0;
+        let mut was = true;
+        for _ in 0..360 {
+            w.tick_input(&mut l, &held);
+            let g = w.grounded();
+            jumps += (was && !g) as usize;
+            was = g;
+        }
+        assert_eq!(jumps, 1, "holding the key jumps once");
+    }
+
+    #[test]
+    fn teleporting_into_a_shut_door_opens_it_around_the_player() {
+        let mut l = hangar();
+        let id = l.spawns[0].cell;
+        let dest = 54;
+        // Make the destination a door at rest shut: ceiling down on the floor.
+        l.cells[dest as usize].ceil_h = l.cells[dest as usize].floor_h + 100;
+        l.cells[dest as usize].platform = Some(sl_map::Platform {
+            floor_to: None,
+            ceil_to: Some(l.cells[dest as usize].floor_h + 2048),
+            speed: 2048,
+            is_door: true,
+            auto: false,
+            start_active: false,
+            channel: 0,
+            chain: false,
+            once: false,
+            drives_light: false,
+        });
+        l.cells[id as usize].teleport = Some(dest);
+        let mut w = Walker::new(&l, id, [1536., 5300., EYE]);
+        for _ in 0..240 {
+            w.tick(&mut l, V::ZERO, false, false);
+        }
+        assert_eq!(w.cell, dest);
+        let d = &l.cells[dest as usize];
+        assert!((d.ceil_h - d.floor_h) as f64 >= HEIGHT, "the door opened: {}", d.ceil_h - d.floor_h);
     }
 
     #[test]

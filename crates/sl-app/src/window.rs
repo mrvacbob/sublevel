@@ -188,7 +188,16 @@ impl App {
             self.accumulator = (self.accumulator + dt).min(0.25);
             let mut dirty = false;
             while self.accumulator >= sl_sim::DT {
-                dirty |= self.walker.tick(&mut self.level, direction, std::mem::take(&mut self.jump), fast > 1.0);
+                // A tap latches until a tick sees it; holding Space does not repeat (the sim
+                // wants a fresh press). E uses a wall panel; walking up to one also works.
+                let input = sl_sim::Input {
+                    direction,
+                    jump: std::mem::take(&mut self.jump) || k(KeyCode::Space),
+                    run: fast > 1.0,
+                    use_key: k(KeyCode::KeyE),
+                    yaw: Some(self.pose.yaw as f64),
+                };
+                dirty |= self.walker.tick_input(&mut self.level, &input);
                 self.accumulator -= sl_sim::DT;
             }
             self.pose.cell = self.walker.cell;
@@ -309,6 +318,13 @@ impl App {
                         }
                     }
                     KeyCode::Space if self.walking => self.jump = true,
+                    // R: platforms obey their flags (strict) or also open on approach (explore).
+                    KeyCode::KeyR => {
+                        self.walker.rules = match self.walker.rules {
+                            sl_sim::Rules::Explore => sl_sim::Rules::Strict,
+                            sl_sim::Rules::Strict => sl_sim::Rules::Explore,
+                        };
+                    }
                     KeyCode::KeyF => {
                         self.walking = !self.walking;
                         self.jump = false;
