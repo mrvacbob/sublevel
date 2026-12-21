@@ -18737,5 +18737,41 @@
       ],
       "yaw": -1.5707964
     }
+  ],
+  "fixtures": [
+    {
+      "cell": 17,
+      "pos": [
+        18432,
+        3123,
+        3993
+      ],
+      "kind": "ceiling_lamp",
+      "color": [
+        1.0,
+        0.82,
+        0.55
+      ],
+      "intensity": 1.2,
+      "radius": 0.12,
+      "light": 3
+    },
+    {
+      "cell": 45,
+      "pos": [
+        18432,
+        4506,
+        3993
+      ],
+      "kind": "ceiling_lamp",
+      "color": [
+        1.0,
+        0.82,
+        0.55
+      ],
+      "intensity": 1.2,
+      "radius": 0.12,
+      "light": 3
+    }
   ]
 }

@@ -420,6 +420,14 @@ pub fn build() -> Level {
         b.set_light(id, l);
     }
 
+    // The dais lamp has no emissive surface of its own: two warm lamps hang from the bridge's
+    // underside (ceiling 4.6, dais floor 0.5) and carry the dais pool's light.
+    for (r, y) in [(1, 3.05), (3, 4.4)] {
+        let id = nv(10, r).expect("under the bridge");
+        let room = (b.cell_ref(id).ceil_h - b.cell_ref(id).floor_h) as f64 / 1024.0;
+        b.fixture("ceiling_lamp", id, 18.0, y, room - 0.2, [1.0, 0.82, 0.55], 1.2, 0.12);
+    }
+
     let spawn_cell = nave[4][0].expect("west bay");
     b.spawn("player", spawn_cell, 1.5, 5.0, 0.0, 0.0);
     b.spawn("player", gantry[1][2].expect("gantry"), 9.5, 12.9, 0.0, -std::f32::consts::FRAC_PI_2);

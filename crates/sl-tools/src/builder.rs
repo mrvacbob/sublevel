@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use sl_map::{
-    Cell, CellId, Edge, FORMAT_VERSION, Level, Light, LightAnim, LightId, Material, MaterialId,
+    Cell, CellId, Edge, FORMAT_VERSION, Fixture, Level, Light, LightAnim, LightId, Material, MaterialId,
     Spawn, Surface, SurfaceMode, UNITS, VertexId,
 };
 
@@ -65,6 +65,7 @@ pub struct LevelBuilder {
     lights: Vec<Light>,
     light_lookup: HashMap<(i32, [i32; 3]), LightId>,
     spawns: Vec<Spawn>,
+    fixtures: Vec<Fixture>,
 }
 
 /// Which wall of a cell (by direction of travel of its counter-clockwise edges). For an
@@ -99,6 +100,7 @@ impl LevelBuilder {
             lights: vec![],
             light_lookup: HashMap::new(),
             spawns: vec![],
+            fixtures: vec![],
         }
     }
 
@@ -390,6 +392,15 @@ impl LevelBuilder {
         self.spawns.push(Spawn { kind: kind.to_string(), cell, pos: [u(x), u(y), u(h)], yaw });
     }
 
+    /// A point-light fixture at world `(x, y)`, `h` world units above the cell's floor. It animates
+    /// with the light of the cell's ceiling (hanging kinds) or floor, as assigned at this point.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fixture(&mut self, kind: &str, cell: CellId, x: f64, y: f64, h: f64, color: [f32; 3], intensity: f32, radius: f32) {
+        let c = &self.cells[cell as usize];
+        let light = if kind == "ceiling_lamp" { c.ceiling.light } else { c.floor.light };
+        self.fixtures.push(Fixture { cell, pos: [u(x), u(y), u(h)], kind: kind.to_string(), color, intensity, radius, light });
+    }
+
     pub fn finish(self) -> Level {
         Level {
             version: FORMAT_VERSION,
@@ -400,6 +411,7 @@ impl LevelBuilder {
             lights: self.lights,
             media: vec![],
             spawns: self.spawns,
+            fixtures: self.fixtures,
             ..Default::default()
         }
     }

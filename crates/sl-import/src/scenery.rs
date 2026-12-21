@@ -33,6 +33,9 @@ const M2_TABLE: [(u8, u8); 61] = [
 const M1_COLLECTION: u8 = 23;
 const M1_TYPES: usize = 14;
 
+/// Largest sprite side accepted, in pixels.
+const MAX_SPRITE_DIM: usize = 1024;
+
 /// What a lamp-like sprite looks like.
 #[derive(Debug, Clone)]
 pub struct Lamp {
@@ -85,7 +88,9 @@ impl SceneryType {
         Some(if hanging {
             "ceiling_lamp"
         } else if flame {
-            if self.extent[3] - self.extent[2] > 600.0 { "torch" } else { "brazier" }
+            let (wide, tall) = (self.extent[1] - self.extent[0], self.extent[3] - self.extent[2]);
+            // Tall and narrow (world units) is a torch; a wide fire is a brazier or campfire.
+            if tall > 0.6 && tall > 1.5 * wide { "torch" } else { "brazier" }
         } else if lampish && !name.contains("sun") {
             "floor_lamp"
         } else {
@@ -157,6 +162,10 @@ fn decode(shapes: &crate::shapes::ShapesFile, c: usize, s: usize) -> Decoded {
     }
     let table = &coll.colors[..coll.color_count];
     let (w, h) = (bm.width, bm.height);
+    // Scenery sprites are small; refuse huge ones rather than hold (and blob-search) them.
+    if w > MAX_SPRITE_DIM || h > MAX_SPRITE_DIM {
+        return (None, [0.0; 4], name, None);
+    }
     let mut rgba = vec![0u8; w * h * 4];
     for y in 0..h {
         for x in 0..w {
@@ -282,11 +291,10 @@ pub(crate) fn find_lamp(w: usize, h: usize, rgba: &[u8], extent: [f32; 4], name:
     if keep.is_empty() || keep.len() * 10 > n_opaque * 6 {
         return lampish_name.then(|| name_only_lamp(w, h, rgba, extent, &opaque));
     }
-    let (mut sx, mut sy, mut x0, mut x1, mut y0, mut y1) = (0.0f32, 0.0f32, w, 0usize, h, 0usize);
+    let (mut sy, mut x0, mut x1, mut y0, mut y1) = (0.0f32, w, 0usize, h, 0usize);
     let mut lin = [0f32; 3];
     for &i in &keep {
         let (x, y) = (i % w, i / w);
-        sx += x as f32 + 0.5;
         sy += y as f32 + 0.5;
         x0 = x0.min(x);
         x1 = x1.max(x);

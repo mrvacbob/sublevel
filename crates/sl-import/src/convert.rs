@@ -1188,7 +1188,10 @@ fn place_scenery(cx: &mut Ctx, level: &mut Level, polys: &[Poly]) {
             let lamp = ty.lamp.as_ref().expect("kind implies lamp");
             let [_, _, bottom, top] = ty.extent;
             let lit = z as f32 + (top - lamp.y_frac * (top - bottom)) * 1024.0;
-            let h = (lit.round() as i64).clamp(1, (height - 1).max(1)) as i32;
+            // Keep the light point inside the room, at least its own radius off floor and ceiling.
+            let room = height.max(0);
+            let margin = ((lamp.radius * 1024.0) as i64).max(16).min(room / 2);
+            let h = (lit.round() as i64).clamp(margin, room - margin) as i32;
             let light = if hanging { c.ceiling.light } else { c.floor.light };
             level.fixtures.push(Fixture {
                 cell: cell as u32,

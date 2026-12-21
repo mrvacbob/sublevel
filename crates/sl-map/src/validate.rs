@@ -98,7 +98,7 @@ impl Level {
             if c.verts.len() == c.edges.len() && !cell_contains(self, c, [s.pos[0], s.pos[1]]) {
                 push(Error, Some(s.cell), format!("spawn {i} lies outside its cell"))
             }
-            if s.pos[2] < 0 || c.floor_h + s.pos[2] >= c.ceil_h {
+            if s.pos[2] < 0 || c.floor_h as i64 + s.pos[2] as i64 >= c.ceil_h as i64 {
                 push(Warning, Some(s.cell), format!("spawn {i}: height {} is outside the cell's headroom", s.pos[2]))
             }
         }
@@ -117,7 +117,7 @@ impl Level {
             if c.verts.len() == c.edges.len() && !cell_contains(self, c, [f.pos[0], f.pos[1]]) {
                 push(Warning, Some(f.cell), format!("fixture {i} lies outside its cell"))
             }
-            if f.pos[2] < 0 || c.floor_h + f.pos[2] > c.ceil_h {
+            if f.pos[2] < 0 || c.floor_h as i64 + f.pos[2] as i64 > c.ceil_h as i64 {
                 push(Warning, Some(f.cell), format!("fixture {i}: height {} is outside the cell's floor-to-ceiling range", f.pos[2]))
             }
         }
