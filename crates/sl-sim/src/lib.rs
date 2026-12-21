@@ -51,10 +51,8 @@ fn segments<'a>(l: &'a Level, c: &'a Cell) -> impl Iterator<Item = (V, V, Option
         .iter()
         .enumerate()
         .map(move |(i, e)| {
-            // A glass middle (observation window) is see-through but solid to the player;
-            // grates and other cutouts stay passable.
-            let glass = e.wall.as_ref().and_then(|w| l.materials.get(w.material as usize)).is_some_and(|m| m.kind.as_deref() == Some("glass"));
-            (point(i), point(i + 1), if glass { None } else { e.neighbor })
+            // A `blocks` portal (observation window, forcefield) is see-through but solid.
+            (point(i), point(i + 1), if e.blocks { None } else { e.neighbor })
         })
 }
 fn nearest(p: V, a: V, b: V) -> V {
@@ -701,6 +699,24 @@ mod tests {
     use super::*;
     fn hangar() -> Level {
         Level::from_json(include_str!("../../../levels/hangar.json")).unwrap()
+    }
+
+    #[test]
+    fn blocks_portals_are_solid_but_other_portals_are_not() {
+        let l = hangar();
+        let (mut blocked, mut open) = (0, 0);
+        for c in &l.cells {
+            for (e, (_, _, nb)) in c.edges.iter().zip(segments(&l, c)) {
+                if e.blocks {
+                    assert!(e.neighbor.is_some() && nb.is_none());
+                    blocked += 1;
+                } else {
+                    assert_eq!(nb, e.neighbor);
+                    open += (nb.is_some()) as usize;
+                }
+            }
+        }
+        assert!(blocked > 0 && open > 0);
     }
 
     #[test]

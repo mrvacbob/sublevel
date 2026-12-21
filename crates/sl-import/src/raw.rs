@@ -38,6 +38,9 @@ pub struct RawSide {
     pub panel_perm: i16,
 }
 
+/// Line flag: solid (blocks movement even when the line is a portal).
+pub const LINE_SOLID: u16 = 0x4000;
+
 /// Side flag bits.
 pub const SIDE_PANEL: u16 = 1 << 1;
 pub const SIDE_REPAIR: u16 = 1 << 2;

@@ -4,7 +4,7 @@
 //! original handedness under the native "+Y forward" convention. Polygons come out
 //! counter-clockwise, with edge data permuted to match when a polygon has to be reversed.
 
-use crate::raw::{RawLevel, RawObject, RawPoly, RawSide, Tex, NONE, SIDE_PANEL, UNONE};
+use crate::raw::{RawLevel, RawObject, RawPoly, RawSide, Tex, LINE_SOLID, NONE, SIDE_PANEL, UNONE};
 use sl_map::{
     Cell, Edge, Level, Light, LightAnim, LightAnimKind, Material, Medium, Platform, Spawn, Surface,
     SurfaceMode, Switch, SwitchKind, Trigger, TriggerEffect, FORMAT_VERSION,
@@ -541,6 +541,21 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
                             edge.upper = Some(cx.none_surface());
                             edge.lower = Some(cx.none_surface());
                         }
+                    }
+                }
+            }
+            // A solid line that is also a portal with a transparent side (window, forcefield):
+            // see-through but not walkable.
+            if nb.is_some() {
+                if let Some(li) = edge_line[pi][e] {
+                    let line = &raw.lines[li];
+                    let transparent = [line.cw_side, line.ccw_side]
+                        .iter()
+                        .filter_map(|&i| usize::try_from(i).ok().and_then(|i| raw.sides.get(i)))
+                        .any(|s| s.transparent.texture != UNONE);
+                    if line.flags & LINE_SOLID != 0 && transparent {
+                        edge.blocks = true;
+                        cx.rep.bump("blocking_portal_edges");
                     }
                 }
             }
