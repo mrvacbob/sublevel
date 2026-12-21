@@ -690,6 +690,8 @@ impl Renderer {
         (self.vbuf, self.ibuf) = Self::geometry_buffers(device, &mesh);
         self.cell_ranges = Self::ranges(&mesh);
         self.cell_media = Self::media(level);
+        // Light switches and triggers change intensities and animations in place.
+        self.lights = level.lights.iter().take(MAX_LIGHTS).cloned().collect();
     }
 
     fn ranges(mesh: &LevelMesh) -> Vec<CellRanges> {
