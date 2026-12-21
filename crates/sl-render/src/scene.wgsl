@@ -542,7 +542,7 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
             // Floor: never much darker than the level's own light here (a room with no emitter
             // the lightmap could find still reads), made up in the authored light's colour.
             let have = max(r.direct.r, max(r.direct.g, r.direct.b)) + max(gi_ind.r, max(gi_ind.g, gi_ind.b));
-            gi_ind += lv.rgb * max(GI_FLOOR * max(authored, head) - have, 0.0);
+            gi_ind += lv.rgb * max(GI_FLOOR * r.floor_k * max(authored, head) - have, 0.0);
             if r.band_sum {
                 inf_rgb += gi_ind;
                 gi_ind = vec3<f32>(0.0);
@@ -671,8 +671,10 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
         style_band = banded;
     }
     if use_gi {
-        // Bounce light counts: a room lit mostly by the bounce is not in shadow.
-        style_band = band(intensity + ind_i, bands, edge);
+        // Bounce light counts: a room lit mostly by the bounce is not in shadow. Unbanded: the
+        // smooth light must not draw contours through the shadow style; the banded direct light
+        // brings its own steps.
+        style_band = banded + ind_i;
     }
     let shadow = g.look3.y * (1.0 - smoothstep(0.10, 0.62, max(style_band, g.look0.y)));
     if shadow > 0.0 {

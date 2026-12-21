@@ -7,12 +7,13 @@
 //!                                     [--shadow-style on|off] [--glow on|off] [--time s]
 //!                                     [--materials on|off] [--texset file|orig|enh|remake]
 //!                                     [--transparent on|off] [--lights authored|inferred]
-//!                                     [--shadows on|off] [--accumulate N] [--sdr] [--frames N]
+//!                                     [--shadows on|off] [--ao on|off] [--accumulate N] [--sdr]
+//!                                     [--frames N]
 //!                                     [--capture-set dir]
 //!
 //! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures, H bright
 //! bands, K shadow style, L glow masks, M materials, O transparent pass, X texture set, J light
-//! model, U shadow rays); P prints
+//! model, U shadow rays, Y ambient occlusion); P prints
 //! the full argument list for the current view. `--time` sets the light-animation clock for
 //! screenshots. `--sdr` forces SDR output in the window (HDR is used when the surface offers
 //! extended-range output). `--frames N` closes the window after N frames.
@@ -76,7 +77,7 @@ pub fn look_args(look: &Look) -> String {
     let onoff = |b: bool| if b { "on" } else { "off" };
     let bands = if look.bands == 0 { "off".to_string() } else { look.bands.to_string() };
     format!(
-        "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --shadow-style {} --glow {} --materials {} --transparent {} --lights {} --shadows {} --time {:.2}",
+        "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --shadow-style {} --glow {} --materials {} --transparent {} --lights {} --shadows {} --ao {} --time {:.2}",
         look.bloom.name(),
         onoff(look.recede),
         onoff(look.textures),
@@ -87,6 +88,7 @@ pub fn look_args(look: &Look) -> String {
         onoff(look.transparent),
         look.lights.name(),
         onoff(look.shadows),
+        onoff(look.ao),
         look.time
     )
 }
@@ -233,7 +235,7 @@ fn usage() -> ! {
          \x20             [--bands 3..8|off] [--bloom off|smooth|bands] [--desat on|off] [--textures on|off]\n\
          \x20             [--bright-bands on|off] [--shadow-style on|off] [--glow on|off] [--materials on|off]\n\
          \x20             [--transparent on|off] [--texset file|orig|enh|remake] [--time s] [--sdr] [--frames N]\n\
-         \x20             [--lights authored|inferred] [--shadows on|off] [--accumulate N]\n\
+         \x20             [--lights authored|inferred] [--shadows on|off] [--ao on|off] [--accumulate N]\n\
          \x20             [--capture-set dir]"
     );
     std::process::exit(2)
@@ -303,6 +305,7 @@ fn parse_args() -> Args {
             "--transparent" => a.look.transparent = onoff(it.next()),
             "--lights" => a.look.lights = it.next().as_deref().and_then(LightMode::parse).unwrap_or_else(|| usage()),
             "--shadows" => a.look.shadows = onoff(it.next()),
+            "--ao" => a.look.ao = onoff(it.next()),
             "--texset" => a.texset = it.next().as_deref().and_then(TexSet::parse).unwrap_or_else(|| usage()),
             "--capture-set" => a.capture_set = Some(it.next().unwrap_or_else(|| usage())),
             "--accumulate" => a.accumulate = num(it.next()),

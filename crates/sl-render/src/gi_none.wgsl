@@ -6,6 +6,7 @@ struct GiLit {
     key: vec3<f32>,
     key_i: f32,
     band_sum: bool,
+    floor_k: f32,
 };
 
 fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>, dx: vec3<f32>, dy: vec3<f32>, shadows: bool) -> GiLit {
@@ -15,6 +16,7 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
     o.key = KEY_DIR;
     o.key_i = 0.0;
     o.band_sum = false;
+    o.floor_k = 1.0;
     return o;
 }
 

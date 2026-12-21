@@ -1,8 +1,10 @@
 
-// ---- Ray-traced inferred lighting: lightmap lookup and per-pixel sun (appended with ray
-// queries; see sl-render/src/gi.rs). The lightmap holds direct light from area emitters (soft
-// shadows), sun visibility and the bounce; the sun is traced per pixel where its shadow has an
-// edge, so cast shadows stay crisp.
+// ---- Ray-traced inferred lighting: lightmap lookup, hard emitters and sun per pixel (appended
+// with ray queries; see sl-render/src/gi.rs). The lightmap holds soft emitters' light, the hard
+// emitters' visible fraction, sun visibility, the bounce, ambient occlusion and the measured
+// ambient. Hard emitters (small, strong lamps) and the sun are evaluated per pixel and traced
+// per pixel where their shadows have an edge, so cast shadows stay crisp; everything else is
+// smooth.
 
 struct GiParams {
     sun_dir: vec4<f32>,
@@ -13,6 +15,8 @@ struct GiParams {
     offs: vec4<u32>,
     // x 1: band direct + indirect together (else direct only), y indirect gain, z direct gain.
     style: vec4<f32>,
+    // x display exposure, y ambient occlusion on.
+    post: vec4<f32>,
 };
 
 @group(3) @binding(7) var<uniform> gp: GiParams;
@@ -21,11 +25,22 @@ struct GiParams {
 @group(3) @binding(10) var gi_samp: sampler;
 @group(3) @binding(11) var<storage, read> gi_geo: array<vec4<f32>>;
 @group(3) @binding(12) var<storage, read> gi_lists: array<u32>;
+@group(3) @binding(13) var gi_x: texture_2d<f32>;
+@group(3) @binding(14) var gi_a: texture_2d<f32>;
 
-const GI_PIXEL_LIST: u32 = 6u;
-const GI_BAND_SOFT: f32 = 0.22;
-// Least light, as a share of the authored light at the same spot.
+// Most hard emitters per cell (`PIXEL_MAX` in gi.rs).
+const GI_PIXEL_MAX: u32 = 6u;
+// Least width of a band step (band units): keeps the faint ripples of a nearly flat light field
+// from drawing wandering contours, while lamp pools and shadows still step crisply.
+const GI_BAND_SOFT: f32 = 0.05;
+// Least light, as a share of the authored light at the same spot, and how far ambient
+// occlusion takes that down (`FLOOR`, `FLOOR_AO` in gi_gpu.rs).
 const GI_FLOOR: f32 = 0.85;
+const GI_FLOOR_AO: f32 = 0.45;
+// Ambient occlusion on the bounce light (`AO_IND` in gi_gpu.rs).
+const GI_AO_IND: f32 = 0.85;
+// ... and on the soft emitters (big, area-like sources: half ambient).
+const GI_AO_SOFT: f32 = 0.5;
 
 fn gi_anim(e2: vec4<f32>, e3: vec4<f32>) -> f32 {
     let lid = bitcast<u32>(e2.w);
@@ -95,20 +110,38 @@ fn gi_unit(eb: u32, x: vec3<f32>, n: vec3<f32>) -> f32 {
 }
 
 struct GiLit {
+    // Banded: hard emitters and the sun.
     direct: vec3<f32>,
+    // Smooth: soft emitters, bounce and measured ambient.
     indirect: vec3<f32>,
     key: vec3<f32>,
     key_i: f32,
     band_sum: bool,
+    // Multiplier on the authored-light floor (ambient occlusion).
+    floor_k: f32,
 };
 
+// Crisp, antialiased visibility of point `y` (four rotated-grid samples over the pixel).
+fn gi_vis4(b: vec3<f32>, y: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, mask: u32) -> f32 {
+    var v = 0.0;
+    for (var k = 0u; k < 4u; k++) {
+        let o = select(select(dx * 0.125 - dy * 0.375, -dx * 0.125 + dy * 0.375, k == 3u), select(dx * 0.375 + dy * 0.125, -dx * 0.375 - dy * 0.125, k == 1u), k < 2u);
+        let p = b + o;
+        let dv = y - p;
+        let l = length(dv);
+        v += shadow_ray(p, dv / max(l, 1e-6), l - 0.01, mask);
+    }
+    return 0.25 * v;
+}
+
 // `dx`, `dy`: world-space size of the pixel (derivatives of the position), for antialiased
-// sun shadow edges.
+// shadow edges.
 fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>, dx: vec3<f32>, dy: vec3<f32>, shadows: bool) -> GiLit {
     var o: GiLit;
     o.key = KEY_DIR;
     o.key_i = 0.0;
     o.band_sum = gp.style.x > 0.5;
+    o.floor_k = 1.0;
     if lm.x < 0.0 {
         o.direct = vec3<f32>(0.0);
         o.indirect = vec3<f32>(0.02);
@@ -117,30 +150,48 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
     let uv = lm / gp.misc.zw;
     let d = textureSampleLevel(gi_d, gi_samp, uv, 0.0);
     let ind = textureSampleLevel(gi_i, gi_samp, uv, 0.0);
-    // Direct light from the cell's first emitters, exact per pixel (unshadowed, with the
-    // shading normal), times the visible fraction the lightmap found: smooth where nothing is
-    // in the way, soft shadows from the lightmap where something is.
+    let ex = textureSampleLevel(gi_x, gi_samp, uv, 0.0);
+    let amb = textureSampleLevel(gi_a, gi_samp, uv, 0.0).rgb;
+    // Contrast curve: contact darkening reads, open surfaces stay at 1 (`ao_curve` in gi_gpu.rs).
+    let ao1 = clamp((ex.r - 0.2) / 0.75, 0.0, 1.0);
+    let ao = select(1.0, ao1 * ao1, gp.post.y > 0.5);
     let ncell = arrayLength(&gi_lists) / 4u;
     let c = min(cell, max(ncell, 1u) - 1u);
     let first = gi_lists[c * 4u];
-    let cnt = min(gi_lists[c * 4u + 1u], GI_PIXEL_LIST);
+    let npix = min(min(gi_lists[c * 4u + 3u] >> 8u, gi_lists[c * 4u + 1u]), GI_PIXEL_MAX);
     let mask = gi_lists[c * 4u + 2u];
+    // Hard emitters, exact per pixel (unshadowed, with the shading normal), times their visible
+    // fraction from the lightmap; where that is partial (a shadow edge is near), traced per
+    // pixel to each emitter's centre instead, so the edge is hard and antialiased.
+    let vis_l = clamp((luma(ex.gba) + 1e-5) / (ind.a + 1e-5), 0.0, 1.5);
+    let edge = shadows && vis_l > 0.02 && vis_l < 0.98;
+    let b = x + ng * 0.004;
     var e = vec3<f32>(0.0);
     var best = 0.0;
     var key = KEY_DIR;
-    for (var k = 0u; k < cnt; k++) {
+    for (var k = 0u; k < npix; k++) {
         let eb = gi_lists[first + k] * 4u;
         let e2 = gi_geo[eb + 2u];
-        let ck = e2.rgb * (gi_unit(eb, x, nm) * gi_anim(e2, gi_geo[eb + 3u]));
+        let u = gi_unit(eb, x, nm);
+        if u <= 0.0 {
+            continue;
+        }
+        var ck = e2.rgb * (u * gi_anim(e2, gi_geo[eb + 3u]));
+        let ctr = gi_geo[eb].xyz;
+        if edge {
+            ck *= gi_vis4(b, ctr, dx, dy, mask);
+        } else {
+            ck *= vis_l;
+        }
         e += ck;
         let m = max(ck.r, max(ck.g, ck.b));
         if m > best {
             best = m;
-            key = normalize(gi_geo[eb].xyz - x);
+            key = normalize(ctr - x);
         }
     }
-    let vis = clamp((luma(d.rgb) + 1e-4) / (ind.a + 1e-4), 0.0, 2.0);
-    var direct = e * vis * gp.style.z;
+    let ex_k = gp.post.x;
+    var direct = e * gp.style.z * ex_k;
     var key_i = max(direct.r, max(direct.g, direct.b));
     let sd = gp.sun_dir.xyz;
     if gp.sun_dir.w > 0.5 && dot(ng, sd) > 0.0 {
@@ -148,11 +199,10 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
         if shadows && sv > 0.015 && sv < 0.985 {
             // A shadow edge is near: trace the sun per pixel, four rotated-grid samples over the
             // pixel's footprint, so the edge is crisp and antialiased.
-            let b = x + ng * 0.004;
             sv = 0.25 * (shadow_ray(b + dx * 0.375 + dy * 0.125, sd, 500.0, mask) + shadow_ray(b - dx * 0.375 - dy * 0.125, sd, 500.0, mask)
                 + shadow_ray(b + dx * 0.125 - dy * 0.375, sd, 500.0, mask) + shadow_ray(b - dx * 0.125 + dy * 0.375, sd, 500.0, mask));
         }
-        let s = gp.sun_col.rgb * (max(dot(nm, sd), 0.0) * sv);
+        let s = gp.sun_col.rgb * (max(dot(nm, sd), 0.0) * sv) * ex_k;
         direct += s;
         let si = max(s.r, max(s.g, s.b));
         if si > 0.5 * key_i {
@@ -161,8 +211,19 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
         key_i = max(key_i, si);
     }
     o.direct = direct;
-    o.indirect = ind.rgb * gp.style.y;
+    // Soft emitters and bounce from the lightmap, ambient occlusion on the bounce and the
+    // measured ambient.
+    let aoi = 1.0 + GI_AO_IND * (ao - 1.0);
+    let aod = 1.0 + GI_AO_SOFT * (ao - 1.0);
+    o.indirect = (d.rgb * (gp.style.z * aod) + (ind.rgb * aoi + amb * ao) * gp.style.y) * ex_k;
     o.key = key;
     o.key_i = key_i;
+    o.floor_k = 1.0 - GI_FLOOR_AO * (1.0 - ao);
+    if gp.post.z > 0.5 {
+        // Debug view (SL_GI_SHOW=ao): ambient occlusion only.
+        o.direct = vec3<f32>(0.0);
+        o.indirect = vec3<f32>(ao);
+        o.floor_k = 0.0;
+    }
     return o;
 }

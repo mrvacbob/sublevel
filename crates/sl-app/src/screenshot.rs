@@ -46,12 +46,6 @@ pub fn run(
         li.shadow_triangles,
         li.as_millis
     );
-    if let Some(gs) = &li.gi {
-        eprintln!(
-            "ray-traced lighting: {} texels in {} charts ({}x{} atlas, texel {:.3}), {} surface + {} glow + {} liquid + {} fixture + {} fill emitters, gain {:.2}, fit error {:.2} (log), {} full lists, build {:.1} ms",
-            gs.texels, gs.charts, gs.atlas.0, gs.atlas.1, gs.texel, gs.surfaces, gs.glows, gs.liquids, gs.fixtures, gs.fills, gs.gain, gs.mean_log_error, gs.full_lists, gs.millis
-        );
-    }
     renderer.look = look;
 
     let target = g.device.create_texture(&wgpu::TextureDescriptor {
@@ -97,8 +91,41 @@ pub fn run(
         let t0 = std::time::Instant::now();
         renderer.gi_accumulate(&g.device, &g.queue, accumulate);
         g.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("poll: {e}"))?;
-        eprintln!("accumulate: {accumulate} sweeps x {} updates in {:.0} ms, exposure {:.2}", renderer.gi_sweep(), t0.elapsed().as_secs_f64() * 1000.0, renderer.gi_exposure().unwrap_or(1.0));
+        eprintln!("accumulate: {accumulate} sweeps x {} updates in {:.0} ms, emitter gain {:.2}", renderer.gi_sweep(), t0.elapsed().as_secs_f64() * 1000.0, renderer.gi_exposure().unwrap_or(1.0));
     }
+    if let Some(gs) = &renderer.light_info().gi {
+        eprintln!(
+            "ray-traced lighting: {} texels in {} charts ({}x{} atlas, texel {:.3}), {} surface + {} glow + {} liquid + {} fixture emitters ({} hard), gain {:.2}, fit error {:.2} (log), {} full lists, build {:.1} ms",
+            gs.texels, gs.charts, gs.atlas.0, gs.atlas.1, gs.texel, gs.surfaces, gs.glows, gs.liquids, gs.fixtures, gs.hard, gs.gain, gs.mean_log_error, gs.full_lists, gs.millis
+        );
+    }
+    if let Some(c) = renderer.gi_calibration() {
+        eprintln!(
+            "calibration: emitter gain {:.2}, ambient in {} cells, exposure {:.2} (mean light authored {:.3}, inferred {:.3})",
+            c.gain, c.ambient_cells, c.exposure, c.authored_mean, c.inferred_mean
+        );
+    }
+    // Debug: SL_MOVE_CELL=cell,dh raises a cell's floor by dh map units after accumulating (as a
+    // lift would), then renders 32 interactive frames, to check that lighting follows moved
+    // geometry.
+    let moved;
+    let level = match std::env::var("SL_MOVE_CELL").ok().and_then(|v| v.split_once(',').and_then(|(c, d)| Some((c.parse::<usize>().ok()?, d.parse::<i32>().ok()?)))) {
+        Some((c, dh)) if c < level.cells.len() => {
+            let mut lv = level.clone();
+            lv.cells[c].floor_h += dh;
+            renderer.refresh_geometry(&g.device, &lv);
+            renderer.set_gi_quality(sl_render::gi_gpu::GiQuality::REALTIME);
+            for _ in 0..32 {
+                let cells = draw_list(&lv, vis, &pose, (w, h));
+                let mut enc = g.device.create_command_encoder(&Default::default());
+                renderer.render(&g.device, &g.queue, &mut enc, &view, (w, h), &pose.camera(), &cells);
+                g.queue.submit([enc.finish()]);
+            }
+            moved = lv;
+            &moved
+        }
+        _ => level,
+    };
     let t0 = std::time::Instant::now();
     let cells = draw_list(level, vis, &pose, (w, h));
     let vis_ms = t0.elapsed().as_secs_f64() * 1000.0;
