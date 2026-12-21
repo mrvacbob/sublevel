@@ -239,6 +239,10 @@ pub struct Look {
     pub bright_top: f32,
     /// Light colour multiplier on bright-band steps (slightly warm).
     pub bright_tint: [f32; 3],
+    /// Transparent pass: liquid surfaces at `Medium` heights, blended glass / translucent portal
+    /// middles (back to front by cell), and a full-screen tint while the camera is submerged.
+    /// Off, the frame is exactly the opaque scene (glass falls back to alpha-test cutout).
+    pub transparent: bool,
 }
 
 /// Number of steps above `Look::bright_threshold` when bright bands are on. Must match the
@@ -279,6 +283,7 @@ impl Default for Look {
             bright_threshold: 0.92,
             bright_top: 1.55,
             bright_tint: [1.15, 1.02, 0.82],
+            transparent: true,
         }
     }
 }
@@ -350,6 +355,8 @@ struct Globals {
     bright_tint: [f32; 4],
     inv_view_proj: [[f32; 4]; 4],
     look5: [f32; 4],
+    look6: [f32; 4],
+    look7: [f32; 4],
 }
 
 /// What the scene pass writes. Everything but `Shaded` is for capture sets: flat, unlit
@@ -385,6 +392,8 @@ struct Targets {
     hdr_tex: wgpu::Texture,
     hdr_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
+    /// Samples the depth target, for the transparent pass (liquid thickness, underwater fog).
+    depth_bg: wgpu::BindGroup,
     tonemap_bg: wgpu::BindGroup,
     /// Bloom mip views (half resolution down), and a bind group sampling each as a source.
     bloom_views: Vec<wgpu::TextureView>,
@@ -402,9 +411,32 @@ struct Bloom {
     up: wgpu::RenderPipeline,
 }
 
+/// A cell's liquid, for the underwater tint: surface height (world units), [`mesh::LIQUIDS`]
+/// index, colour.
+#[derive(Debug, Clone, Copy)]
+struct CellMedium {
+    height: f32,
+    kind: u32,
+    color: [f32; 3],
+}
+
+/// Per-cell index ranges.
+#[derive(Debug, Clone, Default)]
+struct CellRanges {
+    opaque: Range<u32>,
+    glass: Range<u32>,
+    liquid: Range<u32>,
+}
+
 pub struct Renderer {
     output_format: wgpu::TextureFormat,
     scene_pipeline: wgpu::RenderPipeline,
+    glass_pipeline: wgpu::RenderPipeline,
+    liquid_pipeline: wgpu::RenderPipeline,
+    underwater_pipeline: wgpu::RenderPipeline,
+    depth_bgl: wgpu::BindGroupLayout,
+    cell_media: Vec<Option<CellMedium>>,
+    translucent_layer: Vec<bool>,
     /// Fills pixels no cell covered with the level's sky (when it has a textured one).
     backdrop_pipeline: wgpu::RenderPipeline,
     sky_layer: Option<u32>,
@@ -421,7 +453,7 @@ pub struct Renderer {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     material_layer: Vec<Option<u32>>,
-    cell_ranges: Vec<Range<u32>>,
+    cell_ranges: Vec<CellRanges>,
     lights: Vec<Light>,
     light_data: Vec<[f32; 4]>,
     bloom: Bloom,
@@ -654,9 +686,29 @@ impl Renderer {
 
     /// Refresh moving floors, ceilings and adjoining walls without reloading textures.
     pub fn refresh_geometry(&mut self, device: &wgpu::Device, level: &Level) {
-        let mesh = LevelMesh::build_textured(level, &self.material_layer);
+        let mesh = LevelMesh::build_with(level, &self.material_layer, &self.translucent_layer);
         (self.vbuf, self.ibuf) = Self::geometry_buffers(device, &mesh);
-        self.cell_ranges = mesh.cells.into_iter().map(|c| c.indices).collect();
+        self.cell_ranges = Self::ranges(&mesh);
+        self.cell_media = Self::media(level);
+    }
+
+    fn ranges(mesh: &LevelMesh) -> Vec<CellRanges> {
+        mesh.cells.iter().map(|c| CellRanges { opaque: c.indices.clone(), glass: c.glass.clone(), liquid: c.liquid.clone() }).collect()
+    }
+
+    fn media(level: &Level) -> Vec<Option<CellMedium>> {
+        level
+            .cells
+            .iter()
+            .map(|c| {
+                let m = level.media.get(c.medium? as usize)?;
+                (m.height > c.floor_h).then(|| CellMedium {
+                    height: m.height as f32 / UNITS as f32,
+                    kind: mesh::liquid_index(&m.kind),
+                    color: m.color,
+                })
+            })
+            .collect()
     }
 
     /// `output_format` is the format of the view passed to [`Renderer::render`] (swapchain or
@@ -671,7 +723,8 @@ impl Renderer {
         let (tex, material_layer, texture_layers) = upload_textures(device, queue, textures);
         let glow_tex = upload_glow(device, queue, textures, texture_layers);
         let normal_tex = upload_normals(device, queue, textures, texture_layers);
-        let mesh = LevelMesh::build_textured(level, &material_layer);
+        let translucent_layer: Vec<bool> = textures.images.iter().map(|i| i.has_partial_alpha()).collect();
+        let mesh = LevelMesh::build_with(level, &material_layer, &translucent_layer);
 
         let scene_shader = device.create_shader_module(wgpu::include_wgsl!("scene.wgsl"));
         let tonemap_shader = device.create_shader_module(wgpu::include_wgsl!("tonemap.wgsl"));
@@ -774,6 +827,24 @@ impl Renderer {
             }],
         });
         let (clip_buf, clip_bg) = Self::clip_buffer(device, &clip_bgl, 64);
+        let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene depth"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let trans_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("transparent"),
+            bind_group_layouts: &[Some(&globals_bgl), Some(&clip_bgl), Some(&depth_bgl)],
+            immediate_size: 0,
+        });
 
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene"),
@@ -854,6 +925,82 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let alpha_blend = Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        });
+        // Transparent surfaces: depth-tested against the opaque scene, never written, back faces
+        // culled (liquids carry an up- and a down-facing copy).
+        let trans_pipeline = |label: &str, fs: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&trans_layout),
+                vertex: wgpu::VertexState {
+                    module: &scene_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attrs,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &scene_shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: alpha_blend, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let glass_pipeline = trans_pipeline("glass", "fs_glass");
+        let liquid_pipeline = trans_pipeline("liquid", "fs_liquid");
+        let underwater_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("underwater"),
+            layout: Some(&trans_layout),
+            vertex: wgpu::VertexState { module: &scene_shader, entry_point: Some("vs_backdrop"), compilation_options: Default::default(), buffers: &[] },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &scene_shader,
+                entry_point: Some("fs_underwater"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: alpha_blend, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let sky_layer = sky_material_layer(level, &material_layer);
         let tonemap_pipeline =
             fullscreen_pipeline(device, "tonemap", &tonemap_layout, &tonemap_shader, "fs_main", output_format, None);
@@ -885,6 +1032,12 @@ impl Renderer {
         Renderer {
             output_format,
             scene_pipeline,
+            glass_pipeline,
+            liquid_pipeline,
+            underwater_pipeline,
+            depth_bgl,
+            cell_media: Self::media(level),
+            translucent_layer,
             backdrop_pipeline,
             sky_layer,
             tonemap_pipeline,
@@ -900,7 +1053,7 @@ impl Renderer {
             vbuf,
             ibuf,
             material_layer,
-            cell_ranges: mesh.cells.into_iter().map(|c| c.indices).collect(),
+            cell_ranges: Self::ranges(&mesh),
             lights: level.lights.iter().take(MAX_LIGHTS).cloned().collect(),
             light_data: Vec::new(),
             bloom,
@@ -990,7 +1143,13 @@ impl Renderer {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         );
         let hdr_view = hdr_tex.create_view(&Default::default());
-        let depth_view = mk_tex("depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default());
+        let depth_view = mk_tex("depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
+            .create_view(&Default::default());
+        let depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene depth"),
+            layout: &self.depth_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth_view) }],
+        });
 
         let (bw, bh) = ((width / 2).max(1), (height / 2).max(1));
         let mips = (31 - bw.min(bh).max(1).leading_zeros()).saturating_sub(2).clamp(1, BLOOM_MAX_MIPS);
@@ -1038,12 +1197,13 @@ impl Renderer {
             ],
         });
         self.targets =
-            Some(Targets { size: (width, height), hdr_tex, hdr_view, depth_view, tonemap_bg, bloom_views, bloom_src_bgs, hdr_src_bg });
+            Some(Targets { size: (width, height), hdr_tex, hdr_view, depth_view, depth_bg, tonemap_bg, bloom_views, bloom_src_bgs, hdr_src_bg });
     }
 
     /// Record the frame into `encoder`: draw `visible` cells (in order, each clipped to its
     /// region) into the HDR target, bloom it, then tonemap into `output` (which must have
     /// `output_format` and the given size). Unknown cell ids are ignored. The caller submits.
+    /// `visible[0]` must be the camera's cell (it decides the underwater tint).
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -1059,13 +1219,26 @@ impl Renderer {
         let target_size = self.targets.as_ref().expect("targets created by resize").size;
         let mut draws = Vec::with_capacity(visible.len());
         self.clip_data.clear();
+        let transparent = self.look.transparent && self.debug_output == DebugOutput::Shaded;
+        let mut any_trans = false;
         for d in visible {
-            let Some(r) = self.cell_ranges.get(d.cell as usize).filter(|r| !r.is_empty()) else { continue };
+            let Some(r) = self.cell_ranges.get(d.cell as usize) else { continue };
+            let has_trans = transparent && !(r.glass.is_empty() && r.liquid.is_empty());
+            if r.opaque.is_empty() && !has_trans {
+                continue;
+            }
             let Some((rec, scissor)) = clip_record(&d.clip, target_size) else { continue };
             let offset = (self.clip_data.len() * 4) as u32;
             self.clip_data.extend_from_slice(&rec);
+            any_trans |= has_trans;
             draws.push((r.clone(), offset, scissor));
         }
+        // Submerged: the camera's cell (the first draw from portal visibility) has a liquid
+        // above the eye.
+        let underwater = visible
+            .first()
+            .and_then(|d| self.cell_media.get(d.cell as usize).copied().flatten())
+            .filter(|m| transparent && camera.pos.y < m.height);
         let need = draws.len().max(1) as u64;
         if self.clip_buf.size() < need * CLIP_STRIDE {
             let (buf, bg) = Self::clip_buffer(device, &self.clip_bgl, need.next_power_of_two());
@@ -1100,7 +1273,9 @@ impl Renderer {
             look2: [on(look.bright_bands), look.bright_threshold, BRIGHT_STEPS as f32, look.bright_top],
             look3: [look.headlight_falloff, on(look.shadow_style), on(look.glow && look.textures), look.glow_gain],
             look4: [look.desat_amount, look.desat_start, look.dim_floor, 0.0],
-            look5: [on(look.materials && look.textures), self.debug_output as u32 as f32, 0.0, 0.0],
+            look5: [on(look.materials && look.textures), self.debug_output as u32 as f32, on(transparent), 0.0],
+            look6: underwater.map_or([0.0; 4], |m| [m.color[0], m.color[1], m.color[2], 0.0]),
+            look7: underwater.map_or([0.0, -1.0, 0.0, 0.0], |m| [m.height, m.kind as f32, 1.0, 0.0]),
             bright_tint: [look.bright_tint[0], look.bright_tint[1], look.bright_tint[2], self.sky_layer.map_or(-1.0, |l| l as f32)],
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
@@ -1142,7 +1317,10 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: if any_trans || underwater.is_some() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                    }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -1153,10 +1331,13 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_vertex_buffer(0, self.vbuf.slice(..));
             pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-            for (range, offset, [x, y, w, h]) in draws {
-                pass.set_bind_group(1, &self.clip_bg, &[offset]);
-                pass.set_scissor_rect(x, y, w, h);
-                pass.draw_indexed(range, 0, 0..1);
+            for (r, offset, [x, y, w, h]) in &draws {
+                if r.opaque.is_empty() {
+                    continue;
+                }
+                pass.set_bind_group(1, &self.clip_bg, &[*offset]);
+                pass.set_scissor_rect(*x, *y, *w, *h);
+                pass.draw_indexed(r.opaque.clone(), 0, 0..1);
             }
             let backdrop_ok = matches!(self.debug_output, DebugOutput::Shaded | DebugOutput::Albedo);
             if self.sky_layer.is_some() && look.textures && backdrop_ok {
@@ -1168,6 +1349,57 @@ impl Renderer {
         }
         if self.debug_output != DebugOutput::Shaded {
             return;
+        }
+        if any_trans || underwater.is_some() {
+            // Transparent pass: the depth target is read-only here, so it can also be sampled.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("transparent"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.hdr_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.depth_view,
+                    depth_ops: None,
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(2, &t.depth_bg, &[]);
+            if underwater.is_some() {
+                // Fog first, up to the surface; surfaces drawn after fog themselves.
+                pass.set_pipeline(&self.underwater_pipeline);
+                pass.set_bind_group(1, &self.clip_bg, &[0]);
+                pass.set_scissor_rect(0, 0, t.size.0, t.size.1);
+                pass.draw(0..3, 0..1);
+            }
+            pass.set_vertex_buffer(0, self.vbuf.slice(..));
+            pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            // Back to front: portal traversal order reversed. Within a cell, glass sits on its
+            // exit edges, behind anything inside the cell such as its liquid.
+            let mut current = None;
+            for (r, offset, [x, y, w, h]) in draws.iter().rev() {
+                if r.glass.is_empty() && r.liquid.is_empty() {
+                    continue;
+                }
+                pass.set_bind_group(1, &self.clip_bg, &[*offset]);
+                pass.set_scissor_rect(*x, *y, *w, *h);
+                for (range, liquid) in [(&r.glass, false), (&r.liquid, true)] {
+                    if range.is_empty() {
+                        continue;
+                    }
+                    if current != Some(liquid) {
+                        pass.set_pipeline(if liquid { &self.liquid_pipeline } else { &self.glass_pipeline });
+                        current = Some(liquid);
+                    }
+                    pass.draw_indexed(range.clone(), 0, 0..1);
+                }
+            }
         }
         if look.bloom != BloomMode::Off {
             let fullscreen = |encoder: &mut wgpu::CommandEncoder,

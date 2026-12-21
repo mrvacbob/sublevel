@@ -7,7 +7,7 @@
 //! Look keys: B bands 3..8 / off, N bloom off / smooth / bands, G distance desaturation,
 //! T textures, H bright bands (stepped light above the normal range, into HDR headroom),
 //! K shadow style (quiet, cool shadow bands), L glow masks, M materials (normal maps and
-//! highlights), X texture set (original / enhanced / remake, for imported levels; reloads).
+//! highlights), O transparent pass (liquids, blended glass, underwater tint), X texture set (original / enhanced / remake, for imported levels; reloads).
 //! F12 writes a capture set (final frame plus albedo, emissive, normal, depth and cell-id
 //! images and meta.json) to `captures/shot_<unix time>/`.
 //!
@@ -250,7 +250,7 @@ impl App {
             };
             let l = &g.renderer.look;
             g.window.set_title(&format!(
-                "Sublevel - {} - {} - cell {} - {:.2} ms - {} ({} draws) - pos {:.0},{:.0},{:.0} - bands {} bloom {} desat {} tex {} ({}) shadow {} glow {} mat {}{}",
+                "Sublevel - {} - {} - cell {} - {:.2} ms - {} ({} draws) - pos {:.0},{:.0},{:.0} - bands {} bloom {} desat {} tex {} ({}) shadow {} glow {} mat {} trans {}{}",
                 self.level.name,
                 if self.walking { "walk" } else { "fly" },
                 self.pose.cell,
@@ -268,6 +268,7 @@ impl App {
                 l.shadow_style,
                 l.glow,
                 l.materials,
+                l.transparent,
                 if g.renderer.hdr_output() { format!(" - HDR x{:.1}", l.hdr_headroom) } else { String::new() }
             ));
         }
@@ -388,6 +389,7 @@ impl App {
                     | KeyCode::KeyH
                     | KeyCode::KeyK
                     | KeyCode::KeyM
+                    | KeyCode::KeyO
                     | KeyCode::KeyL => {
                         if let Some(g) = &mut self.gfx {
                             let l = &mut g.renderer.look;
@@ -399,6 +401,7 @@ impl App {
                                 KeyCode::KeyK => l.shadow_style = !l.shadow_style,
                                 KeyCode::KeyL => l.glow = !l.glow,
                                 KeyCode::KeyM => l.materials = !l.materials,
+                                KeyCode::KeyO => l.transparent = !l.transparent,
                                 _ => l.textures = !l.textures,
                             }
                             self.opts.look = Look { time: self.opts.look.time, ..*l };

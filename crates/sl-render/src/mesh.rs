@@ -24,8 +24,21 @@ pub const INFO_MODE_SHIFT: u32 = 16;
 pub const MODE_NORMAL: u32 = 0;
 pub const MODE_SKY: u32 = 1;
 pub const MODE_ANIMATED: u32 = 2;
+/// Liquid surface (transparent pass only); `Vertex::pbr` holds the [`LIQUIDS`] index.
+pub const MODE_LIQUID: u32 = 3;
 /// Alpha-tested see-through surface (the middle `wall` of a portal edge).
 pub const INFO_ALPHA_TEST: u32 = 1 << 18;
+/// Set on the opaque copy of a blended surface (glass, translucent texture): the opaque pass
+/// skips it while the transparent pass is on, which draws the copy in `CellMesh::glass`.
+pub const INFO_BLEND: u32 = 1 << 19;
+
+/// `Medium.kind` names in the order the shader indexes them; anything else is [`LIQUIDS`]`.len()`.
+pub const LIQUIDS: [&str; 5] = ["water", "lava", "sewage", "goo", "jjaro"];
+
+/// Index of a medium kind in [`LIQUIDS`] (unknown kinds get `LIQUIDS.len()`).
+pub fn liquid_index(kind: &str) -> u32 {
+    LIQUIDS.iter().position(|&k| k == kind).unwrap_or(LIQUIDS.len()) as u32
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -85,8 +98,14 @@ pub enum SurfaceKind {
 
 #[derive(Debug, Clone, Default)]
 pub struct CellMesh {
-    /// Range into `LevelMesh::indices`.
+    /// Range into `LevelMesh::indices`: opaque and alpha-tested geometry.
     pub indices: Range<u32>,
+    /// Blended see-through middles (glass, translucent textures), for the transparent pass.
+    pub glass: Range<u32>,
+    /// Liquid surface at the cell's medium height (one polygon facing up, one facing down), for
+    /// the transparent pass. Empty when the cell has no medium or it is not between floor and
+    /// ceiling.
+    pub liquid: Range<u32>,
     /// (kind, edge index or u32::MAX for floor/ceiling) for each emitted polygon.
     pub parts: Vec<(SurfaceKind, u32)>,
 }
@@ -143,15 +162,98 @@ impl LevelMesh {
 
     /// `material_layer[m]` is the texture array layer of material `m`, if it has one.
     pub fn build_textured(level: &Level, material_layer: &[Option<u32>]) -> LevelMesh {
+        LevelMesh::build_with(level, material_layer, &[])
+    }
+
+    /// Like [`LevelMesh::build_textured`]; `translucent_layer[l]` says texture layer `l` has real
+    /// partial alpha. Portal middles whose material is `kind: glass` or uses such a layer are
+    /// blended: they get [`INFO_BLEND`] in the opaque range and a copy in `CellMesh::glass`.
+    /// Opaque ranges come first in the index buffer and are the same as without blending.
+    pub fn build_with(level: &Level, material_layer: &[Option<u32>], translucent_layer: &[bool]) -> LevelMesh {
+        let blend: Vec<bool> = level
+            .materials
+            .iter()
+            .enumerate()
+            .map(|(i, mat)| {
+                let layer = material_layer.get(i).copied().flatten();
+                mat.kind.as_deref() == Some("glass") || layer.is_some_and(|l| translucent_layer.get(l as usize).copied().unwrap_or(false))
+            })
+            .collect();
         let mut m = LevelMesh::default();
         for (id, cell) in level.cells.iter().enumerate() {
             let start = m.indices.len() as u32;
             let mut parts = Vec::new();
-            m.add_cell(level, material_layer, id as CellId, cell, &mut parts);
+            m.add_cell(level, material_layer, &blend, id as CellId, cell, &mut parts);
             let end = m.indices.len() as u32;
-            m.cells.push(CellMesh { indices: start..end, parts });
+            m.cells.push(CellMesh { indices: start..end, glass: end..end, liquid: end..end, parts });
+        }
+        for (id, cell) in level.cells.iter().enumerate() {
+            let start = m.indices.len() as u32;
+            m.add_glass(level, material_layer, &blend, id as CellId, cell);
+            let mid = m.indices.len() as u32;
+            m.add_liquid(level, material_layer, id as CellId, cell);
+            let end = m.indices.len() as u32;
+            m.cells[id].glass = start..mid;
+            m.cells[id].liquid = mid..end;
         }
         m
+    }
+
+    fn cell_points(level: &Level, cell: &Cell) -> Vec<Vec2> {
+        cell.verts
+            .iter()
+            .map(|&v| {
+                let [x, y] = level.vertices.get(v as usize).copied().unwrap_or([0, 0]);
+                Vec2::new(x as f32, y as f32)
+            })
+            .collect()
+    }
+
+    /// Blended portal middles of `cell` (see [`LevelMesh::build_with`]), textured or not.
+    fn add_glass(&mut self, level: &Level, layers: &[Option<u32>], blend: &[bool], id: CellId, cell: &Cell) {
+        let pts = Self::cell_points(level, cell);
+        let n = pts.len();
+        if n < 3 {
+            return;
+        }
+        for (i, edge) in cell.edges.iter().enumerate().take(n) {
+            let (Some(nb), Some(s)) = (edge.neighbor.and_then(|nb| level.cells.get(nb as usize)), edge.wall.as_ref()) else { continue };
+            if !blend.get(s.material as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let (lo, hi) = cell.opening(nb);
+            let at = Self::attr(level, layers, Some(s), true);
+            self.wall(pts[i], pts[(i + 1) % n], lo as f64, hi as f64, &at, id);
+        }
+    }
+
+    /// Liquid surface of `cell` at its medium's height, facing up and down.
+    fn add_liquid(&mut self, level: &Level, layers: &[Option<u32>], id: CellId, cell: &Cell) {
+        let Some(med) = cell.medium.and_then(|m| level.media.get(m as usize)) else { return };
+        if med.height <= cell.floor_h || med.height >= cell.ceil_h {
+            return;
+        }
+        let pts = Self::cell_points(level, cell);
+        if pts.len() < 3 {
+            return;
+        }
+        let mat = med.material.and_then(|m| level.materials.get(m as usize).map(|mat| (m, mat)));
+        let layer = med.material.and_then(|m| layers.get(m as usize).copied().flatten()).map_or(NO_LAYER, |l| l.min(NO_LAYER - 1));
+        let at = Attr {
+            pbr: liquid_index(&med.kind),
+            material: mat.map_or(u32::MAX, |(m, _)| m),
+            color: med.color,
+            emissive: mat.map_or([0.0; 3], |(_, mat)| mat.emissive),
+            light: cell.floor.light.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT),
+            info: layer | (MODE_LIQUID << INFO_MODE_SHIFT),
+            offset: Vec2::ZERO,
+        };
+        let h = med.height as f64;
+        let u = UNITS as f32;
+        let ring: Vec<(Vec3, [f32; 2])> = pts.iter().map(|&p| (map_to_world(p.x as f64, p.y as f64, h), (p / u).to_array())).collect();
+        self.polygon(&ring, Vec3::Y, [1.0, 0.0, 0.0, 1.0], &at, id);
+        let rev: Vec<(Vec3, [f32; 2])> = ring.iter().rev().copied().collect();
+        self.polygon(&rev, -Vec3::Y, [1.0, 0.0, 0.0, -1.0], &at, id);
     }
 
     pub fn cell_range(&self, id: CellId) -> Option<Range<u32>> {
@@ -173,15 +275,8 @@ impl LevelMesh {
         Attr { pbr: pack_pbr(mat), material: s.material, color: mat.color, emissive: mat.emissive, light, info, offset: Vec2::new(s.offset[0] as f32, s.offset[1] as f32) }
     }
 
-    fn add_cell(&mut self, level: &Level, layers: &[Option<u32>], id: CellId, cell: &Cell, parts: &mut Vec<(SurfaceKind, u32)>) {
-        let pts: Vec<Vec2> = cell
-            .verts
-            .iter()
-            .map(|&v| {
-                let [x, y] = level.vertices.get(v as usize).copied().unwrap_or([0, 0]);
-                Vec2::new(x as f32, y as f32)
-            })
-            .collect();
+    fn add_cell(&mut self, level: &Level, layers: &[Option<u32>], blend: &[bool], id: CellId, cell: &Cell, parts: &mut Vec<(SurfaceKind, u32)>) {
+        let pts = Self::cell_points(level, cell);
         let n = pts.len();
         if n < 3 {
             return;
@@ -232,7 +327,10 @@ impl LevelMesh {
                     // See-through middle: alpha-tested, and only when textured (a flat-colour
                     // middle would hide the portal entirely, so it is skipped).
                     if let Some(s) = edge.wall.as_ref() {
-                        let at = attr(Some(s), true);
+                        let mut at = attr(Some(s), true);
+                        if blend.get(s.material as usize).copied().unwrap_or(false) {
+                            at.info |= INFO_BLEND;
+                        }
                         if at.info & INFO_LAYER_MASK != NO_LAYER && self.wall(a, b, lo, hi, &at, id) {
                             parts.push((SurfaceKind::Middle, i as u32));
                         }
@@ -317,6 +415,48 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Transparent geometry is appended after every opaque range: liquids only where a medium
+    /// lies between floor and ceiling (an up and a down copy), glass only on blended middles.
+    #[test]
+    fn transparent_ranges_follow_media_and_glass() {
+        let mut level = Level::from_json(include_str!("../../sl-app/testdata/rooms.json")).unwrap();
+        let (f, c) = (level.cells[0].floor_h, level.cells[0].ceil_h);
+        level.media = vec![
+            sl_map::Medium { kind: "water".into(), height: (f + c) / 2, color: [0.1, 0.2, 0.4], material: None },
+            sl_map::Medium { kind: "lava".into(), height: f - 10, color: [0.8, 0.2, 0.0], material: None },
+        ];
+        level.cells[0].medium = Some(0);
+        level.cells[1].medium = Some(1);
+        let mesh = LevelMesh::build(&level);
+        let opaque_end = mesh.cells.iter().map(|c| c.indices.end).max().unwrap();
+        let tris = 3 * (level.cells[0].verts.len() as u32 - 2);
+        for (id, cm) in mesh.cells.iter().enumerate() {
+            assert!(cm.glass.is_empty(), "rooms.json has no glass");
+            if id == 0 {
+                assert_eq!(cm.liquid.len() as u32, 2 * tris);
+                assert!(cm.liquid.start >= opaque_end);
+                for &i in &mesh.indices[cm.liquid.start as usize..cm.liquid.end as usize] {
+                    let v = &mesh.vertices[i as usize];
+                    assert_eq!((v.info >> INFO_MODE_SHIFT) & 3, MODE_LIQUID);
+                    assert_eq!(v.pos[1], (f + c) as f32 / 2.0 / UNITS as f32);
+                }
+            } else {
+                assert!(cm.liquid.is_empty(), "cell {id}: medium below the floor draws nothing");
+            }
+        }
+        // The hangar's observation window is blended glass, and only it.
+        let hangar = Level::from_json(include_str!("../../../levels/hangar.json")).unwrap();
+        let mesh = LevelMesh::build(&hangar);
+        let glass = hangar.materials.iter().position(|m| m.name == "observation_glass").unwrap() as u32;
+        let with_glass: Vec<usize> = (0..hangar.cells.len())
+            .filter(|&i| hangar.cells[i].edges.iter().any(|e| e.neighbor.is_some() && e.wall.as_ref().is_some_and(|w| w.material == glass)))
+            .collect();
+        assert!(!with_glass.is_empty());
+        for (i, cm) in mesh.cells.iter().enumerate() {
+            assert_eq!(!cm.glass.is_empty(), with_glass.contains(&i), "cell {i}");
         }
     }
 

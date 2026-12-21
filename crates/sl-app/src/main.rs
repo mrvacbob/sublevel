@@ -6,10 +6,10 @@
 //!                                     [--textures on|off] [--bright-bands on|off]
 //!                                     [--shadow-style on|off] [--glow on|off] [--time s]
 //!                                     [--materials on|off] [--texset file|orig|enh|remake]
-//!                                     [--sdr] [--frames N] [--capture-set dir]
+//!                                     [--transparent on|off] [--sdr] [--frames N] [--capture-set dir]
 //!
 //! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures, H bright
-//! bands, K shadow style, L glow masks, M materials, X texture set); P prints
+//! bands, K shadow style, L glow masks, M materials, O transparent pass, X texture set); P prints
 //! the full argument list for the current view. `--time` sets the light-animation clock for
 //! screenshots. `--sdr` forces SDR output in the window (HDR is used when the surface offers
 //! extended-range output). `--frames N` closes the window after N frames.
@@ -69,7 +69,7 @@ pub fn look_args(look: &Look) -> String {
     let onoff = |b: bool| if b { "on" } else { "off" };
     let bands = if look.bands == 0 { "off".to_string() } else { look.bands.to_string() };
     format!(
-        "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --shadow-style {} --glow {} --materials {} --time {:.2}",
+        "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --shadow-style {} --glow {} --materials {} --transparent {} --time {:.2}",
         look.bloom.name(),
         onoff(look.recede),
         onoff(look.textures),
@@ -77,6 +77,7 @@ pub fn look_args(look: &Look) -> String {
         onoff(look.shadow_style),
         onoff(look.glow),
         onoff(look.materials),
+        onoff(look.transparent),
         look.time
     )
 }
@@ -189,7 +190,12 @@ pub fn draw_list(level: &Level, mode: VisMode, pose: &Pose, (w, h): (u32, u32)) 
                 .collect()
         }
         VisMode::Bfs(d) => nav::bfs_cells(level, pose.cell, d).into_iter().map(DrawCell::unclipped).collect(),
-        VisMode::All => (0..level.cells.len() as CellId).map(DrawCell::unclipped).collect(),
+        // Camera cell first: the renderer takes the first draw as the camera's cell (underwater).
+        VisMode::All => std::iter::once(pose.cell)
+            .filter(|&c| (c as usize) < level.cells.len())
+            .chain((0..level.cells.len() as CellId).filter(|&c| c != pose.cell))
+            .map(DrawCell::unclipped)
+            .collect(),
     }
 }
 
@@ -215,7 +221,9 @@ fn usage() -> ! {
         "usage: sl-app <level.json> [--screenshot out.png] [--pos x,y,h] [--cell n] [--yaw r] [--pitch r]\n\
          \x20             [--size WxH] [--portal | --depth N | --all] [--bench N]\n\
          \x20             [--bands 3..8|off] [--bloom off|smooth|bands] [--desat on|off] [--textures on|off]\n\
-         \x20             [--bright-bands on|off] [--shadow-style on|off] [--glow on|off] [--time s] [--sdr] [--frames N]"
+         \x20             [--bright-bands on|off] [--shadow-style on|off] [--glow on|off] [--materials on|off]\n\
+         \x20             [--transparent on|off] [--texset file|orig|enh|remake] [--time s] [--sdr] [--frames N]\n\
+         \x20             [--capture-set dir]"
     );
     std::process::exit(2)
 }
@@ -280,6 +288,7 @@ fn parse_args() -> Args {
             "--shadow-style" => a.look.shadow_style = onoff(it.next()),
             "--glow" => a.look.glow = onoff(it.next()),
             "--materials" => a.look.materials = onoff(it.next()),
+            "--transparent" => a.look.transparent = onoff(it.next()),
             "--texset" => a.texset = it.next().as_deref().and_then(TexSet::parse).unwrap_or_else(|| usage()),
             "--capture-set" => a.capture_set = Some(it.next().unwrap_or_else(|| usage())),
             "--time" => a.look.time = num(it.next()),
