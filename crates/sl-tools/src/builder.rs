@@ -118,7 +118,7 @@ impl LevelBuilder {
     }
 
     pub fn light(&mut self, intensity: f32, color: [f32; 3]) -> LightId {
-        self.lights.push(Light { intensity, color, anim: None });
+        self.lights.push(Light { intensity, color, anim: None, channel: 0, flip_to: None, starts_off: false });
         (self.lights.len() - 1) as LightId
     }
 
@@ -137,7 +137,7 @@ impl LevelBuilder {
     }
 
     pub fn light_anim(&mut self, intensity: f32, color: [f32; 3], anim: LightAnim) -> LightId {
-        self.lights.push(Light { intensity, color, anim: Some(anim) });
+        self.lights.push(Light { intensity, color, anim: Some(anim), channel: 0, flip_to: None, starts_off: false });
         (self.lights.len() - 1) as LightId
     }
 
@@ -171,6 +171,7 @@ impl LevelBuilder {
             medium: None,
             platform: None,
             teleport: None,
+            trigger: None,
             tags: style.tags.clone(),
         });
         self.styles.push(style.clone());

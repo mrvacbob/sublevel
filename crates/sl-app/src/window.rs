@@ -188,7 +188,16 @@ impl App {
             self.accumulator = (self.accumulator + dt).min(0.25);
             let mut dirty = false;
             while self.accumulator >= sl_sim::DT {
-                dirty |= self.walker.tick(&mut self.level, direction, std::mem::take(&mut self.jump), fast > 1.0);
+                // A tap latches until a tick sees it; holding Space does not repeat (the sim
+                // wants a fresh press). E uses a wall panel; walking up to one also works.
+                let input = sl_sim::Input {
+                    direction,
+                    jump: std::mem::take(&mut self.jump) || k(KeyCode::Space),
+                    run: fast > 1.0,
+                    use_key: k(KeyCode::KeyE),
+                    yaw: Some(self.pose.yaw as f64),
+                };
+                dirty |= self.walker.tick_input(&mut self.level, &input);
                 self.accumulator -= sl_sim::DT;
             }
             self.pose.cell = self.walker.cell;

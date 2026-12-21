@@ -121,6 +121,27 @@ impl Level {
             if c.medium.is_some_and(|m| m as usize >= self.media.len()) {
                 push(Error, id, "invalid medium".into())
             }
+            let platform_cell = |t: u32| self.cells.get(t as usize).is_some_and(|x| x.platform.is_some());
+            if let Some(t) = c.trigger {
+                let ok = match t.effect {
+                    TriggerEffect::PlatformOn | TriggerEffect::PlatformOff => platform_cell(t.target),
+                    TriggerEffect::LightOn | TriggerEffect::LightOff => (t.target as usize) < self.lights.len(),
+                };
+                if !ok {
+                    push(Error, id, format!("trigger target {} is not a valid {:?} target", t.target, t.effect))
+                }
+            }
+            for (j, sw) in c.edges.iter().enumerate().filter_map(|(j, e)| Some((j, e.switch?))) {
+                let ok = match sw.kind {
+                    SwitchKind::Platform => platform_cell(sw.target),
+                    SwitchKind::Light => (sw.target as usize) < self.lights.len(),
+                    SwitchKind::Channel => sw.target != 0,
+                    _ => true,
+                };
+                if !ok {
+                    push(Error, id, format!("edge {j}: switch target {} is invalid for {:?}", sw.target, sw.kind))
+                }
+            }
             let mut points = vec![];
             for &v in &c.verts {
                 if let Some(&p) = self.vertices.get(v as usize) {

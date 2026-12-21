@@ -4,10 +4,10 @@
 //! original handedness under the native "+Y forward" convention. Polygons come out
 //! counter-clockwise, with edge data permuted to match when a polygon has to be reversed.
 
-use crate::raw::{RawLevel, RawObject, RawPoly, RawSide, Tex, NONE, UNONE};
+use crate::raw::{RawLevel, RawObject, RawPoly, RawSide, Tex, NONE, SIDE_PANEL, SIDE_REPAIR, UNONE};
 use sl_map::{
     Cell, Edge, Level, Light, LightAnim, LightAnimKind, Material, Medium, Platform, Spawn, Surface,
-    SurfaceMode, FORMAT_VERSION,
+    SurfaceMode, Switch, SwitchKind, Trigger, TriggerEffect, FORMAT_VERSION,
 };
 use crate::tex::{Orient, Rendered, TexKey, TextureSource};
 use std::collections::{BTreeMap, HashMap};
@@ -45,10 +45,16 @@ impl Report {
 // Static platform flag bits.
 const PF_INITIALLY_ACTIVE: u32 = 1 << 0;
 const PF_INITIALLY_EXTENDED: u32 = 1 << 1;
+const PF_ACTIVATES_ADJACENT_ON_DEACTIVATE: u32 = 1 << 4;
 const PF_FLOOR_TO_CEILING: u32 = 1 << 5;
 const PF_FROM_FLOOR: u32 = 1 << 6;
 const PF_FROM_CEILING: u32 = 1 << 7;
+const PF_ONCE: u32 = 1 << 10;
+const PF_ACTIVATES_LIGHT: u32 = 1 << 11;
+const PF_PLAYER_CONTROLLABLE: u32 = 1 << 13;
 const PF_NATIVE_HEIGHTS: u32 = 1 << 17;
+const PF_ACTIVATES_ADJACENT: u32 = 1 << 19;
+const PF_ACTIVATES_ADJACENT_EACH_LEVEL: u32 = 1 << 23;
 const PF_IS_DOOR: u32 = 1 << 26;
 
 const TICKS_PER_SECOND: i32 = 30;
@@ -442,7 +448,16 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
                 period: l.period_ticks.max(3) as f32 / TICKS_PER_SECOND as f32,
                 phase: 0.0,
             });
-            Light { intensity: l.rest, color: [1.0; 3], anim }
+            // The loaded look is the initial state; flipping goes to the other state's intensity.
+            let off = !l.initially_active;
+            Light {
+                intensity: l.rest,
+                color: [1.0; 3],
+                anim: if off { None } else { anim },
+                channel: l.tag.max(0) as u32,
+                flip_to: ((l.rest - l.alt).abs() > 1e-3).then_some(l.alt),
+                starts_off: off,
+            }
         })
         .collect();
     let media: Vec<Medium> = raw
@@ -478,6 +493,8 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
             (vertices.len() - 1) as u32
         })
     };
+
+    let nlights = lights.len();
 
     // Phase 2: cells.
     let mut cells: Vec<Cell> = Vec::with_capacity(next as usize);
@@ -526,6 +543,9 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
                         }
                     }
                 }
+            }
+            if let Some(s) = side {
+                edge.switch = switch_for(&mut cx, raw, &s, &polys, nlights);
             }
             edges.push(edge);
         }
@@ -624,7 +644,8 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
                 }
             }
         }
-        cells.push(Cell { verts, edges, floor_h, ceil_h, floor, ceiling, medium, platform, teleport, tags });
+        let trigger = trigger_for(&mut cx, p, &polys, np, nlights);
+        cells.push(Cell { verts, edges, floor_h, ceil_h, floor, ceiling, medium, platform, teleport, trigger, tags });
     }
 
     // Cells whose every edge is a portal have nothing to copy from; use their neighbours.
@@ -662,6 +683,8 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
         }
     }
 
+    resolve_operation(&mut cells, &mut cx.rep);
+
     // Spawn.
     let mut level = Level {
         version: FORMAT_VERSION,
@@ -677,8 +700,313 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
         level.spawns.push(sp);
     }
     level.materials = std::mem::take(&mut cx.mats.list);
+    if let Some(start) = level.spawns.first().map(|sp| sp.cell) {
+        unlock_stuck(&mut level, start, &mut cx.rep);
+    }
 
     (level, cx.rep)
+}
+
+/// Which platform-switch panel types exist: one per environment collection, as the standard
+/// control panel table lays them out. Light switches sit one below, tag switches ("channel") one
+/// above, terminals three above; destroyable wires are tag switches too.
+const PLATFORM_PANELS: [i16; 5] = [5, 14, 25, 36, 47];
+const WIRE_PANELS: [i16; 5] = [9, 20, 31, 42, 53];
+/// First-generation maps use their own, smaller table.
+const M1_PLATFORM_PANELS: [i16; 2] = [5, 12];
+const M1_LIGHT_PANELS: [i16; 2] = [4, 11];
+const M1_TERMINAL_PANELS: [i16; 2] = [8, 13];
+
+/// The native switch for a control panel on `s`, if it has one. Targets are validated here only
+/// for range; whether a platform target really moves is checked once all cells exist.
+fn switch_for(cx: &mut Ctx, raw: &RawLevel, s: &RawSide, polys: &[Poly], nlights: usize) -> Option<Switch> {
+    if s.flags & SIDE_PANEL == 0 {
+        return None;
+    }
+    let t = s.panel_type;
+    let perm = s.panel_perm;
+    let m1 = raw.data_version == 0;
+    #[derive(PartialEq)]
+    enum Class {
+        Platform,
+        Light,
+        Channel,
+        Terminal,
+        Recharger,
+        Other,
+    }
+    let class = if s.flags & SIDE_REPAIR != 0 {
+        Class::Recharger
+    } else if m1 {
+        if M1_PLATFORM_PANELS.contains(&t) {
+            Class::Platform
+        } else if M1_LIGHT_PANELS.contains(&t) {
+            Class::Light
+        } else if M1_TERMINAL_PANELS.contains(&t) {
+            Class::Terminal
+        } else {
+            Class::Other
+        }
+    } else if PLATFORM_PANELS.contains(&t) {
+        Class::Platform
+    } else if PLATFORM_PANELS.contains(&t.saturating_add(1)) {
+        Class::Light
+    } else if PLATFORM_PANELS.contains(&t.saturating_sub(1)) || WIRE_PANELS.contains(&t) {
+        Class::Channel
+    } else if PLATFORM_PANELS.contains(&t.saturating_sub(3)) {
+        Class::Terminal
+    } else if (0..=3).contains(&t) {
+        Class::Recharger
+    } else {
+        Class::Other
+    };
+    let switch = match class {
+        Class::Platform => match usize::try_from(perm).ok().and_then(|d| polys.get(d)).filter(|p| p.ok) {
+            Some(p) => Switch { kind: SwitchKind::Platform, target: p.cell },
+            None => {
+                cx.rep.bump("switch_platform_target_invalid");
+                return None;
+            }
+        },
+        Class::Light => {
+            if usize::try_from(perm).is_ok_and(|l| l < nlights) {
+                Switch { kind: SwitchKind::Light, target: perm as u32 }
+            } else {
+                cx.rep.bump("switch_light_target_invalid");
+                return None;
+            }
+        }
+        Class::Channel => {
+            if perm <= 0 {
+                cx.rep.bump("switch_channel_zero");
+                return None;
+            }
+            Switch { kind: SwitchKind::Channel, target: perm as u32 }
+        }
+        Class::Terminal => Switch { kind: SwitchKind::Terminal, target: 0 },
+        Class::Recharger => Switch { kind: SwitchKind::Recharger, target: 0 },
+        Class::Other => Switch { kind: SwitchKind::Other, target: 0 },
+    };
+    cx.rep.bump(match switch.kind {
+        SwitchKind::Platform => "switches_platform",
+        SwitchKind::Light => "switches_light",
+        SwitchKind::Channel => "switches_channel",
+        SwitchKind::Terminal => "switches_terminal",
+        SwitchKind::Recharger => "switches_recharger",
+        SwitchKind::Other => "switches_other",
+    });
+    Some(switch)
+}
+
+/// Trigger polygons: types 7/9 name the platform polygon to start/stop, 6/8 the light to
+/// switch on/off (all through the polygon's permutation).
+fn trigger_for(cx: &mut Ctx, p: &RawPoly, polys: &[Poly], np: usize, nlights: usize) -> Option<Trigger> {
+    let (effect, light, name) = match p.ptype {
+        6 => (TriggerEffect::LightOn, true, "triggers_light_on"),
+        7 => (TriggerEffect::PlatformOn, false, "triggers_platform_on"),
+        8 => (TriggerEffect::LightOff, true, "triggers_light_off"),
+        9 => (TriggerEffect::PlatformOff, false, "triggers_platform_off"),
+        _ => return None,
+    };
+    let d = usize::try_from(p.permutation).ok()?;
+    let target = if light {
+        (d < nlights).then_some(d as u32)
+    } else {
+        (d < np).then(|| polys[d].ok.then_some(polys[d].cell)).flatten()
+    };
+    match target {
+        Some(target) => {
+            cx.rep.bump(name);
+            Some(Trigger { effect, target })
+        }
+        None => {
+            cx.rep.bump("trigger_target_invalid");
+            None
+        }
+    }
+}
+
+/// Drop switch and trigger targets that turned out not to be platforms, then make sure no
+/// platform is left that nothing can ever start: one that is not player-controllable and that no
+/// switch, trigger, channel or chain reaches keeps proximity operation (it would otherwise be
+/// unreachable in a viewer without monsters).
+fn resolve_operation(cells: &mut [Cell], rep: &mut Report) {
+    let n = cells.len();
+    let is_plat: Vec<bool> = cells.iter().map(|c| c.platform.is_some()).collect();
+    let mut operated = vec![false; n];
+    let mut channels: Vec<u32> = Vec::new();
+    for c in cells.iter_mut() {
+        for e in &mut c.edges {
+            if let Some(sw) = e.switch {
+                match sw.kind {
+                    SwitchKind::Platform if !is_plat.get(sw.target as usize).copied().unwrap_or(false) => {
+                        e.switch = None;
+                        rep.bump("switch_platform_target_not_a_platform");
+                    }
+                    SwitchKind::Platform => operated[sw.target as usize] = true,
+                    SwitchKind::Channel => channels.push(sw.target),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(t) = c.trigger {
+            let platform_effect = matches!(t.effect, TriggerEffect::PlatformOn | TriggerEffect::PlatformOff);
+            if platform_effect && !is_plat.get(t.target as usize).copied().unwrap_or(false) {
+                c.trigger = None;
+                rep.bump("trigger_target_not_a_platform");
+            } else if platform_effect {
+                operated[t.target as usize] = true;
+            }
+        }
+    }
+    for (i, c) in cells.iter().enumerate() {
+        if c.platform.as_ref().is_some_and(|p| p.channel != 0 && channels.contains(&p.channel)) {
+            operated[i] = true;
+        }
+    }
+    // Chains: an operated (or self-operating) platform starts its neighbours.
+    for _ in 0..4 {
+        for i in 0..n {
+            let Some(p) = &cells[i].platform else { continue };
+            if p.chain && (p.auto || operated[i]) {
+                for nb in cells[i].edges.iter().filter_map(|e| e.neighbor) {
+                    operated[nb as usize] = true;
+                }
+            }
+        }
+    }
+    for (i, c) in cells.iter_mut().enumerate() {
+        if let Some(p) = &mut c.platform {
+            if !p.auto && !operated[i] {
+                p.auto = true;
+                rep.bump("platform_unoperated_made_auto");
+            } else if !p.auto {
+                rep.bump("platform_needs_switch_or_trigger");
+            }
+        }
+    }
+}
+
+/// Standing room the player needs, and the highest step a jump gets up (map units), as in
+/// `sl-sim`.
+const WALK_HEIGHT: i32 = 819;
+const WALK_CLIMB: i32 = 1311;
+
+/// Cells the player can walk to from `start`, with platforms in `open` (and platforms that work
+/// by themselves) passable and other platforms shut.
+fn walk_region(level: &Level, start: usize, open: &[bool]) -> Vec<bool> {
+    let n = level.cells.len();
+    let mut seen = vec![false; n];
+    let mut stack = vec![start];
+    seen[start] = true;
+    let usable = |c: usize| level.cells[c].platform.as_ref().is_none_or(|p| p.auto || open[c]);
+    while let Some(a) = stack.pop() {
+        let ca = &level.cells[a];
+        let mut next: Vec<usize> = ca.teleport.map(|t| t as usize).into_iter().collect();
+        for (i, e) in ca.edges.iter().enumerate() {
+            let Some(b) = e.neighbor.map(|b| b as usize) else { continue };
+            let (Some(cb), Some(&p), Some(&q)) = (
+                level.cells.get(b),
+                level.vertices.get(ca.verts[i] as usize),
+                level.vertices.get(ca.verts[(i + 1) % ca.verts.len()] as usize),
+            ) else {
+                continue;
+            };
+            let len = ((p[0] - q[0]) as f64).hypot((p[1] - q[1]) as f64);
+            let through = if ca.platform.is_some() || cb.platform.is_some() {
+                usable(a) && usable(b)
+            } else {
+                ca.ceil_h.min(cb.ceil_h) - ca.floor_h.max(cb.floor_h) >= WALK_HEIGHT && cb.floor_h - ca.floor_h <= WALK_CLIMB
+            };
+            if through && len >= 100.0 {
+                next.push(b);
+            }
+        }
+        for b in next {
+            if b < n && !seen[b] {
+                seen[b] = true;
+                stack.push(b);
+            }
+        }
+    }
+    seen
+}
+
+/// A viewer has no puzzle progress, so a platform that only switches operate must not seal the
+/// level. Play the switches out from the player start: platforms whose switch or trigger is
+/// reachable open, and what they open exposes more. If the walkable region stops growing while
+/// platforms that need operating still border it, those platforms go back to proximity
+/// operation (`auto`), and the game goes on from there.
+fn unlock_stuck(level: &mut Level, start: u32, rep: &mut Report) {
+    let n = level.cells.len();
+    let start = start as usize;
+    if start >= n {
+        return;
+    }
+    let mut open = vec![false; n];
+    loop {
+        let region = walk_region(level, start, &open);
+        // Operators reachable from the region open their platforms.
+        let mut opened = false;
+        let mut channels: Vec<u32> = Vec::new();
+        // Operating a platform that ends up shut (a pillar rising to the ceiling) opens nothing.
+        let mut open_now = |t: usize, open: &mut Vec<bool>, opened: &mut bool| {
+            let ends_open = level.cells.get(t).is_some_and(|c| {
+                c.platform.as_ref().is_some_and(|p| {
+                    p.is_door
+                        || p.ceil_to.unwrap_or(c.ceil_h) - p.floor_to.unwrap_or(c.floor_h) >= WALK_HEIGHT
+                })
+            });
+            if ends_open && t < open.len() && !open[t] {
+                open[t] = true;
+                *opened = true;
+            }
+        };
+        for (ci, c) in level.cells.iter().enumerate() {
+            if let Some(t) = c.trigger.filter(|t| t.effect == TriggerEffect::PlatformOn)
+                && region[ci]
+            {
+                open_now(t.target as usize, &mut open, &mut opened);
+            }
+            // A panel works from its own cell or from the next one (a niche too low to enter).
+            let near = region[ci] || c.edges.iter().filter_map(|e| e.neighbor).any(|b| region[b as usize]);
+            for sw in c.edges.iter().filter_map(|e| e.switch).filter(|_| near) {
+                match sw.kind {
+                    SwitchKind::Platform => open_now(sw.target as usize, &mut open, &mut opened),
+                    SwitchKind::Channel => channels.push(sw.target),
+                    _ => {}
+                }
+            }
+        }
+        for ci in 0..n {
+            if level.cells[ci].platform.as_ref().is_some_and(|p| p.channel != 0 && channels.contains(&p.channel)) {
+                open_now(ci, &mut open, &mut opened);
+            }
+        }
+        for ci in 0..n {
+            if open[ci] && level.cells[ci].platform.as_ref().is_some_and(|p| p.chain) {
+                for b in level.cells[ci].edges.iter().filter_map(|e| e.neighbor) {
+                    open_now(b as usize, &mut open, &mut opened);
+                }
+            }
+        }
+        if opened {
+            continue;
+        }
+        // Stuck: free the shut platforms that border the region.
+        let mut freed = false;
+        for ci in 0..n {
+            let shut = level.cells[ci].platform.as_ref().is_some_and(|p| !p.auto && !open[ci]);
+            if shut && level.cells[ci].edges.iter().filter_map(|e| e.neighbor).any(|b| region[b as usize]) {
+                level.cells[ci].platform.as_mut().unwrap().auto = true;
+                rep.bump("platform_made_auto_to_unseal_level");
+                freed = true;
+            }
+        }
+        if !freed {
+            return;
+        }
+    }
 }
 
 fn check_poly(raw: &RawLevel, p: &RawPoly) -> Result<bool, String> {
@@ -800,6 +1128,7 @@ fn platform_for(cx: &mut Ctx, pi: usize, p: &RawPoly, adj: &[usize], opts: &Opti
     // "Extended" is closed for doors; for lifts it is the raised floor.
     let ext = (if from_floor { max_f } else { fh }, if from_ceil { min_c } else { ch });
     let con = (if from_floor { min_f } else { fh }, if from_ceil { max_c } else { ch });
+    let mut swapped = false;
     let (mut rest, mut other) = if is_door && !opts.closed_doors {
         (con, ext)
     } else if extended {
@@ -811,12 +1140,21 @@ fn platform_for(cx: &mut Ctx, pi: usize, p: &RawPoly, adj: &[usize], opts: &Opti
         // A lift whose initial state fills the room: rest at the other end instead.
         cx.rep.bump("platform_rest_swapped_for_headroom");
         std::mem::swap(&mut rest, &mut other);
+        // It starts shut and opens when operated: a door in all but name.
+        swapped = true;
     }
     let plat = Platform {
         floor_to: from_floor.then_some(other.0),
         ceil_to: from_ceil.then_some(other.1),
         speed: speed as i32 * TICKS_PER_SECOND,
-        is_door,
+        is_door: is_door || swapped,
+        // Filled in below once the whole level is known.
+        auto: flags & PF_PLAYER_CONTROLLABLE != 0,
+        start_active: flags & PF_INITIALLY_ACTIVE != 0,
+        channel: cx.raw.plats.iter().find(|r| r.polygon as usize == pi && r.polygon >= 0).map_or(0, |r| r.tag.max(0) as u32),
+        chain: flags & (PF_ACTIVATES_ADJACENT | PF_ACTIVATES_ADJACENT_ON_DEACTIVATE | PF_ACTIVATES_ADJACENT_EACH_LEVEL) != 0,
+        once: flags & PF_ONCE != 0,
+        drives_light: flags & PF_ACTIVATES_LIGHT != 0,
     };
     Some((rest.0, rest.1, plat))
 }

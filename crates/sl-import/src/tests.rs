@@ -337,3 +337,55 @@ fn first_game_shapes_resource_fork_and_opcode_rle() {
     let bm = f.collection(17).unwrap().bitmap(0).unwrap();
     assert_eq!((bm.width, bm.height), (2, 2));
 }
+
+#[test]
+fn switches_triggers_and_platform_flags_are_imported() {
+    use crate::raw::{RawPlat, RawSide, Tex, SIDE_PANEL};
+    let file = WadFile::parse(container(&two_square_level(), "Pair")).unwrap();
+    let mut raw = RawLevel::read(&file, 0).unwrap();
+    // Polygon 1 is a lift that only a switch or trigger operates; polygon 0 triggers it, and a
+    // platform-switch panel on polygon 0's first line also points at it.
+    raw.polys[1].ptype = 5;
+    raw.polys[0].ptype = 7;
+    raw.polys[0].permutation = 1;
+    raw.plats.push(RawPlat {
+        ptype: 3,
+        speed: 10,
+        max_height: 1000,
+        min_height: 256,
+        flags: 1 << 6, // comes from floor, not player-controllable
+        polygon: 1,
+        tag: 4,
+        extents: None,
+    });
+    let tex = Tex { x0: 0, y0: 0, texture: 0xffff };
+    raw.sides.push(RawSide {
+        stype: 0,
+        flags: SIDE_PANEL,
+        primary: tex,
+        secondary: tex,
+        transparent: tex,
+        primary_xfer: 0,
+        secondary_xfer: 0,
+        transparent_xfer: 0,
+        primary_light: -1,
+        secondary_light: -1,
+        transparent_light: -1,
+        panel_type: 5,
+        panel_perm: 1,
+    });
+    raw.lines[0].cw_side = 0;
+    let (level, _) = convert(&raw, &Options::default());
+    let plat = level.cells[1].platform.as_ref().unwrap();
+    assert!(!plat.auto && plat.channel == 4);
+    let t = level.cells[0].trigger.unwrap();
+    assert_eq!((t.effect, t.target), (sl_map::TriggerEffect::PlatformOn, 1));
+    let sw = level.cells[0].edges.iter().find_map(|e| e.switch).unwrap();
+    assert_eq!((sw.kind, sw.target), (sl_map::SwitchKind::Platform, 1));
+    assert!(level.validate().iter().all(|i| i.severity != sl_map::Severity::Error), "{:?}", level.validate());
+    // Targets that are not platforms are dropped rather than left dangling.
+    raw.plats.clear();
+    raw.polys[1].ptype = 0;
+    let (level, _) = convert(&raw, &Options::default());
+    assert!(level.cells[0].trigger.is_none() && level.cells[0].edges.iter().all(|e| e.switch.is_none()));
+}

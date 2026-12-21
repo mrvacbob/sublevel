@@ -9,6 +9,9 @@
 //!   Edge `i` of a cell runs from `verts[i]` to `verts[(i + 1) % n]`.
 //! - Cells may overlap in XY, and even in XYZ. Space is defined by connectivity through
 //!   portals, never by position alone. Anything positioned in the world carries a `CellId`.
+//! - Operation: platforms with `auto` (default) run when stepped on or approached. Others are started
+//!   by a wall [`Switch`] on an edge, a [`Trigger`] cell, a [`Platform::channel`] shared with a
+//!   `Channel` switch, or by a neighbour's [`Platform::chain`]. Lights flip the same way.
 //! - On-disk form is JSON via serde (`Level::from_json` / `to_json`). Unknown fields are
 //!   rejected so typos surface early; additions bump `FORMAT_VERSION`.
 
@@ -59,8 +62,32 @@ pub struct Cell {
     /// Teleporter: standing in this cell moves the player to the centre of the destination cell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teleport: Option<CellId>,
+    /// Trigger cell: when the player enters it, something else switches on or off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<Trigger>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+}
+
+/// What entering a trigger cell does. Fires once per entry, not while standing in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Trigger {
+    pub effect: TriggerEffect,
+    /// A [`CellId`] (a cell with a `platform`) for the platform effects, a [`LightId`] for the
+    /// light effects.
+    pub target: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerEffect {
+    /// Start the target platform (a door opens, a lift runs).
+    PlatformOn,
+    /// Stop it: a door closes, a lift returns to rest.
+    PlatformOff,
+    LightOn,
+    LightOff,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -80,6 +107,38 @@ pub struct Edge {
     /// Portal edge: wall between this cell's floor and a higher neighbour floor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lower: Option<Surface>,
+    /// A panel on this face of the wall (the face seen from inside this cell). The player
+    /// operates it by pressing "use" within reach while facing it, or by walking up to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<Switch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Switch {
+    pub kind: SwitchKind,
+    /// `Platform`: a [`CellId`] of a cell with a `platform`. `Light`: a [`LightId`].
+    /// `Channel`: the channel number (non-zero), see [`Platform::channel`] and [`Light::channel`].
+    /// Other kinds: unused, 0.
+    #[serde(default)]
+    pub target: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchKind {
+    /// Toggles one platform.
+    Platform,
+    /// Toggles one light.
+    Light,
+    /// Toggles every platform and light that carries the channel number.
+    Channel,
+    /// A terminal. Tagged only; nothing happens yet.
+    Terminal,
+    /// A health or oxygen recharger. Tagged only.
+    Recharger,
+    /// Any other panel (pattern buffer, unknown). Tagged only.
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -153,6 +212,30 @@ pub struct Light {
     /// Optional animation between `intensity` and `alt_intensity`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anim: Option<LightAnim>,
+    /// Channel number (0 = none): a `Channel` switch with the same number flips this light.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub channel: u32,
+    /// Intensity after a flip (light switch, trigger or channel); flipping again restores
+    /// `intensity`. Absent: flipping goes to 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flip_to: Option<f32>,
+    /// The light starts in its off state, so the first flip turns it on. `intensity` and `anim`
+    /// describe the look as loaded.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub starts_off: bool,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+fn is_true(v: &bool) -> bool {
+    *v
+}
+fn yes() -> bool {
+    true
 }
 
 fn white() -> [f32; 3] {
@@ -202,6 +285,25 @@ pub struct Platform {
     pub speed: i32,
     #[serde(default)]
     pub is_door: bool,
+    /// Stepping on or walking up to it operates it by itself (the common door or lift).
+    /// When false only switches, triggers, its channel and chaining operate it.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub auto: bool,
+    /// Runs one cycle at level start without anyone touching it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub start_active: bool,
+    /// Channel number (0 = none), see [`SwitchKind::Channel`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub channel: u32,
+    /// When it starts moving it also starts the platforms in cells next to it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub chain: bool,
+    /// Works once: the first time it is started it goes out (door open, lift up) and stays.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub once: bool,
+    /// Starting or stopping it flips the light on its floor or ceiling surface.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub drives_light: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
