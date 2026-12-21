@@ -4,7 +4,7 @@
 //! original handedness under the native "+Y forward" convention. Polygons come out
 //! counter-clockwise, with edge data permuted to match when a polygon has to be reversed.
 
-use crate::raw::{RawLevel, RawObject, RawPoly, RawSide, Tex, NONE, SIDE_PANEL, SIDE_REPAIR, UNONE};
+use crate::raw::{RawLevel, RawObject, RawPoly, RawSide, Tex, NONE, SIDE_PANEL, UNONE};
 use sl_map::{
     Cell, Edge, Level, Light, LightAnim, LightAnimKind, Material, Medium, Platform, Spawn, Surface,
     SurfaceMode, Switch, SwitchKind, Trigger, TriggerEffect, FORMAT_VERSION,
@@ -704,25 +704,31 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
     (level, cx.rep)
 }
 
-/// Which platform-switch panel types exist: one per environment collection, as the standard
-/// control panel table lays them out. Light switches sit one below, tag switches ("channel") one
-/// above, terminals three above; destroyable wires are tag switches too.
-const PLATFORM_PANELS: [i16; 5] = [5, 14, 25, 36, 47];
-const WIRE_PANELS: [i16; 5] = [9, 20, 31, 42, 53];
-/// First-generation maps use their own, smaller table.
-const M1_PLATFORM_PANELS: [i16; 2] = [5, 12];
-const M1_LIGHT_PANELS: [i16; 2] = [4, 11];
-const M1_TERMINAL_PANELS: [i16; 2] = [8, 13];
+/// Control panel classes, as the engine numbers them: 0-3 rechargers (oxygen, 1x/2x/3x shield),
+/// 4 light switch, 5 platform switch, 6 tag switch, 7 pattern buffer, 8 terminal.
+/// `control_panel_type` indexes a fixed table of panel definitions (one block per wall
+/// collection), not the side's texture, so one table per map generation is enough.
+/// Second-generation table: water, then lava, sewage, pfhor and jjaro blocks of 11.
+const PANEL_CLASS: [u8; 54] = [
+    0, 1, 2, 6, 4, 5, 6, 7, 8, 6, // water (3: chip slot, 9: destroyable wires; both tag switches)
+    1, 2, 3, 4, 5, 6, 7, 8, 0, 6, 6, // lava
+    1, 2, 3, 4, 5, 6, 7, 8, 0, 6, 6, // sewage
+    1, 2, 3, 4, 5, 6, 7, 8, 0, 6, 6, // pfhor
+    1, 2, 3, 4, 5, 6, 7, 8, 0, 6, 6, // jjaro
+];
+/// First-generation table (as the compatibility scripts for those maps define it).
+const M1_PANEL_CLASS: [u8; 14] = [0, 1, 2, 3, 4, 5, 7, 6, 8, 6, 2, 3, 5, 7];
 
 /// The native switch for a control panel on `s`, if it has one. Targets are validated here only
 /// for range; whether a platform target really moves is checked once all cells exist.
+/// (The side's "repair" flag marks a switch that must be flipped to finish the level; it does not
+/// change what the panel is.)
 fn switch_for(cx: &mut Ctx, raw: &RawLevel, s: &RawSide, polys: &[Poly], nlights: usize) -> Option<Switch> {
     if s.flags & SIDE_PANEL == 0 {
         return None;
     }
-    let t = s.panel_type;
     let perm = s.panel_perm;
-    let m1 = raw.data_version == 0;
+    let table: &[u8] = if raw.data_version == 0 { &M1_PANEL_CLASS } else { &PANEL_CLASS };
     #[derive(PartialEq)]
     enum Class {
         Platform,
@@ -732,30 +738,13 @@ fn switch_for(cx: &mut Ctx, raw: &RawLevel, s: &RawSide, polys: &[Poly], nlights
         Recharger,
         Other,
     }
-    let class = if s.flags & SIDE_REPAIR != 0 {
-        Class::Recharger
-    } else if m1 {
-        if M1_PLATFORM_PANELS.contains(&t) {
-            Class::Platform
-        } else if M1_LIGHT_PANELS.contains(&t) {
-            Class::Light
-        } else if M1_TERMINAL_PANELS.contains(&t) {
-            Class::Terminal
-        } else {
-            Class::Other
-        }
-    } else if PLATFORM_PANELS.contains(&t) {
-        Class::Platform
-    } else if PLATFORM_PANELS.contains(&t.saturating_add(1)) {
-        Class::Light
-    } else if PLATFORM_PANELS.contains(&t.saturating_sub(1)) || WIRE_PANELS.contains(&t) {
-        Class::Channel
-    } else if PLATFORM_PANELS.contains(&t.saturating_sub(3)) {
-        Class::Terminal
-    } else if (0..=3).contains(&t) {
-        Class::Recharger
-    } else {
-        Class::Other
+    let class = match usize::try_from(s.panel_type).ok().and_then(|t| table.get(t)) {
+        Some(0..=3) => Class::Recharger,
+        Some(4) => Class::Light,
+        Some(5) => Class::Platform,
+        Some(6) => Class::Channel,
+        Some(8) => Class::Terminal,
+        _ => Class::Other,
     };
     let switch = match class {
         Class::Platform => match usize::try_from(perm).ok().and_then(|d| polys.get(d)).filter(|p| p.ok) {
