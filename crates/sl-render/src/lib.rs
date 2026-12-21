@@ -15,7 +15,9 @@
 //!
 //! Nothing here blocks: no `poll(Wait)`, no buffer mapping. Readback lives with the caller.
 
+pub mod lights;
 pub mod mesh;
+pub mod rt;
 pub mod textures;
 
 use std::ops::Range;
@@ -178,6 +180,39 @@ impl BloomMode {
     }
 }
 
+/// Where surface light comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightMode {
+    /// The level's flat per-surface brightness with a fixed world key and the camera fill light.
+    Authored,
+    /// Emitters inferred at load (see [`lights`]), normalised to the authored light.
+    Inferred,
+}
+
+impl LightMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            LightMode::Authored => "authored",
+            LightMode::Inferred => "inferred",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<LightMode> {
+        match s {
+            "authored" => Some(LightMode::Authored),
+            "inferred" => Some(LightMode::Inferred),
+            _ => None,
+        }
+    }
+
+    pub fn next(self) -> LightMode {
+        match self {
+            LightMode::Authored => LightMode::Inferred,
+            LightMode::Inferred => LightMode::Authored,
+        }
+    }
+}
+
 /// Look parameters that are not part of the camera.
 #[derive(Debug, Clone, Copy)]
 pub struct Look {
@@ -243,6 +278,11 @@ pub struct Look {
     /// middles (back to front by cell), and a full-screen tint while the camera is submerged.
     /// Off, the frame is exactly the opaque scene (glass falls back to alpha-test cutout).
     pub transparent: bool,
+    /// Light model; [`LightMode::Authored`] renders exactly as before inferred lights existed.
+    pub lights: LightMode,
+    /// Ray-query shadows for inferred lights (sun and the strongest few emitters per pixel).
+    /// Ignored when the device has no ray queries.
+    pub shadows: bool,
 }
 
 /// Number of steps above `Look::bright_threshold` when bright bands are on. Must match the
@@ -284,6 +324,8 @@ impl Default for Look {
             bright_top: 1.55,
             bright_tint: [1.15, 1.02, 0.82],
             transparent: true,
+            lights: LightMode::Authored,
+            shadows: true,
         }
     }
 }
@@ -420,6 +462,32 @@ struct CellMedium {
     color: [f32; 3],
 }
 
+/// What inferred-light setup found, for logs and reports.
+#[derive(Debug, Clone, Default)]
+pub struct LightInfo {
+    pub stats: lights::Stats,
+    pub emitters: usize,
+    pub sun: Option<lights::Sun>,
+    /// Ray-query shadows available (acceleration structure built).
+    pub ray_query: bool,
+    pub shadow_triangles: u32,
+    /// Overlap layers in the acceleration structure (1 when no cells overlap).
+    pub shadow_layers: u32,
+    pub as_millis: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LightGlobals {
+    sun_dir: [f32; 4],
+    sun_col: [f32; 4],
+    sky_col: [f32; 4],
+    params: [f32; 4],
+}
+
+/// Most shadow rays per pixel for emitters (the sun gets its own).
+const SHADOW_RAYS: f32 = 3.0;
+
 /// Per-cell index ranges.
 #[derive(Debug, Clone, Default)]
 struct CellRanges {
@@ -432,11 +500,19 @@ pub struct Renderer {
     output_format: wgpu::TextureFormat,
     scene_pipeline: wgpu::RenderPipeline,
     glass_pipeline: wgpu::RenderPipeline,
+    /// `fs_main` / `fs_glass` specialised for inferred lights.
+    scene_inferred_pipeline: wgpu::RenderPipeline,
+    glass_inferred_pipeline: wgpu::RenderPipeline,
     liquid_pipeline: wgpu::RenderPipeline,
     underwater_pipeline: wgpu::RenderPipeline,
     depth_bgl: wgpu::BindGroupLayout,
     cell_media: Vec<Option<CellMedium>>,
     translucent_layer: Vec<bool>,
+    /// Inferred lights: emitters, per-cell lists, portals, sun (group 3).
+    light_bg: wgpu::BindGroup,
+    light_info: LightInfo,
+    /// Kept alive for `light_bg`.
+    _ray_scene: Option<rt::RayScene>,
     /// Fills pixels no cell covered with the level's sky (when it has a textured one).
     backdrop_pipeline: wgpu::RenderPipeline,
     sky_layer: Option<u32>,
@@ -728,7 +804,18 @@ impl Renderer {
         let translucent_layer: Vec<bool> = textures.images.iter().map(|i| i.has_partial_alpha()).collect();
         let mesh = LevelMesh::build_with(level, &material_layer, &translucent_layer);
 
-        let scene_shader = device.create_shader_module(wgpu::include_wgsl!("scene.wgsl"));
+        let (shadow_layers, shadow_masks) = rt::overlap_layers(level);
+        let ray_scene = rt::build(device, queue, &mesh, &shadow_layers);
+        let rq = ray_scene.is_some();
+        let scene_src = if rq {
+            format!("enable wgpu_ray_query;\n{}{}", include_str!("scene.wgsl"), include_str!("shadow_rq.wgsl"))
+        } else {
+            format!("{}{}", include_str!("scene.wgsl"), include_str!("shadow_none.wgsl"))
+        };
+        let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(scene_src.into()),
+        });
         let tonemap_shader = device.create_shader_module(wgpu::include_wgsl!("tonemap.wgsl"));
         let bloom_shader = device.create_shader_module(wgpu::include_wgsl!("bloom.wgsl"));
 
@@ -842,15 +929,16 @@ impl Renderer {
                 count: None,
             }],
         });
+        let (light_bgl, light_bg, light_info) = Self::light_setup(device, level, textures, ray_scene.as_ref(), &shadow_masks);
         let trans_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("transparent"),
-            bind_group_layouts: &[Some(&globals_bgl), Some(&clip_bgl), Some(&depth_bgl)],
+            bind_group_layouts: &[Some(&globals_bgl), Some(&clip_bgl), Some(&depth_bgl), Some(&light_bgl)],
             immediate_size: 0,
         });
 
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene"),
-            bind_group_layouts: &[Some(&globals_bgl), Some(&clip_bgl)],
+            bind_group_layouts: &[Some(&globals_bgl), Some(&clip_bgl), None, Some(&light_bgl)],
             immediate_size: 0,
         });
         let tonemap_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -869,7 +957,7 @@ impl Renderer {
             4 => Float32x3, 5 => Uint32, 6 => Uint32, 7 => Uint32,
             8 => Float32x4, 9 => Uint32, 10 => Uint32
         ];
-        let scene_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let scene_pipeline_for = |fs: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("scene"),
             layout: Some(&scene_layout),
             vertex: wgpu::VertexState {
@@ -898,13 +986,15 @@ impl Renderer {
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &scene_shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(fs),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
             cache: None,
         });
+        let scene_pipeline = scene_pipeline_for("fs_main");
+        let scene_inferred_pipeline = scene_pipeline_for("fs_main_inferred");
         let backdrop_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sky backdrop"),
             layout: Some(&scene_layout),
@@ -980,6 +1070,7 @@ impl Renderer {
             })
         };
         let glass_pipeline = trans_pipeline("glass", "fs_glass");
+        let glass_inferred_pipeline = trans_pipeline("glass inferred", "fs_glass_inferred");
         let liquid_pipeline = trans_pipeline("liquid", "fs_liquid");
         let underwater_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("underwater"),
@@ -1035,11 +1126,16 @@ impl Renderer {
             output_format,
             scene_pipeline,
             glass_pipeline,
+            scene_inferred_pipeline,
+            glass_inferred_pipeline,
             liquid_pipeline,
             underwater_pipeline,
             depth_bgl,
             cell_media: Self::media(level),
             translucent_layer,
+            light_bg,
+            light_info,
+            _ray_scene: ray_scene,
             backdrop_pipeline,
             sky_layer,
             tonemap_pipeline,
@@ -1064,6 +1160,80 @@ impl Renderer {
             debug_output: DebugOutput::Shaded,
             look: Look::default(),
         }
+    }
+
+    /// Derive inferred lights and upload them: (layout, bind group, info). With `ray` the
+    /// layout also carries the acceleration structure for shadow rays.
+    fn light_setup(
+        device: &wgpu::Device,
+        level: &Level,
+        textures: &LevelTextures,
+        ray: Option<&rt::RayScene>,
+        shadow_masks: &[u8],
+    ) -> (wgpu::BindGroupLayout, wgpu::BindGroup, LightInfo) {
+        let inf = lights::infer(level, textures);
+        let storage = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let mut entries = vec![uniform_entry(0, wgpu::ShaderStages::FRAGMENT), storage(1), storage(2), storage(3), storage(4), storage(6)];
+        if ray.is_some() {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
+                count: None,
+            });
+        }
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("inferred lights"), entries: &entries });
+        let (sun_dir, sun_col) = match inf.sun {
+            Some(s) => ([s.dir.x, s.dir.y, s.dir.z, 1.0], [s.color[0], s.color[1], s.color[2], lights::SUN_K * inf.sky_scale]),
+            None => ([0.0, 1.0, 0.0, 0.0], [0.0; 4]),
+        };
+        let lgl = LightGlobals {
+            sun_dir,
+            sun_col,
+            sky_col: [inf.sky_color[0], inf.sky_color[1], inf.sky_color[2], lights::SKY_K * inf.sky_scale],
+            params: [lights::AMBIENT_INDOOR, lights::AMBIENT_SKY, lights::LIFT, SHADOW_RAYS],
+        };
+        let buf = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let ubuf = buf("light globals", bytemuck::bytes_of(&lgl), wgpu::BufferUsages::UNIFORM);
+        let st = wgpu::BufferUsages::STORAGE;
+        let ebuf = buf("emitters", bytemuck::cast_slice(&inf.emitter_words(level)), st);
+        let (cells, list, refs) = inf.cell_words(shadow_masks);
+        let rbuf = buf("light portal refs", bytemuck::cast_slice(&refs), st);
+        let cbuf = buf("cell lights", bytemuck::cast_slice(&cells), st);
+        let lbuf = buf("light entries", bytemuck::cast_slice(&list), st);
+        let pbuf = buf("light portals", bytemuck::cast_slice(&inf.portal_words()), st);
+        let mut bg_entries = vec![
+            wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: ebuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: cbuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: lbuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: pbuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 6, resource: rbuf.as_entire_binding() },
+        ];
+        if let Some(r) = ray {
+            bg_entries.push(wgpu::BindGroupEntry { binding: 5, resource: r.tlas.as_binding() });
+        }
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("inferred lights"), layout: &bgl, entries: &bg_entries });
+        let info = LightInfo {
+            emitters: inf.emitters.len(),
+            sun: inf.sun,
+            ray_query: ray.is_some(),
+            shadow_triangles: ray.map_or(0, |r| r.triangles),
+            shadow_layers: ray.map_or(0, |r| r.layers),
+            as_millis: ray.map_or(0.0, |r| r.millis),
+            stats: inf.stats,
+        };
+        (bgl, bg, info)
+    }
+
+    /// What inferred-light setup derived at load.
+    pub fn light_info(&self) -> &LightInfo {
+        &self.light_info
     }
 
     fn clip_buffer(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, records: u64) -> (wgpu::Buffer, wgpu::BindGroup) {
@@ -1263,6 +1433,7 @@ impl Renderer {
         let aspect = t.size.0 as f32 / t.size.1 as f32;
 
         let on = |b: bool| if b { 1.0 } else { 0.0 };
+        let inferred = look.lights == LightMode::Inferred;
         let vp = camera.view_proj(aspect);
         let globals = Globals {
             view_proj: vp.to_cols_array_2d(),
@@ -1274,8 +1445,8 @@ impl Renderer {
             warm: [look.warm_key[0], look.warm_key[1], look.warm_key[2], look.warm_strength],
             look2: [on(look.bright_bands), look.bright_threshold, BRIGHT_STEPS as f32, look.bright_top],
             look3: [look.headlight_falloff, on(look.shadow_style), on(look.glow && look.textures), look.glow_gain],
-            look4: [look.desat_amount, look.desat_start, look.dim_floor, 0.0],
-            look5: [on(look.materials && look.textures), self.debug_output as u32 as f32, on(transparent), 0.0],
+            look4: [look.desat_amount, look.desat_start, look.dim_floor, on(inferred && look.shadows && self.light_info.ray_query)],
+            look5: [on(look.materials && look.textures), self.debug_output as u32 as f32, on(transparent), on(inferred)],
             look6: underwater.map_or([0.0; 4], |m| [m.color[0], m.color[1], m.color[2], 0.0]),
             look7: underwater.map_or([0.0, -1.0, 0.0, 0.0], |m| [m.height, m.kind as f32, 1.0, 0.0]),
             bright_tint: [look.bright_tint[0], look.bright_tint[1], look.bright_tint[2], self.sky_layer.map_or(-1.0, |l| l as f32)],
@@ -1329,8 +1500,9 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.scene_pipeline);
+            pass.set_pipeline(if inferred { &self.scene_inferred_pipeline } else { &self.scene_pipeline });
             pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(3, &self.light_bg, &[]);
             pass.set_vertex_buffer(0, self.vbuf.slice(..));
             pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             for (r, offset, [x, y, w, h]) in &draws {
@@ -1373,6 +1545,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_bind_group(2, &t.depth_bg, &[]);
+            pass.set_bind_group(3, &self.light_bg, &[]);
             if underwater.is_some() {
                 // Fog first, up to the surface; surfaces drawn after fog themselves.
                 pass.set_pipeline(&self.underwater_pipeline);
@@ -1396,7 +1569,8 @@ impl Renderer {
                         continue;
                     }
                     if current != Some(liquid) {
-                        pass.set_pipeline(if liquid { &self.liquid_pipeline } else { &self.glass_pipeline });
+                        let glass = if inferred { &self.glass_inferred_pipeline } else { &self.glass_pipeline };
+                        pass.set_pipeline(if liquid { &self.liquid_pipeline } else { glass });
                         current = Some(liquid);
                     }
                     pass.draw_indexed(range.clone(), 0, 0..1);

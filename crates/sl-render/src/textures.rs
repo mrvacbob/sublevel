@@ -139,7 +139,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<Image, String> {
     Ok(Image { width: w, height: h, rgba })
 }
 
-fn srgb_to_linear(c: u8) -> f32 {
+pub(crate) fn srgb_to_linear(c: u8) -> f32 {
     let c = c as f32 / 255.0;
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }

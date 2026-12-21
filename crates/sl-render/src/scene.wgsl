@@ -29,13 +29,14 @@ struct Globals {
     look2: vec4<f32>,
     // x headlight falloff exponent, y shadow style on, z glow on, w glow gain.
     look3: vec4<f32>,
-    // x desaturation amount at the recede distance, y desaturation start, z dim floor.
+    // x desaturation amount at the recede distance, y desaturation start, z dim floor,
+    // w shadow rays on (inferred lights with ray queries).
     look4: vec4<f32>,
     // rgb bright-band tint, a backdrop sky layer (negative: none, draw the clear colour).
     bright_tint: vec4<f32>,
     inv_view_proj: mat4x4<f32>,
     // x materials on (0/1), y debug output (0 shaded, 1 albedo, 2 emissive, 3 normal,
-    // 4 depth, 5 cell id), z transparent pass on (0/1).
+    // 4 depth, 5 cell id), z transparent pass on (0/1), w inferred lights on (0/1).
     look5: vec4<f32>,
     // Underwater: rgb colour of the liquid the camera is in.
     look6: vec4<f32>,
@@ -61,6 +62,177 @@ struct Clip {
 };
 
 @group(1) @binding(0) var<uniform> clip: Clip;
+
+// ---- Inferred lights (see sl-render/src/lights.rs) --------------------------------------------
+// Emitters derived at load (glow-mask blobs, emissive surfaces, lava, fills), a sun and sky fill,
+// per-cell emitter lists with the portal each emitter's light enters the cell through. Shadow
+// rays come from `shadow_ray`, appended to this file: a ray query against the level, or 1.0
+// when the adapter has no ray queries.
+
+struct LightGlobals {
+    // xyz toward the sun, w 1 when the level has one.
+    sun_dir: vec4<f32>,
+    // rgb sun colour, a strength (times the surface's authored light).
+    sun_col: vec4<f32>,
+    // rgb sky fill colour, a strength.
+    sky_col: vec4<f32>,
+    // x indoor ambient share, y sky-cell ambient share, z lift of the authored light, w most shadow rays per pixel
+    // for emitters.
+    params: vec4<f32>,
+};
+
+struct Emitter {
+    // xyz position, w range.
+    p: vec4<f32>,
+    // rgb colour times strength (at the light's reference intensity), w softening radius squared.
+    c: vec4<f32>,
+    // xyz emission lobe (direction times directionality), w authored light id (bits).
+    d: vec4<f32>,
+    // x 1 / the light's reference intensity (its animation scales the emitter by current / ref).
+    r: vec4<f32>,
+};
+
+@group(3) @binding(0) var<uniform> lg: LightGlobals;
+@group(3) @binding(1) var<storage, read> emitters: array<Emitter>;
+// Per cell: x first entry, y entry count | flags << 16 (1 sky, 2 near sky) | shadow ray mask << 24
+// (skips overlapping cells' geometry), z sky amount (f32 bits), w the lifted authored target the
+// emitters were solved for (f32 bits).
+@group(3) @binding(2) var<storage, read> cell_lights: array<vec4<u32>>;
+// x emitter, y portals the light may enter the cell through: offset << 4 | count into
+// `portal_refs` (NO_PORTAL: the emitter's own cell).
+@group(3) @binding(3) var<storage, read> light_entries: array<vec2<u32>>;
+// Two per portal: (a.x, a.z, b.x, b.z), (lo, hi, 0, 0), world units.
+@group(3) @binding(4) var<storage, read> portals: array<vec4<f32>>;
+@group(3) @binding(6) var<storage, read> portal_refs: array<u32>;
+
+const NO_PORTAL: u32 = 0xffffffffu;
+// What is left of the camera fill light with inferred lights (added unbanded: no rings).
+const INF_HEAD: f32 = 0.2;
+// Ambient ("bounce") tint: slightly cool, so lit faces read warmer than shadowed ones.
+const AMB_TINT: vec3<f32> = vec3<f32>(0.86, 0.95, 1.12);
+// Sky surfaces sit at this depth with inferred lights, behind every real surface; depth-based
+// effects treat anything at or past SKY_TEST as open sky.
+const SKY_DEPTH: f32 = 0.9999995;
+const SKY_TEST: f32 = 0.999999;
+
+// The segment from `x` to `p` passes through portal `pi` (mirrors `lights::portal_pass`).
+fn portal_pass(pi: u32, x: vec3<f32>, p: vec3<f32>) -> bool {
+    let ab = portals[pi * 2u];
+    let lh = portals[pi * 2u + 1u];
+    let d = p.xz - x.xz;
+    let e = ab.zw - ab.xy;
+    let den = d.x * e.y - d.y * e.x;
+    if abs(den) < 1e-6 {
+        return false;
+    }
+    let ax = ab.xy - x.xz;
+    let t = (ax.x * e.y - ax.y * e.x) / den;
+    let s = (ax.x * d.y - ax.y * d.x) / den;
+    let y = x.y + (p.y - x.y) * t;
+    return t >= -0.02 && t <= 1.02 && s >= -0.02 && s <= 1.02 && y >= lh.x - 0.02 && y <= lh.y + 0.02;
+}
+
+struct Lit {
+    rgb: vec3<f32>,
+    // Direction of the strongest direct light (for highlights) and its intensity.
+    key: vec3<f32>,
+    key_i: f32,
+};
+
+// Sum of everything lighting point `x` of cell `cell` (geometric normal `ng`, shading normal
+// `nm`, the surface's authored light `lv`), unbanded, linear RGB.
+// `light` is the surface's authored light id: emitters animated by the same light are not
+// animated again (the per-surface ratio below already follows it).
+fn inferred_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lv: vec4<f32>, light: u32, shadows: bool) -> Lit {
+    var o: Lit;
+    let cl = cell_lights[min(cell, arrayLength(&cell_lights) - 1u)];
+    let sky = bitcast<f32>(cl.z);
+    let flags = (cl.y >> 16u) & 0xffu;
+    let count = cl.y & 0xffffu;
+    let mask = cl.y >> 24u;
+    // Authored light lifted toward full (lights::lift): the target the emitters were solved for.
+    let lifted = lg.params.z + (1.0 - lg.params.z) * lv.w;
+    let auth = lv.rgb * lifted;
+    // Surfaces keep their authored brightness relative to the cell the emitters were solved for.
+    let ratio = clamp(lifted / bitcast<f32>(cl.w), 0.25, 4.0);
+    let sky_cell = (flags & 1u) != 0u;
+    let amb_k = select(lg.params.x, lg.params.y, sky_cell);
+    var sum = auth * (amb_k * (0.7 + 0.3 * dot(nm, KEY_DIR))) * AMB_TINT;
+    var best = 0.0;
+    var key = KEY_DIR;
+    let origin = x + ng * 0.01;
+    if sky > 0.0 {
+        sum += auth * lg.sky_col.rgb * (lg.sky_col.w * sky * (0.75 + 0.25 * nm.y));
+        let sd = lg.sun_dir.xyz;
+        let ndl = max(dot(nm, sd), 0.0) * step(0.0, dot(ng, sd));
+        let sun_ok = lg.sun_dir.w > 0.5 && (sky_cell || (shadows && (flags & 2u) != 0u));
+        if sun_ok && ndl > 0.0 {
+            var sh = 1.0;
+            if shadows {
+                sh = shadow_ray(origin, sd, 400.0, mask);
+            }
+            let s = lg.sun_col.w * ndl * sh;
+            sum += auth * lg.sun_col.rgb * s;
+            best = s * max(auth.r, max(auth.g, auth.b));
+            key = sd;
+        }
+    }
+    var rays = 0u;
+    let max_rays = u32(lg.params.w);
+    let nl = min(MAX_LIGHTS, u32(g.look1.w));
+    for (var k = 0u; k < count; k++) {
+        let en = light_entries[cl.x + k];
+        let e = emitters[en.x];
+        let d = e.p.xyz - x;
+        let d2 = dot(d, d);
+        let r2 = e.p.w * e.p.w;
+        if d2 >= r2 || d2 < 1e-8 {
+            continue;
+        }
+        let dist = sqrt(d2);
+        let l = d / dist;
+        let ndl = max(dot(nm, l), 0.0) * step(0.0, dot(ng, l));
+        if ndl <= 0.0 {
+            continue;
+        }
+        let q = d2 / r2;
+        let w1 = max(1.0 - q * q, 0.0);
+        let lobe = 1.0 - length(e.d.xyz) + max(dot(e.d.xyz, -l), 0.0);
+        let lid = bitcast<u32>(e.d.w);
+        let anim = select(1.0, lights[min(lid, MAX_LIGHTS - 1u)].w * e.r.x, lid < nl && lid != light) * ratio;
+        let f = w1 * w1 / (d2 + e.c.w) * lobe * ndl * anim;
+        if f <= 0.0 {
+            continue;
+        }
+        if en.y != NO_PORTAL {
+            var through = false;
+            for (var j = 0u; j < (en.y & 15u); j++) {
+                if portal_pass(portal_refs[(en.y >> 4u) + j], x, e.p.xyz) {
+                    through = true;
+                    break;
+                }
+            }
+            if !through {
+                continue;
+            }
+        }
+        var c = e.c.rgb * f;
+        if shadows && rays < max_rays && max(c.r, max(c.g, c.b)) > 0.015 {
+            rays += 1u;
+            c *= shadow_ray(origin, l, dist - 0.08, mask);
+        }
+        sum += c;
+        let m = max(c.r, max(c.g, c.b));
+        if m > best {
+            best = m;
+            key = l;
+        }
+    }
+    o.rgb = sum;
+    o.key = key;
+    o.key_i = best;
+    return o;
+}
 
 const NO_LIGHT: u32 = 0xffffffffu;
 const NO_LAYER: u32 = 0xffffu;
@@ -164,6 +336,10 @@ fn fs_backdrop(i: BackOut) -> @location(0) vec4<f32> {
 fn vs_main(v: VsIn) -> VsOut {
     var o: VsOut;
     o.clip = g.view_proj * vec4<f32>(v.pos, 1.0);
+    if g.look5.w > 0.5 && ((v.info >> 16u) & 3u) == MODE_SKY {
+        // Sky is infinitely far: keep it behind everything for depth-based effects.
+        o.clip.z = o.clip.w * SKY_DEPTH;
+    }
     o.world = v.pos;
     o.normal = v.normal;
     o.uv = v.uv;
@@ -232,19 +408,32 @@ fn sharp_uv(uv: vec2<f32>, size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec
     return (base + 0.5 + a) / size;
 }
 
+// Authored and inferred lights are separate entry points (separate pipelines), so the authored
+// shader specialises to exactly the code it had before inferred lights existed.
 @fragment
 fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
-    return shade(i, false);
+    return shade(i, false, false);
+}
+
+@fragment
+fn fs_main_inferred(i: VsOut) -> @location(0) vec4<f32> {
+    return shade(i, false, true);
 }
 
 // Blended portal middles (glass, translucent textures), back to front after the opaque scene.
 @fragment
 fn fs_glass(i: VsOut) -> @location(0) vec4<f32> {
-    return shade(i, true);
+    return shade(i, true, false);
+}
+
+@fragment
+fn fs_glass_inferred(i: VsOut) -> @location(0) vec4<f32> {
+    return shade(i, true, true);
 }
 
 // Opaque surfaces, or with `glass` the blended copy of a glass / translucent middle (alpha out).
-fn shade(i: VsOut, glass: bool) -> vec4<f32> {
+// `inferred`: light from inferred emitters, sun and sky instead of the authored light.
+fn shade(i: VsOut, glass: bool, inferred: bool) -> vec4<f32> {
     let time = g.cam_pos.w;
     let mode = (i.info >> 16u) & 3u;
     let is_sky = mode == MODE_SKY;
@@ -305,7 +494,24 @@ fn shade(i: VsOut, glass: bool) -> vec4<f32> {
     let head_t = clamp(1.0 - dist / max(g.look0.w, 1e-3), 0.0, 1.0);
     // The headlight only fills dark surfaces, so its stepped falloff (rings) shows where it's dark.
     let head = g.look0.z * shade * pow(head_t, g.look3.x) * clamp(1.0 - 1.6 * lv.w, 0.0, 1.0);
-    let intensity = max(authored, head);
+    // Inferred lights: the full lighting sum, banded afterwards by its brightest channel.
+    var inf_rgb = vec3<f32>(0.0);
+    var key_dir = KEY_DIR;
+    var key_i = lv.w;
+    var inf_i = 0.0;
+    if inferred && !is_sky {
+        let r = inferred_light(i.cell, i.world, n, nm, lv, i.light, g.look4.w > 0.5);
+        inf_rgb = r.rgb;
+        key_dir = r.key;
+        key_i = r.key_i;
+        inf_i = max(r.rgb.r, max(r.rgb.g, r.rgb.b));
+    }
+    // (Authored and inferred keep separate expressions so authored output stays bit-identical to
+    // the renderer before inferred lights.)
+    var intensity = max(authored, head);
+    if inferred {
+        intensity = inf_i;
+    }
     let bands = g.look0.x;
     let edge = fwidth(sqrt(max(intensity, 0.0)) * bands);
 
@@ -397,7 +603,12 @@ fn shade(i: VsOut, glass: bool) -> vec4<f32> {
     // From the authored light only: following the headlight's rings would draw a camera-centred
     // boundary in texture sharpness across a flat wall.
     let authored_band = band(authored, bands, fwidth(sqrt(max(authored, 0.0)) * bands));
-    let shadow = g.look3.y * (1.0 - smoothstep(0.10, 0.62, max(authored_band, g.look0.y)));
+    // Inferred lights have no camera term in the sum, so their own bands drive it.
+    var style_band = authored_band;
+    if inferred {
+        style_band = banded;
+    }
+    let shadow = g.look3.y * (1.0 - smoothstep(0.10, 0.62, max(style_band, g.look0.y)));
     if shadow > 0.0 {
         if has_tex {
             // Quieten texture noise: +1.5 mip bias, then pull contrast toward the local midtone.
@@ -410,30 +621,57 @@ fn shade(i: VsOut, glass: bool) -> vec4<f32> {
     }
     let key = smoothstep(0.50, 0.95, lit) * g.warm.a;
     let bt = mix(vec3<f32>(1.0), g.bright_tint.rgb, bright_step);
-    let light_rgb = lv.rgb * lit * mix(vec3<f32>(1.0), g.warm.rgb, key) * tint * bt;
+    // Inferred: the sum's colour (max channel 1) carries the band level; a faint, unbanded camera
+    // fill keeps the darkest corners readable without drawing camera-centred rings.
+    var chroma = lv.rgb;
+    var light_rgb = lv.rgb * lit * mix(vec3<f32>(1.0), g.warm.rgb, key) * tint * bt;
+    if inferred {
+        chroma = (inf_rgb + vec3<f32>(0.002)) / (inf_i + 0.002);
+        light_rgb = chroma * lit * mix(vec3<f32>(1.0), g.warm.rgb, key) * tint * bt;
+        light_rgb += vec3<f32>(g.look0.z * INF_HEAD * pow(head_t, g.look3.x) * clamp(1.0 - 2.5 * inf_i, 0.0, 1.0));
+    }
     var c = a * light_rgb;
     if mat_on && (i.pbr & 0x100000u) != 0u {
-        let rough = max(f32(i.pbr & 255u) / 255.0, 0.04);
-        let metal = f32((i.pbr >> 8u) & 255u) / 255.0;
         let kind = (i.pbr >> 16u) & 15u;
+        // Inferred lights gate highlights by material kind: none on stone / concrete / organic,
+        // crisp on bare metal, glass and liquid.
+        let dull = inferred && (kind == 3u || kind == 4u || kind == 5u);
+        let crisp = inferred && (kind == 1u || kind == 6u || kind == 7u);
+        var rough = max(f32(i.pbr & 255u) / 255.0, 0.04);
+        if crisp {
+            rough = min(rough, 0.22);
+        }
+        let metal = f32((i.pbr >> 8u) & 255u) / 255.0;
         // Metals keep some diffuse (their look lives in the albedo) and tint the highlight.
         c *= 1.0 - 0.35 * metal;
         let v = -dir;
         let shin = 2.0 / (rough * rough * rough * rough) - 2.0;
         let f0 = mix(vec3<f32>(0.04), max(albedo, vec3<f32>(0.04)), metal);
         let gloss = (1.0 - rough) * (1.0 - rough);
-        // Warm key (fixed world direction), scaled by the surface's own light.
-        let hk = normalize(KEY_DIR + v);
-        let sk = pow(max(dot(nm, hk), 0.0), shin) * max(dot(nm, KEY_DIR), 0.0);
         // Camera fill: light from the eye, fading like the headlight.
         let sh = pow(max(dot(nm, v), 0.0), shin) * pow(head_t, g.look3.x);
-        var spec = (sk * lv.w * 1.2 + sh * g.look0.z * 0.25) * gloss;
+        var spec: f32;
+        if inferred {
+            // The strongest inferred light, at its own intensity.
+            let hk = normalize(key_dir + v);
+            let sk = pow(max(dot(nm, hk), 0.0), shin) * max(dot(nm, key_dir), 0.0);
+            spec = (sk * min(key_i, 2.0) * 1.2 + sh * g.look0.z * INF_HEAD * 0.25) * gloss * select(1.0, 0.0, dull);
+        } else {
+            // Warm key (fixed world direction), scaled by the surface's own light.
+            let hk = normalize(KEY_DIR + v);
+            let sk = pow(max(dot(nm, hk), 0.0), shin) * max(dot(nm, KEY_DIR), 0.0);
+            spec = (sk * lv.w * 1.2 + sh * g.look0.z * 0.25) * gloss;
+        }
         // Hard cel glint only where the normal map bends the surface (bevels, seams): the
         // highlight snaps to one flat level instead of a gradient.
         spec = mix(spec, step(0.3, spec) * min(spec * 1.5, 0.6), step(0.5, bumped) * 0.5);
         // Screens / liquids: keep the sheen subtle on emitters, full on liquids.
         let k_amt = select(1.0, 0.4, kind == 8u);
-        c += f0 * lv.rgb * mix(vec3<f32>(1.0), g.warm.rgb, 0.5) * spec * k_amt * 2.5;
+        if inferred {
+            c += f0 * chroma * mix(vec3<f32>(1.0), g.warm.rgb, 0.5) * spec * k_amt * 2.5;
+        } else {
+            c += f0 * lv.rgb * mix(vec3<f32>(1.0), g.warm.rgb, 0.5) * spec * k_amt * 2.5;
+        }
     }
     // Architecture recedes with distance: none close up, then desaturated and dimmed. Smooth
     // and after banding, so it never draws arcs.
@@ -553,7 +791,7 @@ fn fs_underwater(i: BackOut) -> @location(0) vec4<f32> {
     let d = textureLoad(depth_tex, vec2<i32>(i.clip.xy), 0);
     let far = world_at(i.clip.xy, d);
     let v = far - g.cam_pos.xyz;
-    let dist = select(length(v), 1e4, d >= 1.0);
+    let dist = select(length(v), 1e4, d >= SKY_TEST);
     let dir = normalize(v);
     // Travel inside the liquid ends where the ray leaves through the surface plane.
     var wd = dist;
@@ -602,7 +840,7 @@ fn fs_liquid(i: VsOut) -> @location(0) vec4<f32> {
     // depth-based opacity: shallow edges clear, deep parts dense, stepped in three.
     let d = textureLoad(depth_tex, vec2<i32>(i.clip.xy), 0);
     let behind = world_at(i.clip.xy, d);
-    let thick = select(length(behind - i.world), 1e3, d >= 1.0);
+    let thick = select(length(behind - i.world), 1e3, d >= SKY_TEST);
     let opac = 1.0 - exp(-thick * prm.x);
     let opac_e = fwidth(opac);
     let deep = steps(opac, 3.0, opac_e);

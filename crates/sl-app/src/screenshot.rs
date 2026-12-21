@@ -20,7 +20,31 @@ pub fn run(
 ) -> Result<(), String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let g = pollster::block_on(gpu::init(instance, None))?;
+    let t_load = std::time::Instant::now();
     let mut renderer = Renderer::new(&g.device, &g.queue, level, textures, FORMAT);
+    let li = renderer.light_info();
+    eprintln!(
+        "renderer setup {:.1} ms; inferred lights: {} emitters ({} fixtures, {} liquid, {} fills), {} sky cells, sun {}, solve error {:.2}, derive {:.1} ms; ray query {} ({} triangles, AS build {:.1} ms)",
+        t_load.elapsed().as_secs_f64() * 1000.0,
+        li.emitters,
+        li.stats.fixtures,
+        li.stats.liquids,
+        li.stats.fills,
+        li.stats.sky_cells,
+        li.sun.map_or("none".to_string(), |s| format!(
+            "{} dir {:.2},{:.2},{:.2} (found {:.0} deg)",
+            if s.from_sky { "from sky" } else { "fallback" },
+            s.dir.x,
+            s.dir.y,
+            s.dir.z,
+            s.found_elevation
+        )),
+        li.stats.mean_error,
+        li.stats.millis,
+        if li.ray_query { "on" } else { "off" },
+        li.shadow_triangles,
+        li.as_millis
+    );
     renderer.look = look;
 
     let target = g.device.create_texture(&wgpu::TextureDescriptor {
