@@ -35,8 +35,12 @@ struct Globals {
     bright_tint: vec4<f32>,
     inv_view_proj: mat4x4<f32>,
     // x materials on (0/1), y debug output (0 shaded, 1 albedo, 2 emissive, 3 normal,
-    // 4 depth, 5 cell id).
+    // 4 depth, 5 cell id), z transparent pass on (0/1).
     look5: vec4<f32>,
+    // Underwater: rgb colour of the liquid the camera is in.
+    look6: vec4<f32>,
+    // Underwater: x surface height (world units), y liquid kind (-1: not submerged), z on (0/1).
+    look7: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -62,6 +66,8 @@ const NO_LIGHT: u32 = 0xffffffffu;
 const NO_LAYER: u32 = 0xffffu;
 const MODE_SKY: u32 = 1u;
 const MODE_ANIMATED: u32 = 2u;
+const INFO_BLEND: u32 = 0x80000u;
+const KIND_GLASS: u32 = 6u;
 const PI: f32 = 3.14159265;
 const SKY_REPEATS: f32 = 4.0;
 // Vertical angle (radians) the sky image spans, centred on the horizon. Wide enough that the
@@ -228,6 +234,17 @@ fn sharp_uv(uv: vec2<f32>, size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec
 
 @fragment
 fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
+    return shade(i, false);
+}
+
+// Blended portal middles (glass, translucent textures), back to front after the opaque scene.
+@fragment
+fn fs_glass(i: VsOut) -> @location(0) vec4<f32> {
+    return shade(i, true);
+}
+
+// Opaque surfaces, or with `glass` the blended copy of a glass / translucent middle (alpha out).
+fn shade(i: VsOut, glass: bool) -> vec4<f32> {
     let time = g.cam_pos.w;
     let mode = (i.info >> 16u) & 3u;
     let is_sky = mode == MODE_SKY;
@@ -305,6 +322,10 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     // they use explicit levels / gradients).
     let fp = max(length(duv_dx * size), length(duv_dy * size));
     let lod = log2(max(fp, 1e-4));
+    // Glass: two cel reflection streaks running diagonally across the pane (surface space).
+    let streak_x = (i.uv.x + i.uv.y * 0.55) * 0.42;
+    let streak_s = fract(streak_x);
+    let streak_w = fwidth(streak_x) + 1e-4;
 
     for (var k = 0u; k < min(clip.count.x, MAX_CLIP_PLANES); k++) {
         let p = clip.planes[k];
@@ -312,9 +333,19 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
             discard;
         }
     }
-    // Any texture with alpha is alpha-tested (cutout `_t` layers on portal middles, mostly).
-    if has_tex && texel.a < 0.5 {
-        discard;
+    if glass {
+        if has_tex && texel.a < 0.02 {
+            discard;
+        }
+    } else {
+        // Blended surfaces are drawn by the transparent pass when it is on.
+        if g.look5.z > 0.5 && (i.info & INFO_BLEND) != 0u {
+            discard;
+        }
+        // Any texture with alpha is alpha-tested (cutout `_t` layers on portal middles, mostly).
+        if has_tex && texel.a < 0.5 {
+            discard;
+        }
     }
     let albedo = select(i.color, texel.rgb, has_tex);
     let dbg = u32(g.look5.y);
@@ -418,5 +449,239 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     if has_tex && g.look3.z > 0.5 {
         c += albedo * (g.look3.w * glow_m * (1.0 - 0.5 * fog));
     }
-    return vec4<f32>(c, 1.0);
+    if !glass {
+        return vec4<f32>(c, 1.0);
+    }
+    // Translucent textures keep their own alpha. Glass is a tinted pane: thin face on, denser
+    // toward grazing angles (stepped), with two hard reflection streaks of the warm key.
+    if ((i.pbr >> 16u) & 15u) != KIND_GLASS {
+        return vec4<f32>(c, texel.a);
+    }
+    let cover = select(1.0, smoothstep(0.02, 0.5, texel.a), has_tex);
+    let facing = abs(dot(n, dir));
+    let fres = pow(1.0 - facing, 3.0);
+    let fres_step = 0.5 * (step(0.18, fres) + step(0.5, fres));
+    let aa = streak_w;
+    let streak = max(
+        smoothstep(0.10 - aa, 0.10, streak_s) * (1.0 - smoothstep(0.19, 0.19 + aa, streak_s)),
+        smoothstep(0.25 - aa, 0.25, streak_s) * (1.0 - smoothstep(0.28, 0.28 + aa, streak_s)),
+    );
+    // Textured glass (bars, frosted panes) keeps its texture readable; plain panes are thinner
+    // and carry stronger streaks.
+    let base_a = select(0.28, 0.62, has_tex);
+    let streak_k = select(0.75, 0.3, has_tex);
+    let sheen = lv.rgb * mix(vec3<f32>(1.0), g.warm.rgb, 0.7) * max(lit, 0.35) * (1.0 - fog) * mix(vec3<f32>(1.0), albedo * 2.0 + 0.3, 0.5 * f32(has_tex));
+    let col = c + sheen * (0.12 * fres_step + streak_k * streak);
+    let alpha = clamp(base_a + 0.4 * fres_step + 0.5 * streak_k * streak, 0.0, 0.95) * cover;
+    return vec4<f32>(col, alpha);
+}
+
+// ---- Liquids and the underwater tint (transparent pass) --------------------------------------
+
+@group(2) @binding(0) var depth_tex: texture_depth_2d;
+
+// World position of the opaque scene under framebuffer pixel `frag` at NDC depth `d`.
+fn world_at(frag: vec2<f32>, d: f32) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(depth_tex));
+    let ndc = vec2<f32>(frag.x / size.x * 2.0 - 1.0, 1.0 - frag.y / size.y * 2.0);
+    let w = g.inv_view_proj * vec4<f32>(ndc, d, 1.0);
+    return w.xyz / w.w;
+}
+
+fn hash2(p: vec2<f32>) -> f32 {
+    var h = vec2<u32>(vec2<i32>(floor(p)) + vec2<i32>(4096));
+    var x = h.x * 0x8da6b343u ^ h.y * 0xd8163841u;
+    x = (x ^ (x >> 13u)) * 0x2c1b3c6du;
+    x = x ^ (x >> 15u);
+    return f32(x & 0xffffu) / 65535.0;
+}
+
+// Smooth value noise, 0..1.
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash2(i);
+    let b = hash2(i + vec2<f32>(1.0, 0.0));
+    let c = hash2(i + vec2<f32>(0.0, 1.0));
+    let d = hash2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Per liquid kind (water, lava, sewage, goo, jjaro, other): x absorption per world unit (opacity
+// with depth), y least opacity, z most opacity, w self-glow (times colour; lava blooms).
+fn liquid_params(kind: u32) -> vec4<f32> {
+    switch kind {
+        case 1u: { return vec4<f32>(30.0, 0.94, 0.99, 1.0); }
+        case 2u: { return vec4<f32>(3.5, 0.55, 0.95, 0.0); }
+        case 3u: { return vec4<f32>(2.5, 0.42, 0.92, 0.12); }
+        case 4u: { return vec4<f32>(1.6, 0.28, 0.88, 0.08); }
+        default: { return vec4<f32>(1.1, 0.16, 0.84, 0.0); }
+    }
+}
+
+// Underwater fog density per world unit for the full-screen tint.
+fn liquid_fog_density(kind: u32) -> f32 {
+    switch kind {
+        case 1u: { return 4.0; }
+        case 2u: { return 0.55; }
+        case 3u: { return 0.40; }
+        case 4u: { return 0.22; }
+        default: { return 0.16; }
+    }
+}
+
+// Stepped 0..1: `x` snapped to `n` levels, with `e` (fwidth) wide antialiased steps.
+fn steps(x: f32, n: f32, e: f32) -> f32 {
+    let s = clamp(x, 0.0, 1.0) * n;
+    let k = floor(s);
+    let w = clamp(e * n, 1e-3, 0.5);
+    return min((k + smoothstep(1.0 - w, 1.0, s - k)) / n, 1.0);
+}
+
+// Underwater fog amount and colour for `wd` world units of travel inside the camera's liquid.
+fn underwater_fog(wd: f32, e: f32) -> vec4<f32> {
+    let kind = u32(max(g.look7.y, 0.0));
+    let f = 1.0 - exp(-wd * liquid_fog_density(kind));
+    let st = steps(f, 4.0, e);
+    let glow = select(0.35, 1.6, kind == 1u);
+    return vec4<f32>(g.look6.rgb * glow, 0.22 + 0.74 * st);
+}
+
+@fragment
+fn fs_underwater(i: BackOut) -> @location(0) vec4<f32> {
+    let d = textureLoad(depth_tex, vec2<i32>(i.clip.xy), 0);
+    let far = world_at(i.clip.xy, d);
+    let v = far - g.cam_pos.xyz;
+    let dist = select(length(v), 1e4, d >= 1.0);
+    let dir = normalize(v);
+    // Travel inside the liquid ends where the ray leaves through the surface plane.
+    var wd = dist;
+    if dir.y > 1e-4 {
+        wd = min(dist, (g.look7.x - g.cam_pos.y) / dir.y);
+    }
+    let kind = u32(max(g.look7.y, 0.0));
+    let f = 1.0 - exp(-wd * liquid_fog_density(kind));
+    return underwater_fog(wd, fwidth(f));
+}
+
+@fragment
+fn fs_liquid(i: VsOut) -> @location(0) vec4<f32> {
+    let time = g.cam_pos.w;
+    let to_frag = i.world - g.cam_pos.xyz;
+    let dist = max(length(to_frag), 1e-4);
+    let dir = to_frag / dist;
+    let n = normalize(i.normal);
+    let below = n.y < 0.0;
+    let kind = i.pbr & 15u;
+    let lava = kind == 1u;
+    let prm = liquid_params(kind);
+    // Flow: lava and goo crawl, water ripples.
+    let speed = select(select(1.0, 0.5, kind == 3u || kind == 2u), 0.22, lava);
+    let p = i.world.xz * select(2.6, 1.1, lava);
+    let t = time * speed;
+    let n1 = vnoise(p + vec2<f32>(t * 0.42, t * 0.27));
+    let n2 = vnoise(p * 1.73 + vec2<f32>(-t * 0.31, t * 0.38) + 17.0);
+    // Crest lines where the two drifting layers meet: cel highlights (water) or cracks (lava).
+    let crest = 1.0 - abs(n1 - n2) * select(4.0, 2.5, lava);
+    let crest_e = fwidth(crest) + 1e-4;
+    let crest_band = smoothstep(0.86 - crest_e, 0.86 + crest_e, crest);
+    let blob = n1 * 0.6 + n2 * 0.4;
+    let blob_e = fwidth(blob) + 1e-4;
+    let crust = 1.0 - smoothstep(0.42 - blob_e, 0.42 + blob_e, blob);
+
+    // Optional texture (Medium.material), wobbling and scrolling.
+    let layer = i.info & NO_LAYER;
+    let has_tex = layer != NO_LAYER && g.look1.z > 0.5;
+    let li = i32(min(layer, textureNumLayers(tex) - 1u));
+    let wob = vec2<f32>(sin(i.world.z * 2.3 + time * 1.1), cos(i.world.x * 2.1 + time * 0.9)) * 0.03;
+    let tuv = i.uv + wob + vec2<f32>(0.04, 0.025) * t;
+    let texel = textureSampleGrad(tex, samp, tuv, li, dpdx(tuv), dpdy(tuv));
+
+    // Thickness of liquid in front of the opaque scene along the view ray (from above), for
+    // depth-based opacity: shallow edges clear, deep parts dense, stepped in three.
+    let d = textureLoad(depth_tex, vec2<i32>(i.clip.xy), 0);
+    let behind = world_at(i.clip.xy, d);
+    let thick = select(length(behind - i.world), 1e3, d >= 1.0);
+    let opac = 1.0 - exp(-thick * prm.x);
+    let opac_e = fwidth(opac);
+    let deep = steps(opac, 3.0, opac_e);
+    let shore_e = fwidth(thick) + 1e-4;
+    let shore = 1.0 - smoothstep(0.05 - shore_e, 0.05 + shore_e, thick);
+
+    // Light: the cell floor's authored light and the headlight, banded like opaque surfaces.
+    let lv = select(vec4<f32>(1.0), lights[min(i.light, MAX_LIGHTS - 1u)], i.light < min(MAX_LIGHTS, u32(g.look1.w)));
+    let shade_k = 0.78 + 0.22 * (dot(n, KEY_DIR) * 0.5 + 0.5);
+    let authored = lv.w * shade_k;
+    let head_t = clamp(1.0 - dist / max(g.look0.w, 1e-3), 0.0, 1.0);
+    let head = g.look0.z * shade_k * pow(head_t, g.look3.x) * clamp(1.0 - 1.6 * lv.w, 0.0, 1.0);
+    let intensity = max(authored, head);
+    let bands = g.look0.x;
+    let edge = fwidth(sqrt(max(intensity, 0.0)) * bands);
+    // Grazing angles reflect more (stepped in two).
+    let facing = abs(dot(n, dir));
+    let fres = pow(1.0 - facing, 4.0);
+    let fres_step = 0.5 * (step(0.12, fres) + step(0.45, fres));
+
+    for (var k = 0u; k < min(clip.count.x, MAX_CLIP_PLANES); k++) {
+        let pl = clip.planes[k];
+        if dot(pl.xy, i.clip.xy) + pl.z < 0.0 {
+            discard;
+        }
+    }
+
+    let lit = max(band(intensity, bands, edge), g.look0.y);
+    let key = smoothstep(0.50, 0.95, lit) * g.warm.a;
+    let light_rgb = lv.rgb * lit * mix(vec3<f32>(1.0), g.warm.rgb, key);
+    var body = i.color;
+    if has_tex {
+        body = texel.rgb;
+    }
+    let shallow_col = body * 1.5 + vec3<f32>(0.02, 0.03, 0.035);
+    let deep_col = body * 0.55;
+
+    var c: vec3<f32>;
+    var alpha: f32;
+    var emit = vec3<f32>(0.0);
+    if lava {
+        // Dark crust plates drifting on a molten body, glowing cracks; three flat glow levels.
+        let molten = mix(1.0, 0.06, crust);
+        let glow = max(molten, 2.6 * crest_band * (1.0 - crust) + 1.6 * shore);
+        c = body * 0.12 * light_rgb * crust;
+        emit = body * prm.w * glow * vec3<f32>(1.0, 0.7, 0.5) + vec3<f32>(0.3, 0.14, 0.0) * crest_band * (1.0 - crust);
+        alpha = mix(prm.y, prm.z, deep);
+    } else {
+        c = mix(shallow_col, deep_col, deep) * light_rgb;
+        // Cel highlights on ripple crests; flatter and fewer on thick liquids.
+        let hl = select(0.3, 0.16, kind == 2u || kind == 3u);
+        c += crest_band * hl * light_rgb * mix(vec3<f32>(1.0), g.warm.rgb, 0.5);
+        c += light_rgb * 0.18 * fres_step;
+        alpha = mix(prm.y, prm.z, deep);
+        alpha = mix(alpha, 0.95, fres_step * 0.6);
+        // Foam / wet line where the surface meets the floor and walls.
+        let foam = shore * (1.0 - select(0.0, 0.5, below));
+        c = mix(c, (body * 0.6 + vec3<f32>(0.55, 0.6, 0.6)) * light_rgb, foam);
+        alpha = max(alpha, foam * 0.85);
+        emit = body * prm.w * (1.0 + crest_band);
+    }
+    if below && !lava {
+        // From underneath: the surface is a bright, wavy ceiling; total internal reflection
+        // toward grazing angles makes it opaque.
+        c = (mix(body, vec3<f32>(0.6, 0.7, 0.75), 0.25) + crest_band * 0.35) * light_rgb;
+        alpha = mix(0.45, 0.95, fres_step);
+    }
+
+    let far = g.look1.y * smoothstep(g.look4.y, g.look1.x, dist);
+    c = mix(c, vec3<f32>(luma(c)), g.look4.x * far);
+    c *= mix(1.0, g.look4.z, far);
+    let fog = 1.0 - exp(-g.haze.a * dist);
+    c = mix(c, g.haze.rgb, fog);
+    c += emit * (1.0 - 0.5 * fog);
+    if g.look7.z > 0.5 {
+        // Submerged camera: the way to the surface is through the liquid.
+        let uf = underwater_fog(dist, 0.0);
+        c = mix(c, uf.rgb, uf.a);
+        alpha = max(alpha, uf.a);
+    }
+    return vec4<f32>(c, alpha);
 }
