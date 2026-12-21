@@ -599,10 +599,17 @@ impl GiGpu {
             enc.copy_buffer_to_buffer(src, 0, dst, 0, size);
         }
         queue.submit([enc.finish()]);
-        for b in &bufs {
-            b.map_async(wgpu::MapMode::Read, .., |_| {});
+        let mapped: [_; 3] = std::array::from_fn(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        for (b, ok) in bufs.iter().zip(&mapped) {
+            let ok = ok.clone();
+            b.map_async(wgpu::MapMode::Read, .., move |r| ok.store(r.is_ok(), std::sync::atomic::Ordering::Release));
         }
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        // Device lost or a failed map: no calibration (the buffers are dropped unread, which is
+        // fine mapped or not; unmapping one that never mapped would be a validation error).
+        let polled = device.poll(wgpu::PollType::wait_indefinitely()).is_ok();
+        if !polled || !mapped.iter().all(|m| m.load(std::sync::atomic::Ordering::Acquire)) {
+            return None;
+        }
         let read = |b: &wgpu::Buffer| -> Vec<u16> { b.get_mapped_range(..).map(|v| bytemuck::cast_slice(&v).to_vec()).unwrap_or_default() };
         let out = [read(&bufs[0]), read(&bufs[1]), read(&bufs[2])];
         for b in &bufs {

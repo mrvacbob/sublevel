@@ -105,21 +105,31 @@ pub fn run(
             c.gain, c.ambient_cells, c.exposure, c.authored_mean, c.inferred_mean
         );
     }
-    // Debug: SL_MOVE_CELL=cell,dh raises a cell's floor by dh map units after accumulating (as a
-    // lift would), then renders 32 interactive frames, to check that lighting follows moved
-    // geometry.
+    // Debug: SL_MOVE_CELL=cell,dh raises a cell's floor by dh map units after accumulating, a
+    // step every frame over 32 interactive frames (a lift moving continuously), then renders 32
+    // more, to check that lighting follows moved geometry and what moving costs per frame.
     let moved;
     let level = match std::env::var("SL_MOVE_CELL").ok().and_then(|v| v.split_once(',').and_then(|(c, d)| Some((c.parse::<usize>().ok()?, d.parse::<i32>().ok()?)))) {
         Some((c, dh)) if c < level.cells.len() => {
             let mut lv = level.clone();
-            lv.cells[c].floor_h += dh;
-            renderer.refresh_geometry(&g.device, &lv);
+            let base = lv.cells[c].floor_h;
             renderer.set_gi_quality(sl_render::gi_gpu::GiQuality::REALTIME);
-            for _ in 0..32 {
+            let t0 = std::time::Instant::now();
+            for f in 0..64 {
+                if f < 32 {
+                    lv.cells[c].floor_h = base + dh * (f + 1) / 32;
+                    renderer.refresh_geometry(&g.device, &lv);
+                }
+                if f == 32 {
+                    eprintln!("moving cell {c}: {:.2} ms/frame (refresh + render + GPU wait)", t0.elapsed().as_secs_f64() * 1000.0 / 32.0);
+                }
                 let cells = draw_list(&lv, vis, &pose, (w, h));
                 let mut enc = g.device.create_command_encoder(&Default::default());
                 renderer.render(&g.device, &g.queue, &mut enc, &view, (w, h), &pose.camera(), &cells);
                 g.queue.submit([enc.finish()]);
+                if f < 32 {
+                    let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+                }
             }
             moved = lv;
             &moved
