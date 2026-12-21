@@ -179,6 +179,9 @@ impl Level {
                     if e.wall.is_none() {
                         push(Warning, id, format!("edge {j}: solid edge has no wall surface"))
                     }
+                    if e.blocks {
+                        push(Warning, id, format!("edge {j}: `blocks` set on a solid edge (no neighbour)"))
+                    }
                     continue;
                 };
                 let other = self.cells.get(k as usize);
@@ -194,6 +197,12 @@ impl Level {
                     continue;
                 }
                 let other = other.unwrap();
+                let back_blocks = other.verts.iter().enumerate().any(|(t, &v)| {
+                    v == c.verts[(j + 1) % n] && other.edges.get(t).is_some_and(|b| b.neighbor == id && b.blocks)
+                });
+                if e.blocks != back_blocks {
+                    push(Warning, id, format!("edge {j}: `blocks` differs from the reciprocal edge in cell {k}"))
+                }
                 if other.ceil_h < c.ceil_h && e.upper.is_none() {
                     push(Warning, id, format!("edge {j}: portal needs an upper wall surface"))
                 }
