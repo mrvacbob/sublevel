@@ -10,7 +10,7 @@ pub const HEIGHT: f64 = 819.;
 pub const R: f64 = 0.24 * U;
 pub const STEP: f64 = 0.335 * U;
 const GRAVITY: f64 = 16. * U;
-const JUMP: f64 = 5.1 * U;
+const JUMP: f64 = 5.5 * U;
 /// Highest ledge a standing jump gets the feet onto: the apex plus a step.
 pub const REACH: f64 = JUMP * JUMP / (2. * GRAVITY) + STEP;
 /// Seconds a door stays open after the player leaves, and a lift waits at its far end.
@@ -281,7 +281,7 @@ impl Walker {
         let wet = c
             .medium
             .is_some_and(|i| self.feet < (l.media[i as usize].height as f64));
-        let speed = if run { 4.8 } else { 3.2 } * U * if wet { 0.55 } else { 1. };
+        let speed = if run { 4.4 } else { 2.8 } * U * if wet { 0.55 } else { 1. };
         let wish = direction.clamp_length_max(1.) * speed;
         let accel = if self.grounded { 32. } else { 6. };
         self.velocity += (wish - self.velocity).clamp_length_max(accel * U * DT);
