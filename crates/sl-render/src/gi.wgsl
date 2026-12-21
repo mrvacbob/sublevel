@@ -72,7 +72,7 @@ const MAX_LIST: u32 = 64u;
 // Saturation kept in sky light (`LIGHT_SATURATION` in gi.rs).
 const SKY_SATURATION: f32 = 0.12;
 // Bounce hits closer than this (world units) occlude.
-const AO_RADIUS: f32 = 0.6;
+const AO_RADIUS: f32 = 0.8;
 const NO_LIGHT: u32 = 0xffffffffu;
 const NO_CHART: u32 = 0xffffffffu;
 const SKY_REPEATS: f32 = 4.0;
@@ -426,8 +426,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
             l = sky_radiance(d);
             ao += 1.0;
         } else {
-            let k = min(hit.t / AO_RADIUS, 1.0);
-            ao += k * (2.0 - k);
+            ao += min(hit.t / AO_RADIUS, 1.0);
             let pi = P.offs.y + (hit.instance_custom_data + hit.primitive_index) * 2u;
             let pr = geo[pi];
             let hn = geo[pi + 1u].xyz;

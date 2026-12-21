@@ -36,9 +36,11 @@ const GI_BAND_SOFT: f32 = 0.05;
 // Least light, as a share of the authored light at the same spot, and how far ambient
 // occlusion takes that down (`FLOOR`, `FLOOR_AO` in gi_gpu.rs).
 const GI_FLOOR: f32 = 0.85;
-const GI_FLOOR_AO: f32 = 0.4;
+const GI_FLOOR_AO: f32 = 0.45;
 // Ambient occlusion on the bounce light (`AO_IND` in gi_gpu.rs).
-const GI_AO_IND: f32 = 0.6;
+const GI_AO_IND: f32 = 0.85;
+// ... and on the soft emitters (big, area-like sources: half ambient).
+const GI_AO_SOFT: f32 = 0.5;
 
 fn gi_anim(e2: vec4<f32>, e3: vec4<f32>) -> f32 {
     let lid = bitcast<u32>(e2.w);
@@ -150,7 +152,9 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
     let ind = textureSampleLevel(gi_i, gi_samp, uv, 0.0);
     let ex = textureSampleLevel(gi_x, gi_samp, uv, 0.0);
     let amb = textureSampleLevel(gi_a, gi_samp, uv, 0.0).rgb;
-    let ao = select(1.0, clamp(ex.r, 0.0, 1.0), gp.post.y > 0.5);
+    // Contrast curve: contact darkening reads, open surfaces stay at 1 (`ao_curve` in gi_gpu.rs).
+    let ao1 = clamp((ex.r - 0.2) / 0.75, 0.0, 1.0);
+    let ao = select(1.0, ao1 * ao1, gp.post.y > 0.5);
     let ncell = arrayLength(&gi_lists) / 4u;
     let c = min(cell, max(ncell, 1u) - 1u);
     let first = gi_lists[c * 4u];
@@ -210,7 +214,8 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
     // Soft emitters and bounce from the lightmap, ambient occlusion on the bounce and the
     // measured ambient.
     let aoi = 1.0 + GI_AO_IND * (ao - 1.0);
-    o.indirect = (d.rgb * gp.style.z + (ind.rgb * aoi + amb * ao) * gp.style.y) * ex_k;
+    let aod = 1.0 + GI_AO_SOFT * (ao - 1.0);
+    o.indirect = (d.rgb * (gp.style.z * aod) + (ind.rgb * aoi + amb * ao) * gp.style.y) * ex_k;
     o.key = key;
     o.key_i = key_i;
     o.floor_k = 1.0 - GI_FLOOR_AO * (1.0 - ao);

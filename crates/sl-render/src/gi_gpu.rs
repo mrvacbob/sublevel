@@ -19,9 +19,16 @@ const AMB_SHARE: f32 = 0.8;
 /// Least light, as a share of the authored light (`GI_FLOOR` in scene_gi.wgsl), and how far
 /// ambient occlusion takes it down (`GI_FLOOR_AO`).
 const FLOOR: f32 = 0.85;
-const FLOOR_AO: f32 = 0.4;
+const FLOOR_AO: f32 = 0.45;
 /// Ambient occlusion on the bounce light (`GI_AO_IND` in scene_gi.wgsl).
-const AO_IND: f32 = 0.6;
+const AO_IND: f32 = 0.85;
+/// ... and on the soft emitters (`GI_AO_SOFT`).
+const AO_SOFT: f32 = 0.5;
+/// Ambient occlusion as the scene shader applies it (contrast curve).
+fn ao_curve(ao: f32) -> f32 {
+    let a = ((ao - 0.2) / 0.75).clamp(0.0, 1.0);
+    a * a
+}
 /// The fixed key direction of the authored look (`KEY_DIR` in scene.wgsl).
 const KEY_DIR: Vec3 = Vec3::new(0.4468, 0.7745, 0.4170);
 
@@ -607,7 +614,7 @@ impl GiGpu {
 
     /// Light at every calibration texel from the lightmap (linear rgb, before display exposure):
     /// soft and hard emitters, bounce (with ambient occlusion as the scene shader applies it) and
-    /// sun; and the ambient occlusion.
+    /// sun; and the ambient occlusion (after its contrast curve).
     fn measure(&self, [d, i, x]: &[Vec<u16>; 3]) -> Vec<([f32; 3], f32)> {
         let f = |h: u16| half_to_f32(h);
         self.cal
@@ -615,9 +622,10 @@ impl GiGpu {
             .iter()
             .map(|&(index, _, _, normal, _)| {
                 let k = index as usize * 4;
-                let ao = f(x[k]).clamp(0.0, 1.0);
+                let ao = ao_curve(f(x[k]));
                 let aoi = 1.0 + AO_IND * (ao - 1.0);
-                let mut rgb: [f32; 3] = std::array::from_fn(|j| f(d[k + j]) + f(x[k + 1 + j]) + f(i[k + j]) * aoi);
+                let aod = 1.0 + AO_SOFT * (ao - 1.0);
+                let mut rgb: [f32; 3] = std::array::from_fn(|j| f(d[k + j]) * aod + f(x[k + 1 + j]) + f(i[k + j]) * aoi);
                 if let Some((dir, col)) = self.cal.sun {
                     let s = f(d[k + 3]) * normal.dot(dir).max(0.0);
                     for j in 0..3 {
@@ -722,20 +730,81 @@ impl GiGpu {
             cnt[c][k] += 1;
         }
         let amb_k = std::env::var("SL_GI_AMB").ok().and_then(|v| v.parse().ok()).unwrap_or(AMB_SHARE);
-        let amb: Vec<[f32; 3]> = (0..ncell)
+        let measured: Vec<Option<f32>> = (0..ncell)
             .map(|c| {
                 let k = if cnt[c][1] > 0 { 1 } else { 0 };
-                if cnt[c][k] == 0 {
-                    return [0.0; 3];
+                (cnt[c][k] > 0).then(|| (sum[c][k] / cnt[c][k] as f64) as f32)
+            })
+            .collect();
+        // Ambient a cell needs (before display exposure `e`) to reach its share of the target.
+        let need = |c: usize, e: f32| -> f32 {
+            match measured[c] {
+                Some(m) => {
+                    let a = (amb_k * cal.target[c] / e - m).max(0.0);
+                    if a > 0.01 * cal.target[c] { a } else { 0.0 }
                 }
-                let mean = (sum[c][k] / cnt[c][k] as f64) as f32;
-                let a = (amb_k * cal.target[c] - mean).max(0.0);
-                if a <= 0.01 * cal.target[c] {
+                None => 0.0,
+            }
+        };
+        // Exposure: authored light (with the look's key shading) against the inferred light the
+        // scene shader makes of the lightmap, with the ambient and the floor at a share of the
+        // authored light. In a roughly perceptual space (what the eye calls the image's
+        // brightness), highlights clipped: a few hot walls by the lamps must not darken it all.
+        let p = |x: f32| x.clamp(0.0, 1.5).sqrt();
+        let samples: Vec<(usize, f32, f32, f32, f32)> = cal
+            .texels
+            .iter()
+            .zip(&lit)
+            .filter_map(|(&(_, cell, _, normal, _), (rgb, ao))| {
+                let c = cell as usize;
+                if c >= ncell {
+                    return None;
+                }
+                let shade = 0.78 + 0.22 * (normal.dot(KEY_DIR) * 0.5 + 0.5);
+                let authored = (cal.authored[c] * shade).max(0.06);
+                let floor = FLOOR * authored * (1.0 - FLOOR_AO * (1.0 - ao));
+                Some((c, p(authored), maxc(*rgb), (0.85 + 0.15 * normal.y) * ao, floor))
+            })
+            .collect();
+        let n = samples.len().max(1) as f32;
+        let want: f32 = samples.iter().map(|s| s.1).sum::<f32>() / n;
+        let mean_at = |e: f32| samples.iter().map(|s| p((e * (s.2 + need(s.0, e) * s.3)).max(s.4).max(0.06))).sum::<f32>() / n;
+        let e = if samples.is_empty() {
+            1.0
+        } else {
+            let (mut lo, mut hi) = (0.25f32, 4.0f32);
+            for _ in 0..30 {
+                let mid = (lo * hi).sqrt();
+                if mean_at(mid) < want {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            (lo * hi).sqrt().clamp(0.6, 1.5)
+        };
+        if std::env::var_os("SL_GI_DEBUG").is_some() {
+            let pct = |mut v: Vec<f32>| -> [f32; 5] {
+                v.sort_by(|a, b| a.total_cmp(b));
+                [0.1, 0.25, 0.5, 0.75, 0.9].map(|q| v.get((q * (v.len().max(1) - 1) as f32) as usize).copied().unwrap_or(0.0))
+            };
+            eprintln!("gi exposure: authored pct {:?}", pct(samples.iter().map(|s| s.1 * s.1).collect()));
+            eprintln!("gi exposure: measured pct {:?}", pct(samples.iter().map(|s| s.2).collect()));
+            eprintln!("gi exposure: floor pct {:?}", pct(samples.iter().map(|s| s.4).collect()));
+            eprintln!("gi exposure: ambient pct {:?}", pct(samples.iter().map(|s| need(s.0, 1.0) * s.3).collect()));
+        }
+        out.exposure = e;
+        out.authored_mean = want;
+        out.inferred_mean = mean_at(e);
+        let amb: Vec<[f32; 3]> = (0..ncell)
+            .map(|c| {
+                let a = need(c, e);
+                if a <= 0.0 {
                     return [0.0; 3];
                 }
                 out.ambient_cells += 1;
                 if std::env::var("SL_GI_DEBUG").is_ok() {
-                    eprintln!("gi ambient cell {c}: measured {mean:.3}, target {:.3}, ambient {a:.3}", cal.target[c]);
+                    eprintln!("gi ambient cell {c}: measured {:.3}, target {:.3}, ambient {a:.3}", measured[c].unwrap_or(0.0), cal.target[c]);
                 }
                 cal.light_color[c].map(|x| a * x)
             })
@@ -748,46 +817,6 @@ impl GiGpu {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.width * 8), rows_per_image: Some(self.height) },
             wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
         );
-        // Exposure: authored light (with the look's key shading) against the inferred light the
-        // scene shader makes of the lightmap, including its floor at a share of the authored.
-        let samples: Vec<(f32, f32, f32)> = cal
-            .texels
-            .iter()
-            .zip(&lit)
-            .filter_map(|(&(index, cell, _, normal, _), (rgb, ao))| {
-                let c = cell as usize;
-                if c >= ncell {
-                    return None;
-                }
-                let shade = 0.78 + 0.22 * (normal.dot(KEY_DIR) * 0.5 + 0.5);
-                let authored = (cal.authored[c] * shade).max(0.06);
-                let a = &words[index as usize];
-                let amb = maxc([half_to_f32(a[0]), half_to_f32(a[1]), half_to_f32(a[2])]) * ao;
-                let floor = FLOOR * authored * (1.0 - FLOOR_AO * (1.0 - ao));
-                Some((authored, maxc(*rgb) + amb, floor))
-            })
-            .collect();
-        if !samples.is_empty() {
-            // In a roughly perceptual space (what the eye calls the image's brightness), with
-            // highlights clipped: a few hot walls next to lamps must not darken the whole level.
-            let p = |x: f32| x.clamp(0.0, 1.5).sqrt();
-            let n = samples.len() as f32;
-            let want: f32 = samples.iter().map(|s| p(s.0)).sum::<f32>() / n;
-            let mean_at = |e: f32| samples.iter().map(|s| p((s.1 * e).max(s.2).max(0.06))).sum::<f32>() / n;
-            let (mut lo, mut hi) = (0.25f32, 4.0f32);
-            for _ in 0..30 {
-                let mid = (lo * hi).sqrt();
-                if mean_at(mid) < want {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            let e = (lo * hi).sqrt().clamp(0.7, 1.4);
-            out.exposure = e;
-            out.authored_mean = want;
-            out.inferred_mean = mean_at(e);
-        }
         self.params.post[0] = out.exposure;
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.params));
         out
