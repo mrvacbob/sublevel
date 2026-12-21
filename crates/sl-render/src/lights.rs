@@ -1134,18 +1134,19 @@ impl InferredLights {
         out
     }
 
-    /// Per cell: (first entry, entry count | flags << 24 (1 sky cell, 2 next to one), sky amount
-    /// bits, lifted authored target bits);
+    /// Per cell: (first entry, entry count | flags << 16 (1 sky cell, 2 next to one) | shadow ray
+    /// mask << 24 (from `rt::overlap_layers`), sky amount bits, lifted authored target bits);
     /// entries (emitter, portal refs: offset << 4 | count into the third list, or NO_PORTAL);
     /// portal refs.
-    pub fn cell_words(&self) -> (Vec<[u32; 4]>, Vec<[u32; 2]>, Vec<u32>) {
+    pub fn cell_words(&self, ray_masks: &[u8]) -> (Vec<[u32; 4]>, Vec<[u32; 2]>, Vec<u32>) {
         let mut cells = Vec::with_capacity(self.cells.len().max(1));
         let mut entries = Vec::new();
         let mut refs: Vec<u32> = Vec::new();
         let mut placed = vec![u32::MAX; self.portal_sets.len()];
-        for c in &self.cells {
+        for (ci, c) in self.cells.iter().enumerate() {
             let flags = if c.sky >= 0.999 { 1 } else if c.sky > 0.0 { 2 } else { 0 };
-            cells.push([entries.len() as u32, c.entries.len() as u32 | flags << 24, c.sky.to_bits(), c.target.max(1e-3).to_bits()]);
+            let mask = ray_masks.get(ci).copied().unwrap_or(0xff) as u32;
+            cells.push([entries.len() as u32, c.entries.len().min(0xffff) as u32 | flags << 16 | mask << 24, c.sky.to_bits(), c.target.max(1e-3).to_bits()]);
             for &(e, set) in &c.entries {
                 if set == NO_PORTAL {
                     entries.push([e, NO_PORTAL]);

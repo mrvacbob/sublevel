@@ -94,8 +94,9 @@ struct Emitter {
 
 @group(3) @binding(0) var<uniform> lg: LightGlobals;
 @group(3) @binding(1) var<storage, read> emitters: array<Emitter>;
-// Per cell: x first entry, y entry count | flags << 24 (1 sky, 2 near sky), z sky amount (f32
-// bits), w the lifted authored target the emitters were solved for (f32 bits).
+// Per cell: x first entry, y entry count | flags << 16 (1 sky, 2 near sky) | shadow ray mask << 24
+// (skips overlapping cells' geometry), z sky amount (f32 bits), w the lifted authored target the
+// emitters were solved for (f32 bits).
 @group(3) @binding(2) var<storage, read> cell_lights: array<vec4<u32>>;
 // x emitter, y portals the light may enter the cell through: offset << 4 | count into
 // `portal_refs` (NO_PORTAL: the emitter's own cell).
@@ -146,8 +147,9 @@ fn inferred_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lv: vec
     var o: Lit;
     let cl = cell_lights[min(cell, arrayLength(&cell_lights) - 1u)];
     let sky = bitcast<f32>(cl.z);
-    let flags = cl.y >> 24u;
-    let count = cl.y & 0xffffffu;
+    let flags = (cl.y >> 16u) & 0xffu;
+    let count = cl.y & 0xffffu;
+    let mask = cl.y >> 24u;
     // Authored light lifted toward full (lights::lift): the target the emitters were solved for.
     let lifted = lg.params.z + (1.0 - lg.params.z) * lv.w;
     let auth = lv.rgb * lifted;
@@ -167,7 +169,7 @@ fn inferred_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lv: vec
         if sun_ok && ndl > 0.0 {
             var sh = 1.0;
             if shadows {
-                sh = shadow_ray(origin, sd, 400.0);
+                sh = shadow_ray(origin, sd, 400.0, mask);
             }
             let s = lg.sun_col.w * ndl * sh;
             sum += auth * lg.sun_col.rgb * s;
@@ -217,7 +219,7 @@ fn inferred_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lv: vec
         var c = e.c.rgb * f;
         if shadows && rays < max_rays && max(c.r, max(c.g, c.b)) > 0.015 {
             rays += 1u;
-            c *= shadow_ray(origin, l, dist - 0.08);
+            c *= shadow_ray(origin, l, dist - 0.08, mask);
         }
         sum += c;
         let m = max(c.r, max(c.g, c.b));

@@ -471,6 +471,8 @@ pub struct LightInfo {
     /// Ray-query shadows available (acceleration structure built).
     pub ray_query: bool,
     pub shadow_triangles: u32,
+    /// Overlap layers in the acceleration structure (1 when no cells overlap).
+    pub shadow_layers: u32,
     pub as_millis: f64,
 }
 
@@ -800,7 +802,8 @@ impl Renderer {
         let translucent_layer: Vec<bool> = textures.images.iter().map(|i| i.has_partial_alpha()).collect();
         let mesh = LevelMesh::build_with(level, &material_layer, &translucent_layer);
 
-        let ray_scene = rt::build(device, queue, &mesh);
+        let (shadow_layers, shadow_masks) = rt::overlap_layers(level);
+        let ray_scene = rt::build(device, queue, &mesh, &shadow_layers);
         let rq = ray_scene.is_some();
         let scene_src = if rq {
             format!("enable wgpu_ray_query;\n{}{}", include_str!("scene.wgsl"), include_str!("shadow_rq.wgsl"))
@@ -924,7 +927,7 @@ impl Renderer {
                 count: None,
             }],
         });
-        let (light_bgl, light_bg, light_info) = Self::light_setup(device, level, textures, ray_scene.as_ref());
+        let (light_bgl, light_bg, light_info) = Self::light_setup(device, level, textures, ray_scene.as_ref(), &shadow_masks);
         let trans_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("transparent"),
             bind_group_layouts: &[Some(&globals_bgl), Some(&clip_bgl), Some(&depth_bgl), Some(&light_bgl)],
@@ -1164,6 +1167,7 @@ impl Renderer {
         level: &Level,
         textures: &LevelTextures,
         ray: Option<&rt::RayScene>,
+        shadow_masks: &[u8],
     ) -> (wgpu::BindGroupLayout, wgpu::BindGroup, LightInfo) {
         let inf = lights::infer(level, textures);
         let storage = |binding| wgpu::BindGroupLayoutEntry {
@@ -1196,7 +1200,7 @@ impl Renderer {
         let ubuf = buf("light globals", bytemuck::bytes_of(&lgl), wgpu::BufferUsages::UNIFORM);
         let st = wgpu::BufferUsages::STORAGE;
         let ebuf = buf("emitters", bytemuck::cast_slice(&inf.emitter_words(level)), st);
-        let (cells, list, refs) = inf.cell_words();
+        let (cells, list, refs) = inf.cell_words(shadow_masks);
         let rbuf = buf("light portal refs", bytemuck::cast_slice(&refs), st);
         let cbuf = buf("cell lights", bytemuck::cast_slice(&cells), st);
         let lbuf = buf("light entries", bytemuck::cast_slice(&list), st);
@@ -1218,6 +1222,7 @@ impl Renderer {
             sun: inf.sun,
             ray_query: ray.is_some(),
             shadow_triangles: ray.map_or(0, |r| r.triangles),
+            shadow_layers: ray.map_or(0, |r| r.layers),
             as_millis: ray.map_or(0.0, |r| r.millis),
             stats: inf.stats,
         };
