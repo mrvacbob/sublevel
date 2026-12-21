@@ -12,6 +12,7 @@
 //! - Operation: platforms with `auto` (default) run when stepped on or approached. Others are started
 //!   by a wall [`Switch`] on an edge, a [`Trigger`] cell, a [`Platform::channel`] shared with a
 //!   `Channel` switch, or by a neighbour's [`Platform::chain`]. Lights flip the same way.
+//! - `fixtures` (point lights) and `props` (billboard decoration) are optional lists; absent means none.
 //! - On-disk form is JSON via serde (`Level::from_json` / `to_json`). Unknown fields are
 //!   rejected so typos surface early; additions bump `FORMAT_VERSION`.
 
@@ -26,7 +27,7 @@ pub type MaterialId = u32;
 pub type LightId = u32;
 pub type MediumId = u32;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Level {
     pub version: u32,
@@ -41,6 +42,15 @@ pub struct Level {
     pub media: Vec<Medium>,
     #[serde(default)]
     pub spawns: Vec<Spawn>,
+    /// Point light sources placed in the world (lamps, torches, glowing things) that are not
+    /// themselves emissive surfaces. Optional; a renderer may ignore them or use them to place
+    /// real lights. See [`Fixture`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixtures: Vec<Fixture>,
+    /// Free-standing decoration (scenery sprites) for a renderer to draw as billboards. Optional
+    /// and purely visual; collision does not use them. See [`Prop`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub props: Vec<Prop>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -324,6 +334,55 @@ pub struct Spawn {
     pub yaw: f32,
 }
 
+/// A light fixture: a small glowing object at a point. The glowing part is the fixture itself,
+/// so a renderer should not let the fixture's own geometry shadow its light.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fixture {
+    pub cell: CellId,
+    /// `[x, y, h]` in map units, same convention as [`Spawn::pos`]: `h` is the height above the
+    /// cell's `floor_h` (so a ceiling lamp has `h` close to `ceil_h - floor_h`). This is the
+    /// centre of the glowing part. The point lies inside the cell horizontally; vertically it
+    /// should lie between floor and ceiling (the validator warns otherwise).
+    pub pos: [i32; 3],
+    /// Our own generic names: `ceiling_lamp` (hangs from the ceiling), `floor_lamp` (stands on
+    /// the floor), `torch`, `brazier` (open flame), `glow` (any other self-lit thing: screens,
+    /// crystals, alien growths). Unknown names are treated as `glow`.
+    pub kind: String,
+    /// Linear RGB of the emitted light, 0..1 per channel (hue and saturation matter, not
+    /// brightness: that is `intensity`).
+    pub color: [f32; 3],
+    /// Relative strength; 1.0 is an ordinary lamp.
+    pub intensity: f32,
+    /// Physical radius of the glowing part in world units (1 world unit = [`UNITS`] map units).
+    pub radius: f32,
+    /// The authored light this fixture should animate with (flicker, switch, blink), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<LightId>,
+}
+
+/// A decorative object drawn as a camera-facing billboard.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prop {
+    pub cell: CellId,
+    /// `[x, y, h]` in map units, same convention as [`Spawn::pos`]: the sprite's origin (for
+    /// objects standing on the floor, where its feet are).
+    pub pos: [i32; 3],
+    /// Radians, 0 faces +X, increasing toward +Y (as [`Spawn::yaw`]).
+    #[serde(default)]
+    pub facing: f32,
+    /// Path of an RGBA PNG relative to the level JSON's directory, e.g. `sprites/scn_c22_s5.png`.
+    /// Upright and unmirrored; alpha marks the cut-out. Absent: no picture is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sprite: Option<String>,
+    /// Where the picture sits relative to `pos`, in world units: `[left, right, bottom, top]`
+    /// (left is negative when it extends to the viewer's left; `bottom` may be below `pos`).
+    /// Absent: the renderer picks a size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extent: Option<[f32; 4]>,
+}
+
 impl Level {
     pub fn from_json(s: &str) -> Result<Level, serde_json::Error> {
         serde_json::from_str(s)
@@ -345,3 +404,56 @@ impl Cell {
 
 mod validate;
 pub use validate::{Issue, Severity, cell_contains};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn square() -> Level {
+        let mut l = Level { version: FORMAT_VERSION, name: "t".into(), ..Default::default() };
+        l.vertices = vec![[0, 0], [2048, 0], [2048, 2048], [0, 2048]];
+        let s = Surface { material: 0, offset: [0; 2], light: None, mode: SurfaceMode::Normal };
+        l.cells.push(Cell {
+            verts: vec![0, 1, 2, 3],
+            edges: vec![Edge::default(); 4],
+            floor_h: 0,
+            ceil_h: 2048,
+            floor: s.clone(),
+            ceiling: s,
+            medium: None,
+            platform: None,
+            teleport: None,
+            trigger: None,
+            tags: vec![],
+        });
+        l.materials.push(Material::default());
+        l
+    }
+
+    #[test]
+    fn fixtures_and_props_round_trip_and_old_json_loads() {
+        let mut l = square();
+        // No fixtures or props: neither key is written, so old readers and files are unaffected.
+        let plain = l.to_json();
+        assert!(!plain.contains("fixtures") && !plain.contains("props"));
+        assert_eq!(Level::from_json(&plain).unwrap(), l);
+        l.fixtures.push(Fixture { cell: 0, pos: [1024, 1024, 1800], kind: "ceiling_lamp".into(), color: [1.0, 0.9, 0.7], intensity: 1.0, radius: 0.1, light: None });
+        l.props.push(Prop { cell: 0, pos: [100, 100, 0], facing: 0.5, sprite: Some("sprites/a.png".into()), extent: Some([-0.1, 0.1, 0.0, 0.4]) });
+        let back = Level::from_json(&l.to_json()).unwrap();
+        assert_eq!(back, l);
+        assert!(l.validate().iter().all(|i| !i.message.contains("fixture") && !i.message.contains("prop")));
+    }
+
+    #[test]
+    fn validator_checks_fixtures() {
+        let mut l = square();
+        let f = Fixture { cell: 0, pos: [1024, 1024, 1024], kind: "glow".into(), color: [1.0; 3], intensity: 1.0, radius: 0.1, light: None };
+        l.fixtures.push(Fixture { cell: 7, ..f.clone() }); // bad cell: error
+        l.fixtures.push(Fixture { pos: [1024, 1024, 5000], ..f.clone() }); // above the ceiling: warning
+        l.fixtures.push(Fixture { intensity: f32::NAN, ..f });
+        let issues: Vec<_> = l.validate().into_iter().filter(|i| i.message.contains("fixture")).collect();
+        let errors = issues.iter().filter(|i| i.severity == Severity::Error).count();
+        let warnings = issues.iter().filter(|i| i.severity == Severity::Warning).count();
+        assert_eq!((errors, warnings), (2, 1), "{issues:?}");
+    }
+}

@@ -8,6 +8,7 @@ pub mod material;
 pub mod pipeline;
 pub mod raw;
 pub mod remake;
+pub mod scenery;
 pub mod shapes;
 pub mod svg;
 pub mod tex;

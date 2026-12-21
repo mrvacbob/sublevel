@@ -60,6 +60,7 @@ fn doorway() -> Level {
         lights: vec![],
         media: vec![],
         spawns: vec![],
+        ..Default::default()
     }
 }
 fn no_errors(l: &Level) -> bool {

@@ -1,6 +1,6 @@
 use sl_import::tex::{contact_sheet, glow_sheet, Rendered};
 use sl_import::{check, import_level, list_levels, svg, Options, Report, ShapesFile, TextureSource, WadFile};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::process::ExitCode;
@@ -32,6 +32,15 @@ fn summarize(index: usize, level: &sl_map::Level, rep: &Report) -> bool {
         c.floor_range.0, c.floor_range.1, c.ceil_range.0, c.ceil_range.1,
         c.spawn_inside.map_or("n/a".to_string(), |b| b.to_string())
     );
+    if !level.fixtures.is_empty() || !level.props.is_empty() {
+        let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+        for f in &level.fixtures {
+            *kinds.entry(f.kind.as_str()).or_default() += 1;
+        }
+        println!("  {} fixtures {:?}, {} props", level.fixtures.len(), kinds, level.props.len());
+    } else if rep.catalog.is_some() {
+        println!("  0 fixtures, 0 props");
+    }
     if !rep.textures.is_empty() {
         println!("  {} textures exported", rep.textures.len());
     }
@@ -72,10 +81,48 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[derive(Default)]
 struct Written {
     paths: HashSet<PathBuf>,
+    scenery: BTreeMap<i16, (usize, usize)>,
+    catalog: Option<Rc<sl_import::scenery::Catalog>>,
+    fixtures: BTreeMap<String, usize>,
+    props: usize,
     all: Vec<Rc<Rendered>>,
 }
 
 impl Written {
+    fn write_scenery(&mut self, dir: &Path, level: &sl_map::Level, rep: &Report) -> Result<(), String> {
+        for s in &rep.sprites {
+            if self.paths.insert(dir.join(&s.path)) {
+                write_bytes(&dir.join(&s.path), &s.png)?;
+            }
+        }
+        for (t, (n, h)) in &rep.scenery_used {
+            let e = self.scenery.entry(*t).or_default();
+            e.0 += n;
+            e.1 += h;
+        }
+        for f in &level.fixtures {
+            *self.fixtures.entry(f.kind.clone()).or_default() += 1;
+        }
+        self.props += level.props.len();
+        if self.catalog.is_none() {
+            self.catalog = rep.catalog.clone();
+        }
+        Ok(())
+    }
+
+    /// Scenario-wide scenery table and contact sheet.
+    fn finish_scenery(&self, dir: &Path) -> Result<(), String> {
+        let Some(cat) = &self.catalog else { return Ok(()) };
+        println!("scenery types ({} fixtures, {} props placed; kinds {:?}):", self.fixtures.values().sum::<usize>(), self.props, self.fixtures);
+        for l in sl_import::scenery::table_lines(cat, &self.scenery) {
+            println!("{l}");
+        }
+        let path = dir.join("_scenery.png");
+        write_bytes(&path, &sl_import::scenery::scenery_sheet(cat, &self.scenery, false))?;
+        println!("wrote scenery sheet to {}", path.display());
+        Ok(())
+    }
+
     fn write(&mut self, dir: &Path, rep: &Report) -> Result<(), String> {
         for t in &rep.textures {
             if self.paths.insert(dir.join(&t.path)) {
@@ -155,6 +202,7 @@ fn run() -> Result<bool, String> {
                 Ok((level, rep)) => {
                     clean &= summarize(index, &level, &rep);
                     written.write(&dir, &rep)?;
+                    written.write_scenery(&dir, &level, &rep)?;
                     pending.push((dir.join(format!("{index:03}_{}.json", slug(&level.name))), level));
                 }
                 Err(e) => {
@@ -170,6 +218,7 @@ fn run() -> Result<bool, String> {
         let path = out.unwrap_or_else(|| PathBuf::from("import-cache").join(format!("{n:03}_{}.json", slug(&level.name))));
         clean = summarize(n, &level, &rep);
         written.write(path.parent().unwrap_or(Path::new(".")), &rep)?;
+        written.write_scenery(path.parent().unwrap_or(Path::new(".")), &level, &rep)?;
         if let Some(sp) = svg_out {
             write_file(&sp, &svg::to_svg(&level))?;
             println!("wrote {}", sp.display());
@@ -193,6 +242,7 @@ fn run() -> Result<bool, String> {
         write_file(path, &level.to_json())?;
     }
     println!("wrote {} level file(s) to {}", pending.len(), out_dir.display());
+    written.finish_scenery(&out_dir)?;
     if let Some(sp) = sheet {
         let mut items = written.all.clone();
         items.sort_by(|a, b| a.name.cmp(&b.name));

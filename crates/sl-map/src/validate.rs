@@ -102,6 +102,33 @@ impl Level {
                 push(Warning, Some(s.cell), format!("spawn {i}: height {} is outside the cell's headroom", s.pos[2]))
             }
         }
+        for (i, f) in self.fixtures.iter().enumerate() {
+            let finite = f.color.iter().chain([f.intensity, f.radius].iter()).all(|v| v.is_finite());
+            if !finite || f.color.iter().any(|&v| v < 0.0) || f.intensity < 0.0 || f.radius < 0.0 {
+                push(Error, None, format!("fixture {i}: colour, intensity and radius must be finite and non-negative"))
+            }
+            if f.light.is_some_and(|l| l as usize >= self.lights.len()) {
+                push(Error, Some(f.cell), format!("fixture {i}: invalid light"))
+            }
+            let Some(c) = self.cells.get(f.cell as usize) else {
+                push(Error, None, format!("fixture {i}: invalid cell {}", f.cell));
+                continue;
+            };
+            if c.verts.len() == c.edges.len() && !cell_contains(self, c, [f.pos[0], f.pos[1]]) {
+                push(Warning, Some(f.cell), format!("fixture {i} lies outside its cell"))
+            }
+            if f.pos[2] < 0 || c.floor_h + f.pos[2] > c.ceil_h {
+                push(Warning, Some(f.cell), format!("fixture {i}: height {} is outside the cell's floor-to-ceiling range", f.pos[2]))
+            }
+        }
+        for (i, p) in self.props.iter().enumerate() {
+            if self.cells.get(p.cell as usize).is_none() {
+                push(Error, None, format!("prop {i}: invalid cell {}", p.cell));
+            }
+            if !p.facing.is_finite() || p.extent.is_some_and(|e| e.iter().any(|v| !v.is_finite())) {
+                push(Error, Some(p.cell), format!("prop {i}: facing and extent must be finite"))
+            }
+        }
         for (i, c) in self.cells.iter().enumerate() {
             let id = Some(i as CellId);
             let n = c.verts.len();

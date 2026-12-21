@@ -116,6 +116,8 @@ pub struct RawObject {
     pub x: i16,
     pub y: i16,
     pub z: i16,
+    /// Placement flags; bit 1 (0x0002) = hanging from the ceiling (z is then a delta below it).
+    pub flags: u16,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -405,8 +407,8 @@ impl RawLevel {
             let x = r.i16()?;
             let y = r.i16()?;
             let z = r.i16()?;
-            r.skip(2)?;
-            lvl.objects.push(RawObject { otype, index, facing, polygon, x, y, z });
+            let flags = r.u16()?;
+            lvl.objects.push(RawObject { otype, index, facing, polygon, x, y, z, flags });
         }
 
         Ok(lvl)
