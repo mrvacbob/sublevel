@@ -19,3 +19,5 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
 }
 
 const GI_BAND_SOFT: f32 = 0.22;
+// Least light, as a share of the authored light at the same spot.
+const GI_FLOOR: f32 = 0.85;

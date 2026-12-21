@@ -14,11 +14,12 @@
 //! - one cosine-weighted bounce ray: a hit reads the previous frame's lightmap at the hit (so
 //!   bounces add up over frames into multi-bounce light), a miss sees the sky.
 //!
-//! Emitters, trusted first: explicit point fixtures ([`Fixture`], from the level format later),
-//! emissive surfaces (their real polygons), glow-mask blobs (small quads where the mask is
-//! bright), emissive liquids. Only where none of those reach a cell that should be lit (and the
-//! level is not lit by its emissive surfaces) does an invisible luminous ceiling fill in: a
-//! large, soft source with no contour of its own.
+//! Emitters, trusted first: the level's fixtures ([`level_fixtures`], spheres), emissive surfaces
+//! (their real polygons), glow-mask blobs (small quads where the mask is bright), emissive
+//! liquids. Where none of those visibly reach a cell that should be lit (a 2D portal walk checks
+//! the line of sight), an invisible luminous ceiling fills in: a large, soft source with no
+//! contour of its own. Levels lit by their own emitters get fills only where nothing reaches.
+//! The scene shader also keeps every pixel at least `GI_FLOOR` of the authored light there.
 //!
 //! Strength: emitter radiance is the surface's display emission times one global gain fitted to
 //! the authored per-cell light (log-space median), then gently corrected per emitter (a bounded
@@ -81,6 +82,36 @@ pub struct Fixture {
     pub radius: f32,
     /// Authored light it animates with.
     pub light: Option<u32>,
+}
+
+/// Light ("lit" units) one world unit from a level fixture of intensity 1.
+pub const FIXTURE_LIGHT: f32 = 3.5;
+/// `glow` fixtures at least this big (world units) are decorative suns and skies, not lamps.
+const DECOR_GLOW_RADIUS: f32 = 0.5;
+
+/// The level's own fixtures (`Level::fixtures`) as trusted emitters. Fixtures in missing cells,
+/// with non-finite numbers or no light, and big decorative `glow`s are skipped.
+pub fn level_fixtures(level: &Level) -> Vec<Fixture> {
+    level
+        .fixtures
+        .iter()
+        .filter_map(|f| {
+            let cell = level.cells.get(f.cell as usize)?;
+            if f.kind == "glow" && f.radius >= DECOR_GLOW_RADIUS {
+                return None;
+            }
+            let color = f.color.map(|c| if c.is_finite() { c.clamp(0.0, 16.0) } else { 0.0 });
+            let intensity = if f.intensity.is_finite() { f.intensity.clamp(0.0, 16.0) } else { 0.0 };
+            if intensity <= 0.0 || lum(color) <= 1e-4 {
+                return None;
+            }
+            let [x, y, h] = f.pos;
+            let pos = crate::mesh::map_to_world(x as f64, y as f64, cell.floor_h as f64 + h as f64);
+            // At least a quarter unit: the inverse square law of a tiny ball blows out the wall it stands by.
+            let radius = if f.radius.is_finite() { f.radius.clamp(0.25, 1.0) } else { 0.25 };
+            Some(Fixture { pos, cell: f.cell, color, intensity: intensity * FIXTURE_LIGHT, radius, light: f.light })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -487,6 +518,54 @@ fn mean_albedo(textures: &LevelTextures) -> Vec<[f32; 3]> {
         .collect()
 }
 
+/// Whether the straight line from `from` (map units: x, y, h) in cell `start` reaches cell
+/// `goal` (or the point `to`) through open portals. `pts_of`: every cell's corners, map units.
+fn portal_walk(level: &Level, pts_of: &[Vec<Vec2>], start: usize, from: Vec3, goal: usize, to: Vec3) -> bool {
+    let (p, q) = (Vec2::new(from.x, from.y), Vec2::new(to.x, to.y));
+    let d = q - p;
+    let mut cur = start;
+    let mut t0 = 0.0f32;
+    for _ in 0..256 {
+        if cur == goal {
+            return true;
+        }
+        let pts = &pts_of[cur];
+        let n = pts.len();
+        if n < 3 {
+            return false;
+        }
+        // Exit edge: the first edge the segment leaves through (cells wind counter-clockwise).
+        let mut best = (f32::MAX, usize::MAX);
+        for k in 0..n {
+            let (a, b) = (pts[k], pts[(k + 1) % n]);
+            let out = Vec2::new(b.y - a.y, a.x - b.x);
+            let den = out.dot(d);
+            if den > 1e-9 {
+                let t = out.dot(a - p) / den;
+                if t > t0 - 1e-4 && t < best.0 {
+                    best = (t, k);
+                }
+            }
+        }
+        if best.0 >= 1.0 || best.1 == usize::MAX {
+            // The end point lies in this cell.
+            return true;
+        }
+        let (t, k) = best;
+        let Some(nb) = level.cells[cur].edges.get(k).and_then(|e| e.neighbor).map(|n| n as usize).filter(|&n| n < level.cells.len()) else {
+            return false;
+        };
+        let h = from.z + (to.z - from.z) * t;
+        let (lo, hi) = level.cells[cur].opening(&level.cells[nb]);
+        if h < lo as f32 - 1.0 || h > hi as f32 + 1.0 {
+            return false;
+        }
+        cur = nb;
+        t0 = t;
+    }
+    false
+}
+
 /// Split a convex polygon into fans of at most [`MAX_VERTS`] vertices.
 fn split(verts: &[Vec3]) -> Vec<Vec<Vec3>> {
     if verts.len() <= MAX_VERTS {
@@ -879,7 +958,20 @@ impl GiScene {
             }
         }
 
-        // ---- Fills: only in levels not lit by their own emitters, only where nothing reaches --
+        // ---- Fills: soft ceiling-area lights where no emitter reaches a cell that should be lit --
+        // The deficit counts only emitters the cell can see through portals (the lists ignore
+        // walls: a strip on the far side of one lights nothing here). Strongest first, stopping
+        // once the cell has enough.
+        let sees = |c: usize, e: &AreaEmitter| -> bool {
+            let cell = &level.cells[c];
+            let ctr = lights::centroid(&pts_of[c]);
+            let from = Vec3::new(ctr.x, ctr.y, 0.5 * (cell.floor_h + cell.ceil_h) as f32);
+            // Just in front of the emitter, in map units (x, y, h).
+            let q = e.center + if e.sphere > 0.0 { Vec3::ZERO } else { e.normal * 0.05 };
+            portal_walk(level, &pts_of, c, from, e.cell as usize, Vec3::new(q.x * u, -q.z * u, q.y * u))
+        };
+        // Levels lit by their own emitters get fills only where nothing at all reaches; others
+        // wherever the visible light falls short.
         let lit_share = {
             let (mut ok, mut all) = (0.0, 0.0);
             for &c in &lit_cells {
@@ -890,14 +982,32 @@ impl GiScene {
             }
             if all > 0.0 { ok / all } else { 1.0 }
         };
+        let short = if lit_share < 0.6 { 0.3 } else { 0.05 };
         let first_fill = emitters.len();
-        if lit_share < 0.6 {
+        {
             for &c in &lit_cells {
                 let cell = &level.cells[c];
-                let r = direct_of(c, &emitters, &lists, &units, 1.0);
                 let want = DIRECT_SHARE * target[c];
-                if r >= 0.3 * want || want < 0.08 || cell.ceil_h - cell.floor_h <= 64 || pts_of[c].len() < 3 || emitters.len() >= MAX_EMITTERS {
+                let mut order: Vec<(f32, u32)> = lists[c]
+                    .iter()
+                    .zip(&units[c])
+                    .map(|(&i, u)| (u * if trusted(&emitters[i as usize]) { 1.0 } else { emitters[i as usize].scale }, i))
+                    .collect();
+                order.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let mut r = 0.0;
+                for (l, i) in order.into_iter().take(32) {
+                    if r >= short * want || l < 1e-4 {
+                        break;
+                    }
+                    if sees(c, &emitters[i as usize]) {
+                        r += l;
+                    }
+                }
+                if r >= short * want || want < 0.08 || cell.ceil_h - cell.floor_h <= 64 || pts_of[c].len() < 3 || emitters.len() >= MAX_EMITTERS {
                     continue;
+                }
+                if std::env::var_os("SL_GI_DEBUG").is_some() {
+                    eprintln!("fill cell {c}: visible {r:.3} of wanted {want:.3}, list {}", lists[c].len());
                 }
                 // The ceiling polygon, just below the ceiling, glowing downward.
                 let h = cell.ceil_h as f32 / u - 0.02;
@@ -1098,7 +1208,7 @@ mod tests {
 
     /// Lightmap texels of coplanar neighbouring polygons share grid points (no seams at cell
     /// boundaries), every texel lies on its chart's plane, and the hangar's emissive strips
-    /// become area emitters with no invented fills.
+    /// become area emitters, with fills only for the rooms they miss.
     #[test]
     fn atlas_is_world_aligned_and_hangar_uses_its_own_lights() {
         let level = Level::from_json(include_str!("../../../levels/hangar.json")).unwrap();
@@ -1121,7 +1231,8 @@ mod tests {
             assert!((t.index as usize) < (atlas.width * atlas.height) as usize);
         }
         assert!(scene.stats.surfaces > 10, "{:?}", scene.stats);
-        assert_eq!(scene.stats.fills, 0, "hangar is lit by its own strips");
+        // Fills only for the few rooms the strips miss (control room, storage).
+        assert!(scene.stats.fills < scene.stats.surfaces, "{:?}", scene.stats);
         for l in &scene.lists {
             assert!(l.len() <= MAX_LIST && l.iter().all(|&i| (i as usize) < scene.emitters.len()));
         }

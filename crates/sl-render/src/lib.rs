@@ -844,7 +844,7 @@ impl Renderer {
             })
             .map(|atlas| {
                 atlas.assign(&mut mesh);
-                gi::GiScene::build(level, &mesh, atlas, textures, &material_layer, &[])
+                gi::GiScene::build(level, &mesh, atlas, textures, &material_layer, &gi::level_fixtures(level))
             });
         if let (Ok(v), Some(g)) = (std::env::var("SL_GI_DEBUG"), &gi_scene) {
             for c in v.split(',').filter_map(|c| c.parse::<usize>().ok()) {

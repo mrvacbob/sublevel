@@ -534,7 +534,15 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
         if use_gi {
             let r = gi_light(i.cell, i.world, n, nm, i.lm, dwx, dwy, g.look4.w > 0.5);
             inf_rgb = r.direct;
-            gi_ind = r.indirect;
+            // The lightmap's bounce light is smooth: give it the normal map's relief the way the
+            // authored light does (tilt toward the key brightens, away darkens).
+            let kd = select(KEY_DIR, r.key, r.key_i > 0.0);
+            let relief = 1.0 + clamp(0.9 * (dot(nm, kd) - dot(n, kd)) * 0.5, -0.16, 0.12);
+            gi_ind = r.indirect * relief;
+            // Floor: never much darker than the level's own light here (a room with no emitter
+            // the lightmap could find still reads), made up in the authored light's colour.
+            let have = max(r.direct.r, max(r.direct.g, r.direct.b)) + max(gi_ind.r, max(gi_ind.g, gi_ind.b));
+            gi_ind += lv.rgb * max(GI_FLOOR * max(authored, head) - have, 0.0);
             if r.band_sum {
                 inf_rgb += gi_ind;
                 gi_ind = vec3<f32>(0.0);
@@ -661,6 +669,10 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
     var style_band = authored_band;
     if inferred {
         style_band = banded;
+    }
+    if use_gi {
+        // Bounce light counts: a room lit mostly by the bounce is not in shadow.
+        style_band = band(intensity + ind_i, bands, edge);
     }
     let shadow = g.look3.y * (1.0 - smoothstep(0.10, 0.62, max(style_band, g.look0.y)));
     if shadow > 0.0 {

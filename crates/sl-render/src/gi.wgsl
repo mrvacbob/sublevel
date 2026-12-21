@@ -63,7 +63,7 @@ struct GiFrame {
 const PI: f32 = 3.14159265;
 const MAX_LIST: u32 = 64u;
 // Saturation kept in sky light (`LIGHT_SATURATION` in gi.rs).
-const SKY_SATURATION: f32 = 0.3;
+const SKY_SATURATION: f32 = 0.12;
 const PIXEL_LIST: u32 = 6u;
 const NO_LIGHT: u32 = 0xffffffffu;
 const NO_CHART: u32 = 0xffffffffu;

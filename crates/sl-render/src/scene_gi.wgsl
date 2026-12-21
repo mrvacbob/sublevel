@@ -24,6 +24,8 @@ struct GiParams {
 
 const GI_PIXEL_LIST: u32 = 6u;
 const GI_BAND_SOFT: f32 = 0.22;
+// Least light, as a share of the authored light at the same spot.
+const GI_FLOOR: f32 = 0.85;
 
 fn gi_anim(e2: vec4<f32>, e3: vec4<f32>) -> f32 {
     let lid = bitcast<u32>(e2.w);
