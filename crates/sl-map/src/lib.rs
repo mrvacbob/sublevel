@@ -111,6 +111,11 @@ pub struct Edge {
     /// operates it by pressing "use" within reach while facing it, or by walking up to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch: Option<Switch>,
+    /// Portal edge only: you can see (and shoot) through it but not walk through it, like an
+    /// observation window or a forcefield line. Collision treats it as a solid wall; visibility
+    /// and rendering still treat it as a portal. Absent/false: an ordinary open portal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocks: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

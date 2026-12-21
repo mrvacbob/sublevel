@@ -14870,7 +14870,8 @@
             ],
             "light": 26,
             "mode": "normal"
-          }
+          },
+          "blocks": true
         },
         {
           "wall": {
@@ -14961,7 +14962,8 @@
             ],
             "light": 26,
             "mode": "normal"
-          }
+          },
+          "blocks": true
         },
         {
           "neighbor": 203
@@ -15051,7 +15053,8 @@
             ],
             "light": 26,
             "mode": "normal"
-          }
+          },
+          "blocks": true
         },
         {
           "neighbor": 204
@@ -15092,7 +15095,8 @@
       ],
       "edges": [
         {
-          "neighbor": 203
+          "neighbor": 203,
+          "blocks": true
         },
         {
           "neighbor": 207
@@ -15146,7 +15150,8 @@
       ],
       "edges": [
         {
-          "neighbor": 204
+          "neighbor": 204,
+          "blocks": true
         },
         {
           "neighbor": 208
@@ -15192,7 +15197,8 @@
       ],
       "edges": [
         {
-          "neighbor": 205
+          "neighbor": 205,
+          "blocks": true
         },
         {
           "wall": {

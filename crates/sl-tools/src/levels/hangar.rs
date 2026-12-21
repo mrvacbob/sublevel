@@ -321,6 +321,11 @@ pub fn build() -> Level {
         let cell = b.cell_mut(room);
         for e in cell.edges.iter_mut().filter(|e| e.neighbor == Some(s)) {
             e.wall = Some(sl_map::Surface { material: glass, offset: [0, 0], light: None, mode: SurfaceMode::Normal });
+            e.blocks = true;
+        }
+        // The sill cell's face of the same portal must agree.
+        for e in b.cell_mut(s).edges.iter_mut().filter(|e| e.neighbor == Some(room)) {
+            e.blocks = true;
         }
     }
     // Outside: sky ceiling and far walls; tower faces lit.
