@@ -168,17 +168,17 @@ pub fn light_ref(l: &Light) -> f32 {
     }
 }
 
-fn lut() -> [f32; 256] {
+pub(crate) fn lut() -> [f32; 256] {
     std::array::from_fn(|c| crate::textures::srgb_to_linear(c as u8))
 }
 
 /// Normalise to max channel 1 (black stays black).
-fn norm_max(c: [f32; 3]) -> [f32; 3] {
+pub(crate) fn norm_max(c: [f32; 3]) -> [f32; 3] {
     let m = c[0].max(c[1]).max(c[2]);
     if m <= 1e-6 { [0.0; 3] } else { c.map(|v| v / m) }
 }
 
-fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+pub(crate) fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
@@ -351,7 +351,7 @@ pub fn find_sun(sky: &Image) -> Sun {
 }
 
 /// Mean colour of the upper half of the sky panorama, normalised and nudged cool.
-fn sky_ambient(sky: &Image) -> [f32; 3] {
+pub(crate) fn sky_ambient(sky: &Image) -> [f32; 3] {
     let lut = lut();
     let mut c = [0f64; 3];
     let rows = (sky.height / 2).max(1);
@@ -401,7 +401,7 @@ pub fn portal_pass(pt: &Portal, x: Vec3, p: Vec3) -> bool {
     (-0.02..=1.02).contains(&t) && (-0.02..=1.02).contains(&s) && y >= pt.lo - 0.02 && y <= pt.hi + 0.02
 }
 
-fn cell_points(level: &Level, cell: &Cell) -> Vec<Vec2> {
+pub(crate) fn cell_points(level: &Level, cell: &Cell) -> Vec<Vec2> {
     cell.verts
         .iter()
         .map(|&v| {
@@ -417,12 +417,12 @@ fn w3(p: Vec2, h: f32) -> Vec3 {
     Vec3::new(p.x / u, h / u, -p.y / u)
 }
 
-fn inside_convex(pts: &[Vec2], p: Vec2) -> bool {
+pub(crate) fn inside_convex(pts: &[Vec2], p: Vec2) -> bool {
     let n = pts.len();
     (0..n).all(|i| (pts[(i + 1) % n] - pts[i]).perp_dot(p - pts[i]) >= -1e-3)
 }
 
-fn centroid(pts: &[Vec2]) -> Vec2 {
+pub(crate) fn centroid(pts: &[Vec2]) -> Vec2 {
     pts.iter().copied().sum::<Vec2>() / pts.len().max(1) as f32
 }
 
@@ -535,7 +535,7 @@ fn place_on_surface(sg: &SurfaceGeo, pts: &[Vec2], uv: Vec2) -> (Vec<Vec3>, Vec3
 }
 
 /// Floor and wall sample points (world position, normal) of a cell, for the solve.
-fn samples(level: &Level, cell: &Cell, pts: &[Vec2]) -> Vec<(Vec3, Vec3)> {
+pub(crate) fn samples(level: &Level, cell: &Cell, pts: &[Vec2]) -> Vec<(Vec3, Vec3)> {
     let mut out = Vec::new();
     let c = centroid(pts);
     let fh = cell.floor_h as f32 + 0.03 * UNITS as f32;
@@ -579,7 +579,7 @@ fn samples(level: &Level, cell: &Cell, pts: &[Vec2]) -> Vec<(Vec3, Vec3)> {
 }
 
 /// Weighted mean helper: floors and walls count half each.
-fn sample_weights(samples: &[(Vec3, Vec3)]) -> Vec<f32> {
+pub(crate) fn sample_weights(samples: &[(Vec3, Vec3)]) -> Vec<f32> {
     let nf = samples.iter().filter(|s| s.1.y > 0.5).count().max(1) as f32;
     let nw = samples.iter().filter(|s| s.1.y <= 0.5).count();
     let wall_share = if nw == 0 { 0.0 } else { 0.5 };

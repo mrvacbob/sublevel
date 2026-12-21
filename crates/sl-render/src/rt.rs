@@ -88,18 +88,24 @@ pub struct RayScene {
     /// Overlap layers with geometry (TLAS instances).
     pub layers: u32,
     pub millis: f64,
+    /// For every primitive of every instance, in instance order, the mesh triangle it came from
+    /// (index into `LevelMesh::indices` / 3). An instance's custom data is the offset of its
+    /// first primitive here.
+    pub prim_tris: Vec<u32>,
 }
 
-/// Positions and indices of the triangles that should cast shadows, for the cells in `layer`.
-pub fn shadow_geometry(mesh: &LevelMesh, layers: &[u8], layer: u8) -> (Vec<[f32; 3]>, Vec<u32>) {
+/// Positions and indices of the triangles that should cast shadows, for the cells in `layer`,
+/// and the mesh triangle (index into `mesh.indices` / 3) of each.
+pub fn shadow_geometry(mesh: &LevelMesh, layers: &[u8], layer: u8) -> (Vec<[f32; 3]>, Vec<u32>, Vec<u32>) {
     let mut pos = Vec::new();
     let mut idx = Vec::new();
+    let mut tris = Vec::new();
     let mut remap = vec![u32::MAX; mesh.vertices.len()];
     for (ci, c) in mesh.cells.iter().enumerate() {
         if layers.get(ci).copied().unwrap_or(0) != layer {
             continue;
         }
-        for tri in mesh.indices[c.indices.start as usize..c.indices.end as usize].chunks_exact(3) {
+        for (k, tri) in mesh.indices[c.indices.start as usize..c.indices.end as usize].chunks_exact(3).enumerate() {
             let v = &mesh.vertices[tri[0] as usize];
             let mode = (v.info >> INFO_MODE_SHIFT) & 3;
             if mode == MODE_SKY || v.info & (INFO_ALPHA_TEST | INFO_BLEND) != 0 {
@@ -112,9 +118,10 @@ pub fn shadow_geometry(mesh: &LevelMesh, layers: &[u8], layer: u8) -> (Vec<[f32;
                 }
                 idx.push(remap[i as usize]);
             }
+            tris.push(c.indices.start / 3 + k as u32);
         }
     }
-    (pos, idx)
+    (pos, idx, tris)
 }
 
 /// Build and submit the structures. `None` if the device lacks ray queries or the level has
@@ -131,11 +138,13 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, mesh: &LevelMesh, layer
         ibuf: wgpu::Buffer,
         size: wgpu::BlasTriangleGeometrySizeDescriptor,
         blas: wgpu::Blas,
+        first_prim: u32,
     }
     let mut parts = Vec::new();
     let mut triangles = 0u32;
+    let mut prim_tris = Vec::new();
     for layer in 0..8u8 {
-        let (pos, idx) = shadow_geometry(mesh, layers, layer);
+        let (pos, idx, tris) = shadow_geometry(mesh, layers, layer);
         if idx.is_empty() {
             continue;
         }
@@ -144,6 +153,8 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, mesh: &LevelMesh, layer
             return None;
         }
         triangles += (idx.len() / 3) as u32;
+        let first_prim = prim_tris.len() as u32;
+        prim_tris.extend_from_slice(&tris);
         let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shadow vertices"),
             contents: bytemuck::cast_slice(&pos),
@@ -169,7 +180,7 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, mesh: &LevelMesh, layer
             },
             wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
         );
-        parts.push(Part { layer, vbuf, ibuf, size, blas });
+        parts.push(Part { layer, vbuf, ibuf, size, blas, first_prim });
     }
     if parts.is_empty() || limits.max_tlas_instance_count < parts.len() as u32 {
         return None;
@@ -182,7 +193,7 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, mesh: &LevelMesh, layer
     });
     const IDENTITY: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     for (k, p) in parts.iter().enumerate() {
-        tlas[k] = Some(wgpu::TlasInstance::new(&p.blas, IDENTITY, 0, 1 << p.layer, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
+        tlas[k] = Some(wgpu::TlasInstance::new(&p.blas, IDENTITY, p.first_prim, 1 << p.layer, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
     }
     let entries: Vec<wgpu::BlasBuildEntry> = parts
         .iter()
@@ -204,7 +215,7 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, mesh: &LevelMesh, layer
     enc.build_acceleration_structures(entries.iter(), std::iter::once(&tlas));
     queue.submit([enc.finish()]);
     let layers_used = parts.len() as u32;
-    Some(RayScene { tlas, _blas: parts.into_iter().map(|p| p.blas).collect(), triangles, layers: layers_used, millis: t0.elapsed().as_secs_f64() * 1000.0 })
+    Some(RayScene { tlas, _blas: parts.into_iter().map(|p| p.blas).collect(), triangles, layers: layers_used, millis: t0.elapsed().as_secs_f64() * 1000.0, prim_tris })
 }
 
 #[cfg(test)]

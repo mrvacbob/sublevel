@@ -65,6 +65,28 @@ pub struct Vertex {
     pub pbr: u32,
     /// Index into `Level::materials` (`u32::MAX` if none), for captures.
     pub material: u32,
+    /// Lightmap texel coordinates (atlas texels, not normalised) for ray-traced lighting, set by
+    /// `gi::Atlas::assign`; negative when the polygon has no lightmap chart.
+    pub lm: [f32; 2],
+}
+
+/// One planar polygon of the mesh (a fan of `count - 2` triangles).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Poly {
+    /// First vertex in `LevelMesh::vertices`; the polygon's vertices are consecutive.
+    pub first: u32,
+    pub count: u32,
+    /// First index in `LevelMesh::indices` (3 * (count - 2) indices follow).
+    pub first_index: u32,
+    pub normal: Vec3,
+    pub cell: CellId,
+    /// Stable identity across geometry refreshes: see [`poly_key`].
+    pub key: u64,
+}
+
+/// Key of a polygon: cell, [`SurfaceKind`] (or 6 glass copy, 7 liquid), edge, facing.
+pub fn poly_key(cell: CellId, kind: u32, edge: u32, down: bool) -> u64 {
+    (cell as u64) << 32 | (kind as u64) << 24 | ((edge as u64) & 0x7f_ffff) << 1 | down as u64
 }
 
 /// Kind names in `Material.kind`, in the order the shader indexes them (0 = unknown / other).
@@ -115,6 +137,7 @@ pub struct LevelMesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub cells: Vec<CellMesh>,
+    pub polys: Vec<Poly>,
 }
 
 /// Map (x, y, h) in map units to world (x, h, -y) in world units.
@@ -223,7 +246,7 @@ impl LevelMesh {
             }
             let (lo, hi) = cell.opening(nb);
             let at = Self::attr(level, layers, Some(s), true);
-            self.wall(pts[i], pts[(i + 1) % n], lo as f64, hi as f64, &at, id);
+            self.wall(pts[i], pts[(i + 1) % n], lo as f64, hi as f64, &at, id, poly_key(id, 6, i as u32, false));
         }
     }
 
@@ -251,9 +274,9 @@ impl LevelMesh {
         let h = med.height as f64;
         let u = UNITS as f32;
         let ring: Vec<(Vec3, [f32; 2])> = pts.iter().map(|&p| (map_to_world(p.x as f64, p.y as f64, h), (p / u).to_array())).collect();
-        self.polygon(&ring, Vec3::Y, [1.0, 0.0, 0.0, 1.0], &at, id);
+        self.polygon(&ring, Vec3::Y, [1.0, 0.0, 0.0, 1.0], &at, id, poly_key(id, 7, 0, false));
         let rev: Vec<(Vec3, [f32; 2])> = ring.iter().rev().copied().collect();
-        self.polygon(&rev, -Vec3::Y, [1.0, 0.0, 0.0, -1.0], &at, id);
+        self.polygon(&rev, -Vec3::Y, [1.0, 0.0, 0.0, -1.0], &at, id, poly_key(id, 7, 0, true));
     }
 
     pub fn cell_range(&self, id: CellId) -> Option<Range<u32>> {
@@ -288,14 +311,14 @@ impl LevelMesh {
         // Floor: CCW from above, so a fan is front-facing from above.
         let at = Self::attr(level, layers, Some(&cell.floor), false);
         let ring: Vec<(Vec3, [f32; 2])> = pts.iter().map(|&p| (map_to_world(p.x as f64, p.y as f64, f), flat_uv(p, &at))).collect();
-        self.polygon(&ring, Vec3::Y, [1.0, 0.0, 0.0, 1.0], &at, id);
+        self.polygon(&ring, Vec3::Y, [1.0, 0.0, 0.0, 1.0], &at, id, poly_key(id, SurfaceKind::Floor as u32, 0, false));
         parts.push((SurfaceKind::Floor, u32::MAX));
 
         // Ceiling: reversed winding, facing down.
         let at = Self::attr(level, layers, Some(&cell.ceiling), false);
         let ring: Vec<(Vec3, [f32; 2])> =
             pts.iter().rev().map(|&p| (map_to_world(p.x as f64, p.y as f64, c), flat_uv(p, &at))).collect();
-        self.polygon(&ring, -Vec3::Y, [1.0, 0.0, 0.0, -1.0], &at, id);
+        self.polygon(&ring, -Vec3::Y, [1.0, 0.0, 0.0, -1.0], &at, id, poly_key(id, SurfaceKind::Ceiling as u32, 0, false));
         parts.push((SurfaceKind::Ceiling, u32::MAX));
 
         for (i, edge) in cell.edges.iter().enumerate().take(n) {
@@ -305,7 +328,7 @@ impl LevelMesh {
             match edge.neighbor.and_then(|nb| level.cells.get(nb as usize)) {
                 None => {
                     // Solid wall (or a portal to a missing cell, drawn solid so holes are obvious).
-                    if self.wall(a, b, f, c, &attr(edge.wall.as_ref(), false), id) {
+                    if self.wall(a, b, f, c, &attr(edge.wall.as_ref(), false), id, poly_key(id, SurfaceKind::Wall as u32, i as u32, false)) {
                         parts.push((SurfaceKind::Wall, i as u32));
                     }
                 }
@@ -314,13 +337,13 @@ impl LevelMesh {
                     let (lo, hi) = (lo as f64, hi as f64);
                     if hi < c {
                         let s = edge.upper.as_ref().or(edge.wall.as_ref());
-                        if self.wall(a, b, hi.max(f), c, &attr(s, false), id) {
+                        if self.wall(a, b, hi.max(f), c, &attr(s, false), id, poly_key(id, SurfaceKind::Upper as u32, i as u32, false)) {
                             parts.push((SurfaceKind::Upper, i as u32));
                         }
                     }
                     if lo > f {
                         let s = edge.lower.as_ref().or(edge.wall.as_ref());
-                        if self.wall(a, b, f, lo.min(c), &attr(s, false), id) {
+                        if self.wall(a, b, f, lo.min(c), &attr(s, false), id, poly_key(id, SurfaceKind::Lower as u32, i as u32, false)) {
                             parts.push((SurfaceKind::Lower, i as u32));
                         }
                     }
@@ -331,7 +354,7 @@ impl LevelMesh {
                         if blend.get(s.material as usize).copied().unwrap_or(false) {
                             at.info |= INFO_BLEND;
                         }
-                        if at.info & INFO_LAYER_MASK != NO_LAYER && self.wall(a, b, lo, hi, &at, id) {
+                        if at.info & INFO_LAYER_MASK != NO_LAYER && self.wall(a, b, lo, hi, &at, id, poly_key(id, SurfaceKind::Middle as u32, i as u32, false)) {
                             parts.push((SurfaceKind::Middle, i as u32));
                         }
                     }
@@ -340,8 +363,9 @@ impl LevelMesh {
         }
     }
 
-    fn polygon(&mut self, ring: &[(Vec3, [f32; 2])], normal: Vec3, tangent: [f32; 4], at: &Attr, cell: CellId) {
+    fn polygon(&mut self, ring: &[(Vec3, [f32; 2])], normal: Vec3, tangent: [f32; 4], at: &Attr, cell: CellId, key: u64) {
         let base = self.vertices.len() as u32;
+        self.polys.push(Poly { first: base, count: ring.len() as u32, first_index: self.indices.len() as u32, normal, cell, key });
         for &(p, uv) in ring {
             self.vertices.push(Vertex {
                 pos: p.into(),
@@ -355,6 +379,7 @@ impl LevelMesh {
                 tangent,
                 pbr: at.pbr,
                 material: at.material,
+                lm: [-1.0, -1.0],
             });
         }
         for k in 1..ring.len() as u32 - 1 {
@@ -366,7 +391,8 @@ impl LevelMesh {
     /// u runs from `b` toward `a` (left to right seen from inside the cell), v runs down from
     /// `hi`, both plus the surface offset.
     /// Returns false if the quad is degenerate and was skipped.
-    fn wall(&mut self, a: Vec2, b: Vec2, lo: f64, hi: f64, at: &Attr, cell: CellId) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn wall(&mut self, a: Vec2, b: Vec2, lo: f64, hi: f64, at: &Attr, cell: CellId, key: u64) -> bool {
         if hi <= lo || a == b {
             return false;
         }
@@ -383,7 +409,7 @@ impl LevelMesh {
         let ring = [(w(b, lo), uv(0.0, lo)), (w(a, lo), uv(len, lo)), (w(a, hi), uv(len, hi)), (w(b, hi), uv(0.0, hi))];
         // +u runs from b toward a; +v runs down, and cross(normal, t) is up, so w = -1.
         let t = (w(a, lo) - w(b, lo)).normalize_or_zero();
-        self.polygon(&ring, normal, [t.x, t.y, t.z, -1.0], at, cell);
+        self.polygon(&ring, normal, [t.x, t.y, t.z, -1.0], at, cell, key);
         true
     }
 }

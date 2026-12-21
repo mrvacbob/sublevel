@@ -7,7 +7,8 @@
 //!                                     [--shadow-style on|off] [--glow on|off] [--time s]
 //!                                     [--materials on|off] [--texset file|orig|enh|remake]
 //!                                     [--transparent on|off] [--lights authored|inferred]
-//!                                     [--shadows on|off] [--sdr] [--frames N] [--capture-set dir]
+//!                                     [--shadows on|off] [--accumulate N] [--sdr] [--frames N]
+//!                                     [--capture-set dir]
 //!
 //! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures, H bright
 //! bands, K shadow style, L glow masks, M materials, O transparent pass, X texture set, J light
@@ -15,6 +16,10 @@
 //! the full argument list for the current view. `--time` sets the light-animation clock for
 //! screenshots. `--sdr` forces SDR output in the window (HDR is used when the surface offers
 //! extended-range output). `--frames N` closes the window after N frames.
+//!
+//! `--accumulate N` (screenshots and capture sets, inferred lights with ray queries): run N full
+//! lightmap updates at still-image quality before rendering, so the frame is converged and
+//! deterministic (default 64; 0 renders what the first frame has).
 //!
 //! `--bench N` (with `--screenshot`) renders N extra frames, waiting for the GPU each time, and
 //! prints the average frame time.
@@ -218,6 +223,7 @@ struct Args {
     frames: u64,
     texset: TexSet,
     capture_set: Option<String>,
+    accumulate: u32,
 }
 
 fn usage() -> ! {
@@ -227,7 +233,7 @@ fn usage() -> ! {
          \x20             [--bands 3..8|off] [--bloom off|smooth|bands] [--desat on|off] [--textures on|off]\n\
          \x20             [--bright-bands on|off] [--shadow-style on|off] [--glow on|off] [--materials on|off]\n\
          \x20             [--transparent on|off] [--texset file|orig|enh|remake] [--time s] [--sdr] [--frames N]\n\
-         \x20             [--lights authored|inferred] [--shadows on|off]\n\
+         \x20             [--lights authored|inferred] [--shadows on|off] [--accumulate N]\n\
          \x20             [--capture-set dir]"
     );
     std::process::exit(2)
@@ -250,6 +256,7 @@ fn parse_args() -> Args {
         frames: 0,
         texset: TexSet::File,
         capture_set: None,
+        accumulate: 64,
     };
     fn num<T: std::str::FromStr>(s: Option<String>) -> T {
         s.and_then(|s| s.parse().ok()).unwrap_or_else(|| usage())
@@ -298,6 +305,7 @@ fn parse_args() -> Args {
             "--shadows" => a.look.shadows = onoff(it.next()),
             "--texset" => a.texset = it.next().as_deref().and_then(TexSet::parse).unwrap_or_else(|| usage()),
             "--capture-set" => a.capture_set = Some(it.next().unwrap_or_else(|| usage())),
+            "--accumulate" => a.accumulate = num(it.next()),
             "--time" => a.look.time = num(it.next()),
             "--sdr" => a.sdr = true,
             "--frames" => a.frames = num(it.next()),
@@ -392,10 +400,10 @@ fn main() {
 
     let textures = load_textures(&level, &args.level_path, args.texset);
     let result = if let Some(dir) = &args.capture_set {
-        capture::run_headless(&level, &args.level_path, &textures, args.look, pose, args.vis, args.size, std::path::Path::new(dir))
+        capture::run_headless(&level, &args.level_path, &textures, args.look, pose, args.vis, args.size, std::path::Path::new(dir), args.accumulate)
     } else {
         match &args.screenshot {
-            Some(out) => screenshot::run(&level, &textures, args.look, pose, args.vis, args.size, out, args.bench),
+            Some(out) => screenshot::run(&level, &textures, args.look, pose, args.vis, args.size, out, args.bench, args.accumulate),
             None => window::run(
                 level,
                 textures,

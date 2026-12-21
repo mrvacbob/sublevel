@@ -17,6 +17,7 @@ pub fn run(
     (w, h): (u32, u32),
     out: &str,
     bench: u32,
+    accumulate: u32,
 ) -> Result<(), String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let g = pollster::block_on(gpu::init(instance, None))?;
@@ -45,6 +46,12 @@ pub fn run(
         li.shadow_triangles,
         li.as_millis
     );
+    if let Some(gs) = &li.gi {
+        eprintln!(
+            "ray-traced lighting: {} texels in {} charts ({}x{} atlas, texel {:.3}), {} surface + {} glow + {} liquid + {} fixture + {} fill emitters, gain {:.2}, fit error {:.2} (log), {} full lists, build {:.1} ms",
+            gs.texels, gs.charts, gs.atlas.0, gs.atlas.1, gs.texel, gs.surfaces, gs.glows, gs.liquids, gs.fixtures, gs.fills, gs.gain, gs.mean_log_error, gs.full_lists, gs.millis
+        );
+    }
     renderer.look = look;
 
     let target = g.device.create_texture(&wgpu::TextureDescriptor {
@@ -67,9 +74,14 @@ pub fn run(
         mapped_at_creation: false,
     });
 
+    let accumulate = if look.lights == sl_render::LightMode::Inferred && renderer.gi_active() { accumulate } else { 0 };
     if bench > 0 {
-        let t0 = std::time::Instant::now();
-        for _ in 0..bench {
+        // One untimed frame first: ray-traced lighting warms up and fits its exposure on first use.
+        let mut t0 = std::time::Instant::now();
+        for k in 0..=bench {
+            if k == 1 {
+                t0 = std::time::Instant::now();
+            }
             let cells = draw_list(level, vis, &pose, (w, h));
             let mut enc = g.device.create_command_encoder(&Default::default());
             renderer.render(&g.device, &g.queue, &mut enc, &view, (w, h), &pose.camera(), &cells);
@@ -78,6 +90,14 @@ pub fn run(
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0 / bench as f64;
         eprintln!("bench: {ms:.3} ms/frame over {bench} frames ({w}x{h}, visibility + render + GPU wait)");
+    }
+    if accumulate > 0 {
+        // Converge the lightmap at still-image quality (deterministic: a fixed number of updates).
+        renderer.set_gi_quality(sl_render::gi_gpu::GiQuality::STILL);
+        let t0 = std::time::Instant::now();
+        renderer.gi_accumulate(&g.device, &g.queue, accumulate);
+        g.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("poll: {e}"))?;
+        eprintln!("accumulate: {accumulate} sweeps x {} updates in {:.0} ms, exposure {:.2}", renderer.gi_sweep(), t0.elapsed().as_secs_f64() * 1000.0, renderer.gi_exposure().unwrap_or(1.0));
     }
     let t0 = std::time::Instant::now();
     let cells = draw_list(level, vis, &pose, (w, h));
