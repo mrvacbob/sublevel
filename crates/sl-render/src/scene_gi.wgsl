@@ -35,12 +35,17 @@ const GI_PIXEL_MAX: u32 = 6u;
 const GI_BAND_SOFT: f32 = 0.05;
 // Least light, as a share of the authored light at the same spot, and how far ambient
 // occlusion takes that down (`FLOOR`, `FLOOR_AO` in gi_gpu.rs).
-const GI_FLOOR: f32 = 0.85;
-const GI_FLOOR_AO: f32 = 0.45;
+const GI_FLOOR: f32 = 1.0;
+const GI_FLOOR_AO: f32 = 0.6;
 // Ambient occlusion on the bounce light (`AO_IND` in gi_gpu.rs).
-const GI_AO_IND: f32 = 0.85;
+const GI_AO_IND: f32 = 1.0;
 // ... and on the soft emitters (big, area-like sources: half ambient).
-const GI_AO_SOFT: f32 = 0.5;
+const GI_AO_SOFT: f32 = 0.8;
+// ... and a little on the hard emitters (contact darkening under a lamp too).
+const GI_AO_HARD: f32 = 0.35;
+// Most saturation (1 - min / max channel) of the smooth light (soft emitters, bounce): a
+// strongly coloured strip tints the room without washing it in its colour.
+const GI_SAT_MAX: f32 = 0.3;
 
 fn gi_anim(e2: vec4<f32>, e3: vec4<f32>) -> f32 {
     let lid = bitcast<u32>(e2.w);
@@ -107,6 +112,17 @@ fn gi_unit(eb: u32, x: vec3<f32>, n: vec3<f32>) -> f32 {
         pa = pb;
     }
     return win * abs(s) / (2.0 * PI);
+}
+
+// Pull a colour's saturation down to `GI_SAT_MAX`, keeping its brightest channel.
+fn gi_sat_limit(c: vec3<f32>) -> vec3<f32> {
+    let hi = max(c.r, max(c.g, c.b));
+    let lo = min(c.r, min(c.g, c.b));
+    let sat = 1.0 - lo / max(hi, 1e-6);
+    if sat <= GI_SAT_MAX {
+        return c;
+    }
+    return vec3<f32>(hi) - (vec3<f32>(hi) - c) * (GI_SAT_MAX / sat);
 }
 
 struct GiLit {
@@ -191,7 +207,8 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
         }
     }
     let ex_k = gp.post.x;
-    var direct = e * gp.style.z * ex_k;
+    let aoh = 1.0 + GI_AO_HARD * (ao - 1.0);
+    var direct = e * (gp.style.z * ex_k * aoh);
     var key_i = max(direct.r, max(direct.g, direct.b));
     let sd = gp.sun_dir.xyz;
     if gp.sun_dir.w > 0.5 && dot(ng, sd) > 0.0 {
@@ -215,7 +232,7 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
     // measured ambient.
     let aoi = 1.0 + GI_AO_IND * (ao - 1.0);
     let aod = 1.0 + GI_AO_SOFT * (ao - 1.0);
-    o.indirect = (d.rgb * (gp.style.z * aod) + (ind.rgb * aoi + amb * ao) * gp.style.y) * ex_k;
+    o.indirect = (gi_sat_limit(d.rgb) * (gp.style.z * aod) + (gi_sat_limit(ind.rgb) * aoi + amb * ao) * gp.style.y) * ex_k;
     o.key = key;
     o.key_i = key_i;
     o.floor_k = 1.0 - GI_FLOOR_AO * (1.0 - ao);
