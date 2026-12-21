@@ -3,10 +3,13 @@
 //! crossing the nave, and a tall blast-door bay at the east end. Architecture is cool and dim;
 //! warm yellow marks everything you walk on or use.
 //!
+//! The control room looks out through a band of real glass (a blended portal middle) over a
+//! sill into the night outside: an apron below with runway light lanes, and a sky.
+//!
 //! Cells are tiled region by region with free cut lines; `link_all` then splits the
 //! T-junctions and wires portals, so regions with different grids can touch.
 
-use sl_map::{CellId, Level, LightAnim, LightAnimKind};
+use sl_map::{CellId, Level, LightAnim, LightAnimKind, SurfaceMode};
 
 use crate::builder::{LevelBuilder, Part, Side, Style};
 
@@ -68,7 +71,15 @@ pub fn build() -> Level {
     let strip_white = b.emissive_material("strip_cool_white", [0.8, 0.9, 1.0], [3.5, 3.5, 3.5]);
     let strip_amber = b.emissive_material("strip_amber", [1.0, 0.55, 0.1], [3.4, 1.7, 0.2]);
     let strip_red = b.emissive_material("strip_warning_red", [1.0, 0.1, 0.05], [3.6, 0.25, 0.1]);
-    let glass = b.emissive_material("observation_glass", [0.1, 0.3, 0.6], [0.04, 0.13, 0.30]);
+    // Real window glass (blended by the renderer's transparent pass) and the opaque smoked
+    // clerestory panes along the nave, which have nothing behind them.
+    let glass = b.material("observation_glass", [0.05, 0.11, 0.17]);
+    let smoked = b.emissive_material("clerestory_glass_smoked", [0.05, 0.09, 0.15], [0.006, 0.014, 0.03]);
+    let frame = b.material("window_frame_steel", [0.06, 0.07, 0.085]);
+    let night = b.material("night_sky", [0.010, 0.016, 0.040]);
+    let apron = b.material("apron_tarmac", [0.05, 0.055, 0.065]);
+    let lane = b.emissive_material("apron_light_lane", [0.9, 0.7, 0.3], [3.2, 2.0, 0.45]);
+    let tower_lit = b.emissive_material("apron_tower_lights", [0.06, 0.08, 0.12], [0.07, 0.12, 0.30]);
 
     let base = |f, c, w| Style::new(f, c, w).tag("hangar");
 
@@ -220,7 +231,27 @@ pub fn build() -> Level {
     let door_n = b.rect(5.0, 14.0, 6.6, 14.8, 2.0, 4.4, &base(sill, ceil, wall_dark).tag("doorway"));
     let ctrl = tile(&mut b, &[0.0, 5.0, 6.6, 12.0], &[14.8, 20.0], |c, _| {
         let st = base(ctrl_floor, ceil, wall_dark).tag("side_room").tag("control");
-        Some((2.0, 5.0, if c == 1 { st.ceil(glass) } else { st }))
+        Some((2.0, 5.0, if c == 1 { st.ceil(smoked) } else { st }))
+    });
+    // Window: a sill 0.4 above the control floor (above a step, below the eye) and a header just
+    // under the ceiling, 0.3 deep; the glass sits on the room side.
+    let ctrl_x = [0.0, 5.0, 6.6, 12.0];
+    let sill: Vec<CellId> = (0..3)
+        .map(|c| b.rect(ctrl_x[c], 20.0, ctrl_x[c + 1], 20.3, 2.4, 4.7, &base(frame, frame, frame).tag("window")))
+        .collect();
+    // Outside: an apron 5 below with light lanes, two lit towers (solid holes), sky above and
+    // around. Sky surfaces draw as backdrop.
+    let ox = [-20.0, 0.0, 5.0, 6.6, 12.0, 16.0, 19.0, 34.0];
+    let oy = [20.3, 36.0, 44.0, 44.6, 48.0, 52.0, 56.0, 56.6, 70.0];
+    let outside = tile(&mut b, &ox, &oy, |c, r| {
+        if (c == 5 || c == 1) && r == 4 {
+            return None; // towers
+        }
+        let mut st = base(apron, night, night).tag("outside");
+        if r == 2 || r == 6 {
+            st = st.floor(lane);
+        }
+        Some((-3.0, 40.0, st))
     });
 
     // ---- Portals ------------------------------------------------------------------------------
@@ -278,11 +309,41 @@ pub fn build() -> Level {
             b.paint(id, Side::W, Part::Upper, yel_wall);
         }
     }
-    // Observation window: the north face of the nave above the aisle roofline, and the matching
-    // recess of the control room.
+    // Clerestory: the north face of the nave above the aisle roofline, smoked glass panes.
     for c in 0..nx.len() - 1 {
         if let Some(id) = nv(c, 8) {
-            b.paint(id, Side::N, Part::Upper, glass);
+            b.paint(id, Side::N, Part::Upper, smoked);
+        }
+    }
+    // The observation window proper: glass in the opening from the control room to the sill.
+    for (c, &s) in sill.iter().enumerate() {
+        let Some(room) = ctrl[0][c] else { continue };
+        let cell = b.cell_mut(room);
+        for e in cell.edges.iter_mut().filter(|e| e.neighbor == Some(s)) {
+            e.wall = Some(sl_map::Surface { material: glass, offset: [0, 0], light: None, mode: SurfaceMode::Normal });
+        }
+    }
+    // Outside: sky ceiling and far walls; tower faces lit.
+    for row in &outside {
+        for &id in row.iter().flatten() {
+            let cell = b.cell_mut(id);
+            cell.ceiling.mode = SurfaceMode::Sky;
+            for e in cell.edges.iter_mut().filter(|e| e.neighbor.is_none()) {
+                if let Some(w) = e.wall.as_mut() {
+                    w.mode = SurfaceMode::Sky;
+                }
+            }
+        }
+    }
+    for (c, r, side) in [(4usize, 4usize, Side::E), (6, 4, Side::W), (5, 3, Side::N), (5, 5, Side::S), (0, 4, Side::E), (2, 4, Side::W), (1, 3, Side::N), (1, 5, Side::S)] {
+        if let Some(id) = outside[r][c] {
+            b.paint(id, side, Part::Wall, tower_lit);
+            let cell = b.cell_mut(id);
+            for e in cell.edges.iter_mut().filter(|e| e.neighbor.is_none()) {
+                if let Some(w) = e.wall.as_mut().filter(|w| w.material == tower_lit) {
+                    w.mode = SurfaceMode::Normal;
+                }
+            }
         }
     }
     // Trough housings are dark so only the emissive floor of the slot shines.
@@ -299,7 +360,7 @@ pub fn build() -> Level {
             b.paint(id, Side::E, Part::Wall, bay_door);
         }
     }
-    let _ = (&store, &north, &gantry[1], &ctrl, door_w, door_n, &tower, &treads, seam);
+    let _ = (&store, &north, &gantry[1], door_w, door_n, &tower, &treads, seam);
 
     // ---- Light: bright pools under fixtures, genuinely dim corners ------------------------------
     // Fixtures: trough slots, dais lamp, pylons.
@@ -332,6 +393,12 @@ pub fn build() -> Level {
             color = [0.55, 0.75, 1.0];
         } else if has("doorway") {
             level = 0.2;
+        } else if has("window") {
+            level = 0.5;
+            color = [0.55, 0.75, 1.0];
+        } else if has("outside") {
+            level = 0.35;
+            color = [0.6, 0.72, 1.0];
         }
         if has("dais") {
             level = level.max(0.8);
@@ -351,5 +418,11 @@ pub fn build() -> Level {
     let spawn_cell = nave[4][0].expect("west bay");
     b.spawn("player", spawn_cell, 1.5, 5.0, 0.0, 0.0);
     b.spawn("player", gantry[1][2].expect("gantry"), 9.5, 12.9, 0.0, -std::f32::consts::FRAC_PI_2);
-    b.finish()
+    let mut level = b.finish();
+    for (m, rough) in [(glass, 0.05), (smoked, 0.1)] {
+        let mat = &mut level.materials[m as usize];
+        mat.kind = Some("glass".into());
+        mat.roughness = Some(rough);
+    }
+    level
 }

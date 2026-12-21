@@ -103,6 +103,19 @@ impl LevelTextures {
     }
 }
 
+impl Image {
+    /// Whether the image has real translucency (glass, smoke), not just hard cutout edges: more
+    /// than 4% of its non-empty texels have alpha strictly between 16 and 240.
+    pub fn has_partial_alpha(&self) -> bool {
+        let (mut partial, mut covered) = (0usize, 0usize);
+        for a in self.rgba.chunks_exact(4).map(|p| p[3]) {
+            covered += (a > 0) as usize;
+            partial += (16 < a && a < 240) as usize;
+        }
+        covered > 0 && partial * 25 > covered
+    }
+}
+
 pub fn decode_png(bytes: &[u8]) -> Result<Image, String> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::normalize_to_color8());
