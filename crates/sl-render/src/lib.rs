@@ -824,20 +824,38 @@ impl Renderer {
         let ray_scene = rt::build(device, queue, &mesh, &shadow_layers);
         let rq = ray_scene.is_some();
         // Ray-traced lighting needs ray queries: lightmap charts go into the vertices.
-        let gi_scene = ray_scene.as_ref().map(|_| {
-            let atlas = gi::Atlas::build(&mesh);
-            atlas.assign(&mut mesh);
-            gi::GiScene::build(level, &mesh, atlas, textures, &material_layer, &[])
-        });
+        // Skipped (old inferred path) when the atlas or its buffers would not fit the device, or
+        // with SL_NO_GI=1.
+        let gi_scene = ray_scene
+            .as_ref()
+            .filter(|_| std::env::var_os("SL_NO_GI").is_none())
+            .and_then(|_| gi::Atlas::build(&mesh))
+            .filter(|a| {
+                let lim = device.limits();
+                let texel_bytes = a.texels() as u64 * 64;
+                let atlas_bytes = a.width as u64 * a.height as u64 * 8;
+                let fits = a.width <= lim.max_texture_dimension_2d
+                    && a.height <= lim.max_texture_dimension_2d
+                    && texel_bytes.max(atlas_bytes) <= lim.max_buffer_size.min(lim.max_storage_buffer_binding_size as u64);
+                if !fits {
+                    eprintln!("ray-traced lighting off: lightmap {}x{} ({} texels) exceeds device limits", a.width, a.height, a.texels());
+                }
+                fits
+            })
+            .map(|atlas| {
+                atlas.assign(&mut mesh);
+                gi::GiScene::build(level, &mesh, atlas, textures, &material_layer, &[])
+            });
         if let (Ok(v), Some(g)) = (std::env::var("SL_GI_DEBUG"), &gi_scene) {
             for c in v.split(',').filter_map(|c| c.parse::<usize>().ok()) {
                 g.debug_cell(c);
             }
         }
+        let gi_src = if gi_scene.is_some() { include_str!("scene_gi.wgsl") } else { include_str!("gi_none.wgsl") };
         let scene_src = if rq {
-            format!("enable wgpu_ray_query;\n{}{}{}", include_str!("scene.wgsl"), include_str!("shadow_rq.wgsl"), include_str!("scene_gi.wgsl"))
+            format!("enable wgpu_ray_query;\n{}{}{}", include_str!("scene.wgsl"), include_str!("shadow_rq.wgsl"), gi_src)
         } else {
-            format!("{}{}", include_str!("scene.wgsl"), include_str!("shadow_none.wgsl"))
+            format!("{}{}{}", include_str!("scene.wgsl"), include_str!("shadow_none.wgsl"), gi_src)
         };
         let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene.wgsl"),

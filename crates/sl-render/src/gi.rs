@@ -155,10 +155,18 @@ fn lightmapped(mesh: &LevelMesh, pi: usize) -> bool {
     mode != MODE_SKY && mode != MODE_LIQUID
 }
 
+/// Coarsest texel [`Atlas::build`] tries before giving up (world units).
+const MAX_TEXEL: f32 = 2.0;
+
 impl Atlas {
-    pub fn build(mesh: &LevelMesh) -> Atlas {
+    /// `None` when even [`MAX_TEXEL`] texels exceed the budget (a level with so many polygons
+    /// that their one-texel borders alone fill it): the renderer then keeps the old inferred path.
+    pub fn build(mesh: &LevelMesh) -> Option<Atlas> {
         let mut texel = TEXEL;
         loop {
+            if texel > MAX_TEXEL {
+                return None;
+            }
             let mut charts: Vec<Chart> = (0..mesh.polys.len()).filter(|&pi| lightmapped(mesh, pi)).filter_map(|pi| Chart::new(mesh, pi, texel)).collect();
             let total: usize = charts.iter().map(|c| (c.w * c.h) as usize).sum();
             if total > MAX_TEXELS {
@@ -192,7 +200,7 @@ impl Atlas {
                 poly_chart[c.poly] = k as u32;
                 by_key.insert(mesh.polys[c.poly].key, k as u32);
             }
-            return Atlas { width, height, texel, charts, poly_chart, by_key };
+            return Some(Atlas { width, height, texel, charts, poly_chart, by_key });
         }
     }
 
@@ -1095,7 +1103,7 @@ mod tests {
     fn atlas_is_world_aligned_and_hangar_uses_its_own_lights() {
         let level = Level::from_json(include_str!("../../../levels/hangar.json")).unwrap();
         let mut mesh = LevelMesh::build(&level);
-        let atlas = Atlas::build(&mesh);
+        let atlas = Atlas::build(&mesh).expect("hangar fits the atlas");
         atlas.assign(&mut mesh);
         for c in &atlas.charts {
             assert!(c.off[0] + c.w <= atlas.width && c.off[1] + c.h <= atlas.height);
