@@ -211,11 +211,16 @@ pub fn run_headless(
     vis: VisMode,
     size: (u32, u32),
     dir: &Path,
+    accumulate: u32,
 ) -> Result<(), String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let g = pollster::block_on(gpu::init(instance, None))?;
     let mut renderer = Renderer::new(&g.device, &g.queue, level, textures, wgpu::TextureFormat::Rgba8UnormSrgb);
     renderer.look = look;
+    if look.lights == sl_render::LightMode::Inferred {
+        renderer.set_gi_quality(sl_render::gi_gpu::GiQuality::STILL);
+        renderer.gi_accumulate(&g.device, &g.queue, accumulate);
+    }
     write_set(&g.device, &g.queue, &mut renderer, level, level_path, pose, vis, size, dir)?;
     eprintln!("wrote capture set {}", dir.display());
     Ok(())

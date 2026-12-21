@@ -274,6 +274,7 @@ struct VsIn {
     @location(8) tangent: vec4<f32>,
     @location(9) pbr: u32,
     @location(10) material: u32,
+    @location(11) lm: vec2<f32>,
 };
 
 struct VsOut {
@@ -288,6 +289,7 @@ struct VsOut {
     @location(7) tangent: vec4<f32>,
     @location(8) @interpolate(flat) pbr: u32,
     @location(9) @interpolate(flat) cell: u32,
+    @location(10) lm: vec2<f32>,
 };
 
 // Sky lookup for a view direction: cylindrical, `SKY_SPAN` radians tall. Returns uv and the
@@ -361,6 +363,7 @@ fn vs_main(v: VsIn) -> VsOut {
     o.tangent = v.tangent;
     o.pbr = v.pbr;
     o.cell = v.cell;
+    o.lm = v.lm;
     return o;
 }
 
@@ -423,28 +426,39 @@ fn sharp_uv(uv: vec2<f32>, size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec
 // shader specialises to exactly the code it had before inferred lights existed.
 @fragment
 fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
-    return shade(i, false, false);
+    return shade(i, false, false, false);
 }
 
 @fragment
 fn fs_main_inferred(i: VsOut) -> @location(0) vec4<f32> {
-    return shade(i, false, true);
+    return shade(i, false, true, false);
+}
+
+@fragment
+fn fs_main_gi(i: VsOut) -> @location(0) vec4<f32> {
+    return shade(i, false, true, true);
 }
 
 // Blended portal middles (glass, translucent textures), back to front after the opaque scene.
 @fragment
 fn fs_glass(i: VsOut) -> @location(0) vec4<f32> {
-    return shade(i, true, false);
+    return shade(i, true, false, false);
 }
 
 @fragment
 fn fs_glass_inferred(i: VsOut) -> @location(0) vec4<f32> {
-    return shade(i, true, true);
+    return shade(i, true, true, false);
+}
+
+@fragment
+fn fs_glass_gi(i: VsOut) -> @location(0) vec4<f32> {
+    return shade(i, true, true, true);
 }
 
 // Opaque surfaces, or with `glass` the blended copy of a glass / translucent middle (alpha out).
-// `inferred`: light from inferred emitters, sun and sky instead of the authored light.
-fn shade(i: VsOut, glass: bool, inferred: bool) -> vec4<f32> {
+// `inferred`: light from inferred emitters, sun and sky instead of the authored light; with `use_gi`
+// from the ray-traced lightmap (scene_gi.wgsl) instead of per-pixel emitter lists.
+fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
     let time = g.cam_pos.w;
     let mode = (i.info >> 16u) & 3u;
     let is_sky = mode == MODE_SKY;
@@ -473,6 +487,9 @@ fn shade(i: VsOut, glass: bool, inferred: bool) -> vec4<f32> {
     let duv_dx = select(dpdx(uv), vec2<f32>(dazs.x, dsv.x), is_sky);
     let duv_dy = select(dpdy(uv), vec2<f32>(dazs.y, dsv.y), is_sky);
     let suv = select(uv, sky_uv, is_sky);
+    // World-space pixel footprint (antialiased per-pixel sun shadows).
+    let dwx = dpdx(i.world);
+    let dwy = dpdy(i.world);
 
     // Normal map (sampled here, in uniform control flow). A zero texel means "no map".
     let layer0 = i.info & NO_LAYER;
@@ -510,12 +527,28 @@ fn shade(i: VsOut, glass: bool, inferred: bool) -> vec4<f32> {
     var key_dir = KEY_DIR;
     var key_i = lv.w;
     var inf_i = 0.0;
+    // Ray-traced lighting: indirect light, added smooth under the banded direct light (or banded
+    // together with it, `band_sum`).
+    var gi_ind = vec3<f32>(0.0);
     if inferred && !is_sky {
-        let r = inferred_light(i.cell, i.world, n, nm, lv, i.light, g.look4.w > 0.5);
-        inf_rgb = r.rgb;
-        key_dir = r.key;
-        key_i = r.key_i;
-        inf_i = max(r.rgb.r, max(r.rgb.g, r.rgb.b));
+        if use_gi {
+            let r = gi_light(i.cell, i.world, n, nm, i.lm, dwx, dwy, g.look4.w > 0.5);
+            inf_rgb = r.direct;
+            gi_ind = r.indirect;
+            if r.band_sum {
+                inf_rgb += gi_ind;
+                gi_ind = vec3<f32>(0.0);
+            }
+            key_dir = r.key;
+            key_i = r.key_i;
+            inf_i = max(inf_rgb.r, max(inf_rgb.g, inf_rgb.b));
+        } else {
+            let r = inferred_light(i.cell, i.world, n, nm, lv, i.light, g.look4.w > 0.5);
+            inf_rgb = r.rgb;
+            key_dir = r.key;
+            key_i = r.key_i;
+            inf_i = max(r.rgb.r, max(r.rgb.g, r.rgb.b));
+        }
     }
     // (Authored and inferred keep separate expressions so authored output stays bit-identical to
     // the renderer before inferred lights.)
@@ -524,7 +557,13 @@ fn shade(i: VsOut, glass: bool, inferred: bool) -> vec4<f32> {
         intensity = inf_i;
     }
     let bands = g.look0.x;
-    let edge = fwidth(sqrt(max(intensity, 0.0)) * bands);
+    var edge = fwidth(sqrt(max(intensity, 0.0)) * bands);
+    if use_gi {
+        // Ray-traced light is smooth across big flat floors, where a one-pixel step would wander
+        // along every faint ripple; a fixed minimum width keeps those contours soft, while steep
+        // falloff still gets crisp steps.
+        edge = max(edge, GI_BAND_SOFT);
+    }
 
     // Albedo.
     let size = vec2<f32>(textureDimensions(tex, 0));
@@ -599,6 +638,10 @@ fn shade(i: VsOut, glass: bool, inferred: bool) -> vec4<f32> {
 
     let banded = band(intensity, bands, edge);
     var lit = max(banded, g.look0.y);
+    let ind_i = max(gi_ind.r, max(gi_ind.g, gi_ind.b));
+    if use_gi {
+        lit = max(banded, max(g.look0.y - ind_i, 0.0));
+    }
     var bright_step = 0.0;
     if g.look2.x > 0.5 {
         let bright_edge = fwidth(intensity / max(1.0 - g.look2.y, 1e-3) * g.look2.z);
@@ -639,7 +682,8 @@ fn shade(i: VsOut, glass: bool, inferred: bool) -> vec4<f32> {
     if inferred {
         chroma = (inf_rgb + vec3<f32>(0.002)) / (inf_i + 0.002);
         light_rgb = chroma * lit * mix(vec3<f32>(1.0), g.warm.rgb, key) * tint * bt;
-        light_rgb += vec3<f32>(g.look0.z * INF_HEAD * pow(head_t, g.look3.x) * clamp(1.0 - 2.5 * inf_i, 0.0, 1.0));
+        light_rgb += vec3<f32>(g.look0.z * INF_HEAD * pow(head_t, g.look3.x) * clamp(1.0 - 2.5 * (inf_i + ind_i), 0.0, 1.0));
+        light_rgb += gi_ind * tint;
     }
     var c = a * light_rgb;
     if mat_on && (i.pbr & 0x100000u) != 0u {

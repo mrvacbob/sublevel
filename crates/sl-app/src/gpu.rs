@@ -25,9 +25,16 @@ pub async fn init(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>)
     let mut limits = wgpu::Limits {
         // One texture array holds every material texture.
         max_texture_array_layers: al.max_texture_array_layers,
-        // Inferred lights read four storage buffers in the fragment shader.
+        // Inferred lights read up to seven storage buffers in the fragment shader.
         max_storage_buffers_per_shader_stage: al.max_storage_buffers_per_shader_stage.min(8),
         max_storage_buffer_binding_size: al.max_storage_buffer_binding_size,
+        // Ray-traced lighting updates its lightmap in a compute pass.
+        max_compute_workgroup_size_x: al.max_compute_workgroup_size_x,
+        max_compute_workgroup_size_y: al.max_compute_workgroup_size_y,
+        max_compute_workgroup_size_z: al.max_compute_workgroup_size_z,
+        max_compute_invocations_per_workgroup: al.max_compute_invocations_per_workgroup,
+        max_compute_workgroups_per_dimension: al.max_compute_workgroups_per_dimension,
+        max_compute_workgroup_storage_size: al.max_compute_workgroup_storage_size,
         ..wgpu::Limits::downlevel_webgl2_defaults().using_resolution(al.clone())
     };
     if rq {
