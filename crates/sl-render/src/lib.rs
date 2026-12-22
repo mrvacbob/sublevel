@@ -19,6 +19,7 @@ pub mod gi;
 pub mod gi_gpu;
 pub mod lights;
 pub mod mesh;
+pub mod props;
 pub mod rt;
 pub mod textures;
 
@@ -287,6 +288,8 @@ pub struct Look {
     pub shadows: bool,
     /// Ambient occlusion in ray-traced inferred lighting (corners, joins, under ledges).
     pub ao: bool,
+    /// Draw `Level::props` as billboards.
+    pub props: bool,
 }
 
 /// Number of steps above `Look::bright_threshold` when bright bands are on. Must match the
@@ -331,6 +334,7 @@ impl Default for Look {
             lights: LightMode::Authored,
             shadows: true,
             ao: true,
+            props: true,
         }
     }
 }
@@ -616,6 +620,8 @@ pub struct Renderer {
     bloom: Bloom,
     texture_layers: (u32, u32),
     targets: Option<Targets>,
+    /// Billboards for `Level::props`; `None` when there are none to draw.
+    props: Option<props::Props>,
     debug_output: DebugOutput,
     pub look: Look,
 }
@@ -852,6 +858,9 @@ impl Renderer {
         (self.vbuf, self.ibuf) = Self::geometry_buffers(device, &mesh);
         self.cell_ranges = Self::ranges(&mesh);
         self.cell_media = Self::media(level);
+        if let Some(p) = &mut self.props {
+            p.set_heights(level);
+        }
         // Light switches and triggers change intensities and animations in place.
         self.lights = level.lights.iter().take(MAX_LIGHTS).cloned().collect();
         if let Some(src) = &mut self.gi_src {
@@ -1242,6 +1251,7 @@ impl Renderer {
         };
 
         let (vbuf, ibuf) = Self::geometry_buffers(device, &mesh);
+        let props = props::Props::new(device, queue, level, &textures.props, [&globals_bgl, &clip_bgl, &light_bgl], &scene_shader);
 
         Renderer {
             output_format,
@@ -1288,6 +1298,7 @@ impl Renderer {
             bloom,
             texture_layers,
             targets: None,
+            props,
             debug_output: DebugOutput::Shaded,
             look: Look::default(),
         }
@@ -1743,13 +1754,15 @@ impl Renderer {
         self.resize(device, size.0, size.1);
         let target_size = self.targets.as_ref().expect("targets created by resize").size;
         let mut draws = Vec::with_capacity(visible.len());
+        let mut draw_cells = Vec::with_capacity(visible.len());
         self.clip_data.clear();
         let transparent = self.look.transparent && self.debug_output == DebugOutput::Shaded;
         let mut any_trans = false;
         for d in visible {
             let Some(r) = self.cell_ranges.get(d.cell as usize) else { continue };
             let has_trans = transparent && !(r.glass.is_empty() && r.liquid.is_empty());
-            if r.opaque.is_empty() && !has_trans {
+            let has_props = self.look.props && self.props.is_some();
+            if r.opaque.is_empty() && !has_trans && !has_props {
                 continue;
             }
             let Some((rec, scissor)) = clip_record(&d.clip, target_size) else { continue };
@@ -1757,6 +1770,7 @@ impl Renderer {
             self.clip_data.extend_from_slice(&rec);
             any_trans |= has_trans;
             draws.push((r.clone(), offset, scissor));
+            draw_cells.push(d.cell);
         }
         // Submerged: the camera's cell (the first draw from portal visibility) has a liquid
         // above the eye.
@@ -1794,6 +1808,10 @@ impl Renderer {
                 self.gi.as_mut().expect("checked").encode(queue, encoder, 1);
             }
         }
+        let prop_draws = match &mut self.props {
+            Some(p) if look.props => p.prepare(device, queue, &draw_cells, camera.pos, camera.right()),
+            _ => Vec::new(),
+        };
         let t = self.targets.as_ref().expect("targets created by resize");
         let aspect = t.size.0 as f32 / t.size.1 as f32;
 
@@ -1880,6 +1898,18 @@ impl Renderer {
                 pass.set_bind_group(1, &self.clip_bg, &[*offset]);
                 pass.set_scissor_rect(*x, *y, *w, *h);
                 pass.draw_indexed(r.opaque.clone(), 0, 0..1);
+            }
+            // Billboards: alpha tested and depth writing, so their order does not matter.
+            if let Some(p) = self.props.as_ref().filter(|_| !prop_draws.is_empty()) {
+                pass.set_pipeline(if inferred { &p.pipeline_inferred } else { &p.pipeline });
+                pass.set_vertex_buffer(0, p.vbuf.slice(..));
+                for &(sprite, draw, first) in &prop_draws {
+                    let (_, offset, [x, y, w, h]) = &draws[draw];
+                    pass.set_bind_group(1, &self.clip_bg, &[*offset]);
+                    pass.set_bind_group(2, &p.bind_groups[sprite as usize], &[]);
+                    pass.set_scissor_rect(*x, *y, *w, *h);
+                    pass.draw(first..first + 6, 0..1);
+                }
             }
             let backdrop_ok = matches!(self.debug_output, DebugOutput::Shaded | DebugOutput::Albedo);
             if self.sky_layer.is_some() && look.textures && backdrop_ok {

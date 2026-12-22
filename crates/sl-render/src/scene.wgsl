@@ -992,3 +992,129 @@ fn fs_liquid(i: VsOut) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(c, alpha);
 }
+
+// ---- Props: camera-facing billboards (sl-render/src/props.rs) ---------------------------------
+
+@group(2) @binding(1) var sprite_tex: texture_2d<f32>;
+// Self-lit texels of a sprite that is a light fixture's body.
+@group(2) @binding(2) var sprite_mask: texture_2d<f32>;
+
+// A billboard has no wall normal of its own; this is the key shade of a typical lit surface, fixed
+// so that turning or walking round a prop never moves it across a light band.
+const PROP_SHADE: f32 = 0.92;
+const PROP_SELF_LIT: u32 = 1u;
+
+struct PropOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) @interpolate(flat) light: u32,
+    @location(3) @interpolate(flat) cell: u32,
+    @location(4) @interpolate(flat) flags: u32,
+};
+
+// `pos` is `world` pulled toward the camera: same pixels, depth a little nearer.
+@vertex
+fn vs_prop(@location(0) pos: vec3<f32>, @location(1) world: vec3<f32>, @location(2) uv: vec2<f32>,
+           @location(3) light: u32, @location(4) cell: u32, @location(5) flags: u32) -> PropOut {
+    var o: PropOut;
+    o.clip = g.view_proj * vec4<f32>(pos, 1.0);
+    o.world = world;
+    o.uv = uv;
+    o.light = light;
+    o.cell = cell;
+    o.flags = flags;
+    return o;
+}
+
+@fragment
+fn fs_prop(i: PropOut) -> @location(0) vec4<f32> {
+    return shade_prop(i, false);
+}
+
+@fragment
+fn fs_prop_inferred(i: PropOut) -> @location(0) vec4<f32> {
+    return shade_prop(i, true);
+}
+
+fn shade_prop(i: PropOut, inferred: bool) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(sprite_tex, 0));
+    let dx = dpdx(i.uv);
+    let dy = dpdy(i.uv);
+    // Stay half a texel inside: the material sampler repeats.
+    let uv = clamp(sharp_uv(i.uv, size, dx, dy), 0.5 / size, 1.0 - 0.5 / size);
+    let texel = textureSampleGrad(sprite_tex, samp, uv, dx, dy);
+    let mask = textureSampleGrad(sprite_mask, samp, uv, dx, dy).r;
+
+    let to_frag = i.world - g.cam_pos.xyz;
+    let dist = max(length(to_frag), 1e-4);
+    let dir = to_frag / dist;
+    // Faces the camera, tipped up so light from above and below-horizon emitters both count.
+    let facing = normalize(vec3<f32>(-dir.x, 0.0, -dir.z) + vec3<f32>(0.0, 1e-4, 0.0));
+    let n = normalize(facing + vec3<f32>(0.0, 0.6, 0.0));
+    let self_lit = (i.flags & PROP_SELF_LIT) != 0u;
+    let lv = select(vec4<f32>(1.0), lights[min(i.light, MAX_LIGHTS - 1u)], i.light < min(MAX_LIGHTS, u32(g.look1.w)));
+    let head_t = clamp(1.0 - dist / max(g.look0.w, 1e-3), 0.0, 1.0);
+    var intensity = max(lv.w * PROP_SHADE, g.look0.z * PROP_SHADE * pow(head_t, g.look3.x) * clamp(1.0 - 1.6 * lv.w, 0.0, 1.0));
+    var chroma = lv.rgb;
+    if inferred {
+        let r = inferred_light(i.cell, i.world, n, n, lv, i.light, false);
+        intensity = max(r.rgb.r, max(r.rgb.g, r.rgb.b));
+        chroma = (r.rgb + vec3<f32>(0.002)) / (intensity + 0.002);
+    }
+    // A lamp's own body glows with its light (dimming when it is switched off).
+    let glow_k = clamp(lv.w * 3.0, 0.2, 1.0);
+    if self_lit {
+        let own = 0.85 * glow_k;
+        if own > intensity {
+            intensity = own;
+            chroma = lv.rgb;
+        }
+    }
+    let edge = fwidth(sqrt(max(intensity, 0.0)) * g.look0.x);
+
+    for (var k = 0u; k < min(clip.count.x, MAX_CLIP_PLANES); k++) {
+        let p = clip.planes[k];
+        if dot(p.xy, i.clip.xy) + p.z < 0.0 {
+            discard;
+        }
+    }
+    if texel.a < 0.5 {
+        discard;
+    }
+    let albedo = texel.rgb;
+    let emit = select(0.0, mask * glow_k, self_lit && g.look3.z > 0.5);
+    switch u32(g.look5.y) {
+        case 1u: { return vec4<f32>(albedo, 1.0); }
+        case 2u: { return vec4<f32>(albedo * g.look3.w * emit, 1.0); }
+        case 3u: { return vec4<f32>(facing * 0.5 + 0.5, 1.0); }
+        case 4u: { return vec4<f32>(dist, dist, dist, 1.0); }
+        case 5u: { return vec4<f32>(id_color(i.cell), 1.0); }
+        default: {}
+    }
+
+    var lit = max(band(intensity, g.look0.x, edge), g.look0.y);
+    var bright_step = 0.0;
+    if g.look2.x > 0.5 {
+        let before = lit;
+        lit = bright_band(lit, g.look2.y, g.look2.z, g.look2.w, 0.02);
+        bright_step = clamp((lit - before) * 8.0, 0.0, 1.0);
+    }
+    let shadow = g.look3.y * (1.0 - smoothstep(0.10, 0.62, lit));
+    let tint = mix(vec3<f32>(1.0), COOL, COOL_MIX * shadow);
+    let key = smoothstep(0.50, 0.95, lit) * g.warm.a;
+    let bt = mix(vec3<f32>(1.0), g.bright_tint.rgb, bright_step);
+    var light_rgb = chroma * lit * mix(vec3<f32>(1.0), g.warm.rgb, key) * tint * bt;
+    if inferred {
+        light_rgb += vec3<f32>(g.look0.z * INF_HEAD * pow(head_t, g.look3.x) * clamp(1.0 - 2.5 * intensity, 0.0, 1.0));
+    }
+    var c = albedo * light_rgb;
+    // The same distance recede and haze as the architecture.
+    let far = g.look1.y * smoothstep(g.look4.y, g.look1.x, dist);
+    c = mix(c, vec3<f32>(luma(c)), g.look4.x * far);
+    c *= mix(1.0, g.look4.z, far);
+    let fog = 1.0 - exp(-g.haze.a * dist);
+    c = mix(c, g.haze.rgb, fog);
+    c += albedo * (g.look3.w * emit * (1.0 - 0.5 * fog));
+    return vec4<f32>(c, 1.0);
+}

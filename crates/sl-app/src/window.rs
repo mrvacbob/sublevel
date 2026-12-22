@@ -7,7 +7,7 @@
 //! Look keys: B bands 3..8 / off, N bloom off / smooth / bands, G distance desaturation,
 //! T textures, H bright bands (stepped light above the normal range, into HDR headroom),
 //! K shadow style (quiet, cool shadow bands), L glow masks, M materials (normal maps and
-//! highlights), O transparent pass (liquids, blended glass, underwater tint), X texture set (original / enhanced / remake, for imported levels; reloads).
+//! highlights), V props (billboard sprites), O transparent pass (liquids, blended glass, underwater tint), X texture set (original / enhanced / remake, for imported levels; reloads).
 //! F12 writes a capture set (final frame plus albedo, emissive, normal, depth and cell-id
 //! images and meta.json) to `captures/shot_<unix time>/`.
 //!
@@ -393,6 +393,7 @@ impl App {
                     | KeyCode::KeyJ
                     | KeyCode::KeyU
                     | KeyCode::KeyY
+                    | KeyCode::KeyV
                     | KeyCode::KeyL => {
                         if let Some(g) = &mut self.gfx {
                             let l = &mut g.renderer.look;
@@ -408,6 +409,7 @@ impl App {
                                 KeyCode::KeyJ => l.lights = l.lights.next(),
                                 KeyCode::KeyU => l.shadows = !l.shadows,
                                 KeyCode::KeyY => l.ao = !l.ao,
+                                KeyCode::KeyV => l.props = !l.props,
                                 _ => l.textures = !l.textures,
                             }
                             self.opts.look = Look { time: self.opts.look.time, ..*l };
