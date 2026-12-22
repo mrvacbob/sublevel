@@ -31,8 +31,12 @@ const DEFAULT_HEIGHT: f32 = 0.5;
 const MAX_PULL: f32 = 0.25;
 /// Furthest a sprite is moved to keep it out of the floor or ceiling, world units.
 const MAX_FIT: f32 = 0.5;
-/// Flag bit: the prop is the body of a light fixture.
+/// A sprite with both sides longer than this (world units) is backdrop scenery, such as a planet
+/// or a ship hung in the sky: no haze or distance dimming, and its cell's walls never slice it.
+const BACKDROP_SIDE: f32 = 2.1;
+/// Flag bits, matching `scene.wgsl`: the prop is the body of a light fixture; it is a backdrop.
 const SELF_LIT: u32 = 1;
+const BACKDROP: u32 = 2;
 
 /// One decoded sprite with its self-lit mask (one byte per texel).
 #[derive(Debug, Clone)]
@@ -276,7 +280,7 @@ impl Props {
                 height: if hanging { prop.pos[2].saturating_sub(room) } else { prop.pos[2] },
                 hanging,
                 light: surface_light.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT),
-                flags: 0,
+                flags: if (extent[1] - extent[0]).min(extent[3] - extent[2]) > BACKDROP_SIDE { BACKDROP } else { 0 },
                 y: 0.0,
             });
         }
@@ -290,8 +294,8 @@ impl Props {
                 let h = f.pos[2] as f32 - prop.pos[2] as f32;
                 let slack = f.radius.max(0.25);
                 prop.cell == f.cell
-                    && (prop.pos[0] - f.pos[0]).abs() <= 8
-                    && (prop.pos[1] - f.pos[1]).abs() <= 8
+                    && prop.pos[0].abs_diff(f.pos[0]) <= 8
+                    && prop.pos[1].abs_diff(f.pos[1]) <= 8
                     && (p.extent[2] - slack..=p.extent[3] + slack).contains(&(h / UNITS as f32))
                     && p.flags & SELF_LIT == 0
             });
@@ -380,6 +384,10 @@ impl Props {
 
     /// Build this frame's quads. A prop is drawn when its own cell is among `draw_cells` (the
     /// frame's draws, in order), through the window of every drawn cell its footprint reaches.
+    ///
+    /// The pull toward the camera is only for its own cell's window, which shows nothing nearer
+    /// than that cell. A neighbour's window also covers the neighbour's own walls, and a pulled
+    /// prop just behind one of those would show through it.
     pub(crate) fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -394,16 +402,17 @@ impl Props {
         for &c in draw_cells {
             visible[c as usize] = true;
         }
-        let mut first = vec![None::<u32>; self.placed.len()];
+        let mut first = vec![[None::<u32>; 2]; self.placed.len()];
         for (draw, &c) in draw_cells.iter().enumerate() {
             for &i in &self.by_cell[c as usize] {
                 let p = &self.placed[i as usize];
                 if !visible[p.cell as usize] {
                     continue;
                 }
-                let v = *first[i as usize].get_or_insert_with(|| {
+                let own = c == p.cell;
+                let v = *first[i as usize][own as usize].get_or_insert_with(|| {
                     let v = self.verts.len() as u32;
-                    push_quad(&mut self.verts, p, cam_pos, right);
+                    push_quad(&mut self.verts, p, cam_pos, right, own);
                     v
                 });
                 out.push((p.sprite, draw, v));
@@ -420,12 +429,13 @@ impl Props {
     }
 }
 
-fn push_quad(out: &mut Vec<PropVertex>, p: &Placed, cam: Vec3, right: Vec3) {
+fn push_quad(out: &mut Vec<PropVertex>, p: &Placed, cam: Vec3, right: Vec3, pulled: bool) {
     let [l, r, b, t] = p.extent;
     let origin = Vec3::new(p.xz[0], p.y, p.xz[1]);
     let to = Vec3::new(origin.x - cam.x, 0.0, origin.z - cam.z);
-    let pull = l.abs().max(r.abs()).min(MAX_PULL);
-    let k = 1.0 - pull / to.length().max(pull * 3.0);
+    let reach = l.abs().max(r.abs());
+    let pull = if p.flags & BACKDROP != 0 { reach } else { reach.min(MAX_PULL) };
+    let k = if pulled { 1.0 - pull / to.length().max(pull * 3.0) } else { 1.0 };
     let corner = |x: f32, y: f32, uv: [f32; 2]| {
         let world = origin + right * x + Vec3::Y * y;
         PropVertex {

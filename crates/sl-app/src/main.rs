@@ -7,13 +7,13 @@
 //!                                     [--shadow-style on|off] [--glow on|off] [--time s]
 //!                                     [--materials on|off] [--texset file|orig|enh|remake]
 //!                                     [--transparent on|off] [--lights authored|inferred]
-//!                                     [--shadows on|off] [--ao on|off] [--accumulate N] [--sdr]
-//!                                     [--frames N]
+//!                                     [--shadows on|off] [--ao on|off] [--props on|off]
+//!                                     [--accumulate N] [--sdr] [--frames N]
 //!                                     [--capture-set dir]
 //!
 //! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures, H bright
 //! bands, K shadow style, L glow masks, M materials, O transparent pass, X texture set, J light
-//! model, U shadow rays, Y ambient occlusion); P prints
+//! model, U shadow rays, Y ambient occlusion, V props); P prints
 //! the full argument list for the current view. `--time` sets the light-animation clock for
 //! screenshots. `--sdr` forces SDR output in the window (HDR is used when the surface offers
 //! extended-range output). `--frames N` closes the window after N frames.

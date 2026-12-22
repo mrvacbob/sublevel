@@ -1003,6 +1003,8 @@ fn fs_liquid(i: VsOut) -> @location(0) vec4<f32> {
 // so that turning or walking round a prop never moves it across a light band.
 const PROP_SHADE: f32 = 0.92;
 const PROP_SELF_LIT: u32 = 1u;
+// Planets and the like: part of the sky, so no haze or distance dimming.
+const PROP_BACKDROP: u32 = 2u;
 
 struct PropOut {
     @builtin(position) clip: vec4<f32>,
@@ -1110,10 +1112,11 @@ fn shade_prop(i: PropOut, inferred: bool) -> vec4<f32> {
     }
     var c = albedo * light_rgb;
     // The same distance recede and haze as the architecture.
-    let far = g.look1.y * smoothstep(g.look4.y, g.look1.x, dist);
+    let recede = select(1.0, 0.0, (i.flags & PROP_BACKDROP) != 0u);
+    let far = recede * g.look1.y * smoothstep(g.look4.y, g.look1.x, dist);
     c = mix(c, vec3<f32>(luma(c)), g.look4.x * far);
     c *= mix(1.0, g.look4.z, far);
-    let fog = 1.0 - exp(-g.haze.a * dist);
+    let fog = recede * (1.0 - exp(-g.haze.a * dist));
     c = mix(c, g.haze.rgb, fog);
     c += albedo * (g.look3.w * emit * (1.0 - 0.5 * fog));
     return vec4<f32>(c, 1.0);
