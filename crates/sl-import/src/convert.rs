@@ -295,17 +295,7 @@ impl Ctx<'_> {
     /// Last resort for portal pieces still on `tex_none`: the cell's most common wall material.
     fn fill_untextured(&mut self, edges: &mut [Edge]) {
         let Some(&none) = self.mats.by_key.get("tex_none") else { return };
-        let mut counts: HashMap<(u32, Option<u32>), usize> = HashMap::new();
-        for e in edges.iter() {
-            for sf in [&e.wall, &e.upper, &e.lower].into_iter().flatten() {
-                if sf.material != none {
-                    *counts.entry((sf.material, sf.light)).or_insert(0) += 1;
-                }
-            }
-        }
-        let Some((&(material, light), _)) = counts.iter().max_by_key(|(k, c)| (**c, std::cmp::Reverse(**k))) else { return };
-        // The mode goes with the material: a sky panorama must not end up stretched over a wall.
-        let mode = edges.iter().flat_map(|e| [&e.wall, &e.upper, &e.lower]).flatten().find(|sf| sf.material == material).map_or(SurfaceMode::Normal, |sf| sf.mode);
+        let Some((material, light, mode)) = commonest(&*edges, none) else { return };
         for e in edges.iter_mut().filter(|e| e.neighbor.is_some()) {
             for sf in [&mut e.upper, &mut e.lower].into_iter().flatten() {
                 if sf.material == none {
@@ -321,6 +311,20 @@ impl Ctx<'_> {
     fn none_surface(&mut self) -> Surface {
         self.surface(UNONE, [0, 0], NONE, 0, Place::Wall { cutout: false })
     }
+}
+
+/// The most common wall material (other than `none`) and light on `edges`, with the mode those
+/// surfaces mostly have: a sky panorama must not end up stretched over a wall as a plain texture.
+fn commonest<'a>(edges: impl IntoIterator<Item = &'a Edge>, none: u32) -> Option<(u32, Option<u32>, SurfaceMode)> {
+    const MODES: [SurfaceMode; 3] = [SurfaceMode::Normal, SurfaceMode::Sky, SurfaceMode::Animated];
+    let mut counts: HashMap<(u32, Option<u32>), [usize; 3]> = HashMap::new();
+    for sf in edges.into_iter().flat_map(|e| [&e.wall, &e.upper, &e.lower]).flatten().filter(|sf| sf.material != none) {
+        let m = MODES.iter().position(|&m| m == sf.mode).unwrap_or(0);
+        counts.entry((sf.material, sf.light)).or_default()[m] += 1;
+    }
+    let ((material, light), by_mode) = counts.into_iter().max_by_key(|&(k, c)| (c.iter().sum::<usize>(), std::cmp::Reverse(k)))?;
+    let m = (0..3).max_by_key(|&m| (by_mode[m], std::cmp::Reverse(m)))?;
+    Some((material, light, MODES[m]))
 }
 
 fn area2(pts: &[[i64; 2]]) -> i64 {
@@ -679,19 +683,6 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
 
     // Cells whose every edge is a portal have nothing to copy from; use their neighbours.
     if let Some(&none) = cx.mats.by_key.get("tex_none") {
-        let pick = |cells: &[Cell], ci: usize| -> Option<(u32, Option<u32>)> {
-            let mut counts: HashMap<(u32, Option<u32>), usize> = HashMap::new();
-            for nb in cells[ci].edges.iter().filter_map(|e| e.neighbor) {
-                for e in &cells[nb as usize].edges {
-                    for sf in [&e.wall, &e.upper, &e.lower].into_iter().flatten() {
-                        if sf.material != none {
-                            *counts.entry((sf.material, sf.light)).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
-            counts.into_iter().max_by_key(|&(k, c)| (c, std::cmp::Reverse(k))).map(|(k, _)| k)
-        };
         for ci in 0..cells.len() {
             let has_none = cells[ci].edges.iter().any(|e| {
                 e.neighbor.is_some() && [&e.upper, &e.lower].into_iter().flatten().any(|sf| sf.material == none)
@@ -699,12 +690,14 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
             if !has_none {
                 continue;
             }
-            let Some((material, light)) = pick(&cells, ci) else { continue };
+            let around = cells[ci].edges.iter().filter_map(|e| e.neighbor).flat_map(|nb| &cells[nb as usize].edges);
+            let Some((material, light, mode)) = commonest(around, none) else { continue };
             for e in cells[ci].edges.iter_mut().filter(|e| e.neighbor.is_some()) {
                 for sf in [&mut e.upper, &mut e.lower].into_iter().flatten() {
                     if sf.material == none {
                         sf.material = material;
                         sf.light = light;
+                        sf.mode = mode;
                         cx.rep.bump("piece_filled_from_neighbours");
                     }
                 }

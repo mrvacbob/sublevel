@@ -129,6 +129,11 @@ impl Region {
         let (w, h) = ((x1 - x0 + 1) as usize, (y1 - y0 + 1) as usize);
         // Holes: whatever a flood from outside (one texel of margin) can't reach.
         let (gw, gh) = (w + 2, h + 2);
+        // A thin blob can wind around the wrapped texture many times; unrolled, its box is then
+        // far larger than the texture. No lamp or screen does that: report a hopeless shape.
+        if gw * gh > 64 * (self.at.len() + 1024) {
+            return Shape { x0, y0, w, h, filled: self.at.len(), hull: (w * h) as f32, elong: 1.0, angle: 0.0 };
+        }
         let mut grid = vec![false; gw * gh];
         for &(_, x, y) in &self.at {
             grid[((y - y0) as usize + 1) * gw + (x - x0) as usize + 1] = true;
@@ -277,12 +282,12 @@ fn striped(w: usize, h: usize, px: &[Texel], glass: &Region, s: &Shape) -> bool 
     for a in &glass.at {
         seen[a.0] = !(px[a.0].sat > 0.55 && px[a.0].v > 0.35);
     }
+    let ink: Vec<bool> = seen.iter().map(|&v| !v).collect();
     let (mut slanted, mut slanted_n, mut all) = (0usize, 0, 0usize);
     for &(i, _, _) in &glass.at {
         if seen[i] {
             continue;
         }
-        let ink: Vec<bool> = seen.iter().map(|&v| !v).collect();
         let r = Region::grow(w, h, i, &mut seen, |_, j| ink[j]);
         let t = r.shape();
         all += r.at.len();
@@ -344,6 +349,8 @@ fn lamps(w: usize, h: usize, px: &[Texel], mask: &mut [u8]) {
     let white_halo = |t: &Texel| t.opaque && t.luma > 0.74 && t.sat < 0.2;
     let vivid = |t: &Texel| t.opaque && t.sat > 0.75 && t.v > 0.65;
     let vivid_halo = |t: &Texel| t.opaque && t.sat > 0.6 && t.v > 0.5;
+    // Texels visited by `stands_out`, tagged with the call's number (cleared by counting on).
+    let stamps = std::cell::RefCell::new((vec![0u32; n], 0u32));
     for class in 0..2 {
         let strong: Vec<bool> = px.iter().map(|t| if class == 0 { white(t) } else { vivid(t) }).collect();
         let weak: Vec<bool> = px.iter().map(|t| if class == 0 { white(t) || white_halo(t) } else { vivid_halo(t) }).collect();
@@ -354,17 +361,18 @@ fn lamps(w: usize, h: usize, px: &[Texel], mask: &mut [u8]) {
         };
         // How much brighter a region is than the texels within three of it.
         let stands_out = |r: &Region| {
-            let mut near = vec![0u8; n];
+            let (near, call) = &mut *stamps.borrow_mut();
+            *call += 1;
             for a in &r.at {
-                near[a.0] = 1;
+                near[a.0] = *call;
             }
             let (mut ring, mut rn) = (0.0f32, 0usize);
             for a in &r.at {
                 let (x, y) = (a.0 % w + 3 * w, a.0 / w + 3 * h);
                 for k in 0..49 {
                     let j = ((y + k / 7 - 3) % h) * w + (x + k % 7 - 3) % w;
-                    if near[j] == 0 {
-                        near[j] = 2;
+                    if near[j] != *call {
+                        near[j] = *call;
                         ring += px[j].v;
                         rn += 1;
                     }
