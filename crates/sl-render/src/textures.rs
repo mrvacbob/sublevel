@@ -7,6 +7,8 @@ use std::path::Path;
 
 use sl_map::Level;
 
+use crate::props::PropSprites;
+
 /// Largest layer edge. Bigger textures are box-filtered down to this.
 pub const MAX_LAYER_SIZE: u32 = 1024;
 const MIN_LAYER_SIZE: u32 = 16;
@@ -31,6 +33,8 @@ pub struct LevelTextures {
     pub normal: Vec<Option<Image>>,
     /// Indexed by material id; `None` means flat colour.
     pub material_layer: Vec<Option<u32>>,
+    /// Sprites of `Level::props`.
+    pub props: PropSprites,
     /// Paths that were named but could not be read or decoded, with the reason.
     pub missing: Vec<(String, String)>,
 }
@@ -92,6 +96,7 @@ impl LevelTextures {
             });
             out.material_layer[m] = layer;
         }
+        out.props = PropSprites::load(level, base_dir, &mut out.missing);
         out
     }
 

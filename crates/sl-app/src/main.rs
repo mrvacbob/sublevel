@@ -77,7 +77,7 @@ pub fn look_args(look: &Look) -> String {
     let onoff = |b: bool| if b { "on" } else { "off" };
     let bands = if look.bands == 0 { "off".to_string() } else { look.bands.to_string() };
     format!(
-        "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --shadow-style {} --glow {} --materials {} --transparent {} --lights {} --shadows {} --ao {} --time {:.2}",
+        "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --shadow-style {} --glow {} --materials {} --transparent {} --lights {} --shadows {} --ao {} --props {} --time {:.2}",
         look.bloom.name(),
         onoff(look.recede),
         onoff(look.textures),
@@ -89,6 +89,7 @@ pub fn look_args(look: &Look) -> String {
         look.lights.name(),
         onoff(look.shadows),
         onoff(look.ao),
+        onoff(look.props),
         look.time
     )
 }
@@ -236,7 +237,7 @@ fn usage() -> ! {
          \x20             [--bright-bands on|off] [--shadow-style on|off] [--glow on|off] [--materials on|off]\n\
          \x20             [--transparent on|off] [--texset file|orig|enh|remake] [--time s] [--sdr] [--frames N]\n\
          \x20             [--lights authored|inferred] [--shadows on|off] [--ao on|off] [--accumulate N]\n\
-         \x20             [--capture-set dir]"
+         \x20             [--props on|off] [--capture-set dir]"
     );
     std::process::exit(2)
 }
@@ -306,6 +307,7 @@ fn parse_args() -> Args {
             "--lights" => a.look.lights = it.next().as_deref().and_then(LightMode::parse).unwrap_or_else(|| usage()),
             "--shadows" => a.look.shadows = onoff(it.next()),
             "--ao" => a.look.ao = onoff(it.next()),
+            "--props" => a.look.props = onoff(it.next()),
             "--texset" => a.texset = it.next().as_deref().and_then(TexSet::parse).unwrap_or_else(|| usage()),
             "--capture-set" => a.capture_set = Some(it.next().unwrap_or_else(|| usage())),
             "--accumulate" => a.accumulate = num(it.next()),
