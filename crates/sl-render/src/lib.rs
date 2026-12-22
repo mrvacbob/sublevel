@@ -601,6 +601,8 @@ pub struct Renderer {
     /// Fills pixels no cell covered with the level's sky (when it has a textured one).
     backdrop_pipeline: wgpu::RenderPipeline,
     sky_layer: Option<u32>,
+    /// Texture layers from here on are in the sky array.
+    first_sky: u32,
     tonemap_pipeline: wgpu::RenderPipeline,
     tonemap_bgl: wgpu::BindGroupLayout,
     globals_buf: wgpu::Buffer,
@@ -685,20 +687,16 @@ fn fullscreen_pipeline(
     })
 }
 
-/// Upload `textures` as one 2D array with full mip chains. Returns the texture, the layer each
-/// material uses (layers past the device limit fall back to flat colour), and (layers, size).
-fn upload_textures(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    textures: &LevelTextures,
-) -> (wgpu::Texture, Vec<Option<u32>>, (u32, u32)) {
+/// Upload `images` (the walls or the skies of a level) as one 2D array with full mip chains.
+/// Returns the texture and (layers, size); images past the device's layer limit are left out.
+fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, images: &[textures::Image]) -> (wgpu::Texture, (u32, u32)) {
     let limits = device.limits();
     let max_layers = limits.max_texture_array_layers.min(mesh::NO_LAYER);
-    let layers = (textures.images.len() as u32).min(max_layers);
-    let size = if layers == 0 { 1 } else { textures.layer_size(limits.max_texture_dimension_2d) };
+    let layers = (images.len() as u32).min(max_layers);
+    let size = if layers == 0 { 1 } else { LevelTextures::layer_size(images, limits.max_texture_dimension_2d) };
     let mips = 32 - size.leading_zeros();
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("material textures"),
+        label: Some(label),
         size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: layers.max(1) },
         mip_level_count: mips,
         sample_count: 1,
@@ -727,11 +725,10 @@ fn upload_textures(
     if layers == 0 {
         upload(0, &[vec![255, 255, 255, 255]]);
     }
-    for (l, img) in textures.images.iter().take(layers as usize).enumerate() {
+    for (l, img) in images.iter().take(layers as usize).enumerate() {
         upload(l as u32, &textures::mip_chain(img, size));
     }
-    let material_layer = textures.material_layer.iter().map(|l| l.filter(|&l| l < layers)).collect();
-    (tex, material_layer, (layers, size))
+    (tex, (layers, size))
 }
 
 /// Texture layer of the first textured sky surface in the level, for the backdrop.
@@ -903,7 +900,16 @@ impl Renderer {
         textures: &LevelTextures,
         output_format: wgpu::TextureFormat,
     ) -> Renderer {
-        let (tex, material_layer, texture_layers) = upload_textures(device, queue, textures);
+        let (wall_images, sky_images) = textures.images.split_at(textures.walls());
+        let (tex, texture_layers) = upload_textures(device, queue, "material textures", wall_images);
+        let (sky_tex, sky_layers) = upload_textures(device, queue, "sky textures", sky_images);
+        // Layers count through the walls, then the skies; past a device limit it is flat colour.
+        let first_sky = wall_images.len() as u32;
+        let material_layer: Vec<Option<u32>> = textures
+            .material_layer
+            .iter()
+            .map(|l| l.filter(|&l| l < mesh::NO_LAYER && if l < first_sky { l < texture_layers.0 } else { l - first_sky < sky_layers.0 }))
+            .collect();
         let glow_tex = upload_glow(device, queue, textures, texture_layers);
         let normal_tex = upload_normals(device, queue, textures, texture_layers);
         let translucent_layer: Vec<bool> = textures.images.iter().map(|i| i.has_partial_alpha()).collect();
@@ -936,6 +942,7 @@ impl Renderer {
                 sampler_entry(3),
                 texture_entry(4, true, wgpu::TextureViewDimension::D2Array),
                 texture_entry(5, true, wgpu::TextureViewDimension::D2Array),
+                texture_entry(6, true, wgpu::TextureViewDimension::D2Array),
             ],
         });
         let tonemap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -983,6 +990,10 @@ impl Renderer {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
+        let sky_view = sky_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         let glow_view = glow_tex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
@@ -1001,6 +1012,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&material_sampler) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&glow_view) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&normal_view) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&sky_view) },
             ],
         });
         let tonemap_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1049,13 +1061,18 @@ impl Renderer {
         let (light_bgl, light_bufs, light_info) = Self::light_setup(device, level, textures, ray_scene.as_ref(), &shadow_masks);
         let gi_dummy = rq.then(|| GiDummy::new(device));
         let light_bg = Self::light_bind_group(device, &light_bgl, &light_bufs, ray_scene.as_ref(), None, gi_dummy.as_ref());
+        let gi_tex = gi::GiTex::new(level, textures, &material_layer);
+        let gi_sky = match gi_tex.sky_layer {
+            Some(l) if l >= first_sky => (sky_view.clone(), l - first_sky),
+            l => (tex_view.clone(), l.unwrap_or(0)),
+        };
         let gi_source = rq.then(|| GiSource {
             level: level.clone(),
-            tex: gi::GiTex::new(level, textures, &material_layer),
+            tex: gi_tex,
             fixtures: gi::level_fixtures(level),
             shadow_layers: shadow_layers.clone(),
             shadow_masks: shadow_masks.clone(),
-            ext: gi_gpu::GiExternal { lights_buf: lights_buf.clone(), light_count: level.lights.len().min(MAX_LIGHTS), sky_view: tex_view.clone(), sky_sampler: sky_sampler.clone() },
+            ext: gi_gpu::GiExternal { lights_buf: lights_buf.clone(), light_count: level.lights.len().min(MAX_LIGHTS), sky_view: gi_sky.0, sky_view_layer: gi_sky.1, sky_sampler: sky_sampler.clone() },
             heights: level.cells.iter().map(|c| (c.floor_h, c.ceil_h)).collect(),
         });
         let trans_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1279,6 +1296,7 @@ impl Renderer {
             glass_gi_pipeline,
             backdrop_pipeline,
             sky_layer,
+            first_sky,
             tonemap_pipeline,
             tonemap_bgl,
             globals_buf,
@@ -1830,7 +1848,7 @@ impl Renderer {
             look4: [look.desat_amount, look.desat_start, look.dim_floor, on(inferred && look.shadows && self.light_info.ray_query)],
             look5: [on(look.materials && look.textures), self.debug_output as u32 as f32, on(transparent), on(inferred)],
             look6: underwater.map_or([0.0; 4], |m| [m.color[0], m.color[1], m.color[2], 0.0]),
-            look7: underwater.map_or([0.0, -1.0, 0.0, 0.0], |m| [m.height, m.kind as f32, 1.0, 0.0]),
+            look7: underwater.map_or([0.0, -1.0, 0.0, self.first_sky as f32], |m| [m.height, m.kind as f32, 1.0, self.first_sky as f32]),
             bright_tint: [look.bright_tint[0], look.bright_tint[1], look.bright_tint[2], self.sky_layer.map_or(-1.0, |l| l as f32)],
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));

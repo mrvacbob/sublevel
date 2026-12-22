@@ -41,6 +41,7 @@ struct Globals {
     // Underwater: rgb colour of the liquid the camera is in.
     look6: vec4<f32>,
     // Underwater: x surface height (world units), y liquid kind (-1: not submerged), z on (0/1).
+    // w: first texture layer that lives in `sky_tex`.
     look7: vec4<f32>,
 };
 
@@ -52,6 +53,8 @@ const MAX_LIGHTS: u32 = 1024u;
 @group(0) @binding(3) var samp: sampler;
 @group(0) @binding(4) var glow_tex: texture_2d_array<f32>;
 @group(0) @binding(5) var normal_tex: texture_2d_array<f32>;
+// Panoramas only sky surfaces use, in an array of their own size: layer g.look7.w + n is layer n here.
+@group(0) @binding(6) var sky_tex: texture_2d_array<f32>;
 
 // Convex screen-space clip region of the cell being drawn (its portal window), as half-planes
 // in framebuffer pixels: a fragment is kept when dot(p.xy, frag.xy) + p.z >= 0 for every plane.
@@ -300,6 +303,23 @@ fn sky_coords(dir: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(az, sky_v, fract(az + 0.5) - 0.5);
 }
 
+// Sample texture layer `layer`, from the sky array if it is one of those.
+fn sky_grad(uv: vec2<f32>, layer: i32, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    let first = i32(g.look7.w);
+    if layer >= first {
+        return textureSampleGrad(sky_tex, samp, uv, layer - first, dx, dy);
+    }
+    return textureSampleGrad(tex, samp, uv, layer, dx, dy);
+}
+
+fn sky_level(uv: vec2<f32>, layer: i32, lod: f32) -> vec4<f32> {
+    let first = i32(g.look7.w);
+    if layer >= first {
+        return textureSampleLevel(sky_tex, samp, uv, layer - first, lod);
+    }
+    return textureSampleLevel(tex, samp, uv, layer, lod);
+}
+
 // Beyond the image's top / bottom rows the clamped edge row would smear into streaks toward the
 // zenith / nadir: fade to that row's average colour instead.
 fn sky_tone(c: vec3<f32>, dir: vec3<f32>, li: i32) -> vec3<f32> {
@@ -309,7 +329,7 @@ fn sky_tone(c: vec3<f32>, dir: vec3<f32>, li: i32) -> vec3<f32> {
     let v = select(0.996, 0.004, dir.y > 0.0);
     var avg = vec3<f32>(0.0);
     for (var k = 0; k < 8; k++) {
-        avg += textureSampleLevel(tex, samp, vec2<f32>((f32(k) + 0.5) / 8.0, v), li, 2.0).rgb;
+        avg += sky_level(vec2<f32>((f32(k) + 0.5) / 8.0, v), li, 2.0).rgb;
     }
     return mix(c, avg / 8.0, smoothstep(0.55, 0.92, abs(dir.y)));
 }
@@ -341,7 +361,7 @@ fn fs_backdrop(i: BackOut) -> @location(0) vec4<f32> {
     let dsv = vec2<f32>(dpdx(sc.y), dpdy(sc.y));
     let dz = select(daz, daz2, abs(daz2.x) + abs(daz2.y) < abs(daz.x) + abs(daz.y));
     let li = i32(max(g.bright_tint.w, 0.0));
-    let c = textureSampleGrad(tex, samp, vec2<f32>(sc.x, clamp(sc.y, 0.002, 0.998)), li, vec2<f32>(dz.x, dsv.x), vec2<f32>(dz.y, dsv.y)).rgb;
+    let c = sky_grad(vec2<f32>(sc.x, clamp(sc.y, 0.002, 0.998)), li, vec2<f32>(dz.x, dsv.x), vec2<f32>(dz.y, dsv.y)).rgb;
     return vec4<f32>(sky_tone(c, dir, li), 1.0);
 }
 
@@ -574,12 +594,18 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
     }
 
     // Albedo.
-    let size = vec2<f32>(textureDimensions(tex, 0));
     let layer = i.info & NO_LAYER;
+    let in_sky_tex = is_sky && layer != NO_LAYER && layer >= u32(g.look7.w);
+    let size = vec2<f32>(select(textureDimensions(tex, 0), textureDimensions(sky_tex, 0), in_sky_tex));
     let has_tex = layer != NO_LAYER && g.look1.z > 0.5;
-    let li = i32(min(layer, textureNumLayers(tex) - 1u));
+    let li = select(i32(min(layer, textureNumLayers(tex) - 1u)), i32(layer), in_sky_tex);
     let fuv = sharp_uv(suv, size, duv_dx, duv_dy);
-    let texel = textureSampleGrad(tex, samp, fuv, li, duv_dx, duv_dy);
+    var texel: vec4<f32>;
+    if in_sky_tex {
+        texel = sky_grad(fuv, li, duv_dx, duv_dy);
+    } else {
+        texel = textureSampleGrad(tex, samp, fuv, li, duv_dx, duv_dy);
+    }
     let gi = i32(min(layer, textureNumLayers(glow_tex) - 1u));
     let glow_m = textureSampleGrad(glow_tex, samp, fuv, gi, duv_dx, duv_dy).r;
     // Base mip level, for the shadow-style samples below (taken in non-uniform control flow, so

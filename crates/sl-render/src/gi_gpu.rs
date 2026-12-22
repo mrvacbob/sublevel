@@ -96,7 +96,9 @@ pub struct GiCalibration {
 pub struct GiExternal {
     pub lights_buf: wgpu::Buffer,
     pub light_count: usize,
+    /// The texture array holding the sky panorama, and its layer there.
     pub sky_view: wgpu::TextureView,
+    pub sky_view_layer: u32,
     pub sky_sampler: wgpu::Sampler,
 }
 
@@ -209,7 +211,7 @@ impl GiGpu {
                 scene.sky_color[0],
                 scene.sky_color[1],
                 scene.sky_color[2],
-                if !scene.any_sky { -2.0 } else { scene.sky_layer.map_or(-1.0, |l| l as f32) },
+                if !scene.any_sky { -2.0 } else { scene.sky_layer.map_or(-1.0, |_| ext.sky_view_layer as f32) },
             ],
             misc: [scene.sky_gain, ext.light_count as f32, width as f32, height as f32],
             offs: [vert_base, prim_base, chart_base, total],

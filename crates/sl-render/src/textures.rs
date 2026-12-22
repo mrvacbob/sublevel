@@ -1,11 +1,12 @@
 //! Loading `Material.texture` PNGs (see the texture contract in AGENTS.md) into CPU-side layers
 //! of one texture array: every layer has the same power-of-two size and a full mip chain,
-//! generated here in linear light. No GPU types, so it can be tested.
+//! generated here in linear light. Sky panoramas get an array of their own, so a large sky does
+//! not blow up every wall texture to its size. No GPU types, so it can be tested.
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use sl_map::Level;
+use sl_map::{Level, SurfaceMode};
 
 use crate::props::PropSprites;
 
@@ -14,7 +15,7 @@ pub const MAX_LAYER_SIZE: u32 = 1024;
 const MIN_LAYER_SIZE: u32 = 16;
 
 /// A decoded texture, 8-bit sRGB RGBA, row-major.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Image {
     pub width: u32,
     pub height: u32,
@@ -25,6 +26,8 @@ pub struct Image {
 #[derive(Debug, Clone, Default)]
 pub struct LevelTextures {
     pub images: Vec<Image>,
+    /// The last `skies` of `images` are used by sky surfaces only (their own texture array).
+    pub skies: u32,
     /// Glow mask per image (same index as `images`), from the first material naming that
     /// texture with a `glow` path. Single channel: max(r, g, b) times alpha.
     pub glow: Vec<Option<Image>>,
@@ -96,14 +99,57 @@ impl LevelTextures {
             });
             out.material_layer[m] = layer;
         }
+        out.move_skies_last(level);
         out.props = PropSprites::load(level, base_dir, &mut out.missing);
         out
     }
 
-    /// Edge length every layer is resampled to: the largest texture rounded up to a power of
-    /// two, clamped to `[16, min(MAX_LAYER_SIZE, max_dim)]`.
-    pub fn layer_size(&self, max_dim: u32) -> u32 {
-        let biggest = self.images.iter().map(|i| i.width.max(i.height)).max().unwrap_or(1);
+    /// Reorder `images` so those only sky surfaces use come last, and count them in `skies`.
+    fn move_skies_last(&mut self, level: &Level) {
+        // Per image: used as sky, used as anything else.
+        let mut used = vec![(false, false); self.images.len()];
+        let mut mark = |m: u32, sky: bool| {
+            if let Some(u) = self.material_layer.get(m as usize).copied().flatten().and_then(|l| used.get_mut(l as usize)) {
+                if sky { u.0 = true } else { u.1 = true }
+            }
+        };
+        for c in &level.cells {
+            let edges = c.edges.iter().flat_map(|e| [&e.wall, &e.upper, &e.lower]).flatten();
+            for s in edges.chain([&c.floor, &c.ceiling]) {
+                mark(s.material, s.mode == SurfaceMode::Sky);
+            }
+        }
+        for m in level.media.iter().filter_map(|m| m.material) {
+            mark(m, false);
+        }
+        let is_sky = |i: usize| used[i] == (true, false);
+        let mut order: Vec<usize> = (0..self.images.len()).collect();
+        order.sort_by_key(|&i| is_sky(i)); // stable
+        let mut place = vec![0u32; order.len()];
+        for (new, &old) in order.iter().enumerate() {
+            place[old] = new as u32;
+        }
+        self.skies = (0..order.len()).filter(|&i| is_sky(i)).count() as u32;
+        fn permute<T: Default>(v: &mut Vec<T>, order: &[usize]) {
+            *v = order.iter().map(|&i| std::mem::take(&mut v[i])).collect();
+        }
+        permute(&mut self.images, &order);
+        permute(&mut self.glow, &order);
+        permute(&mut self.normal, &order);
+        for l in self.material_layer.iter_mut().flatten() {
+            *l = place[*l as usize];
+        }
+    }
+
+    /// Number of images that are not sky-only: the index of the first sky.
+    pub fn walls(&self) -> usize {
+        self.images.len().saturating_sub(self.skies as usize)
+    }
+
+    /// Edge length the layers for `images` (walls or skies) are resampled to: the largest one
+    /// rounded up to a power of two, clamped to `[16, min(MAX_LAYER_SIZE, max_dim)]`.
+    pub fn layer_size(images: &[Image], max_dim: u32) -> u32 {
+        let biggest = images.iter().map(|i| i.width.max(i.height)).max().unwrap_or(1);
         biggest.next_power_of_two().clamp(MIN_LAYER_SIZE, MAX_LAYER_SIZE.min(max_dim).max(MIN_LAYER_SIZE))
     }
 }
@@ -157,7 +203,9 @@ fn linear_to_srgb(c: f32) -> u8 {
 
 /// Mip chain for `img` resampled to `size`x`size`: level 0 first, down to 1x1, each as 8-bit
 /// sRGB RGBA. Upscaling is nearest (keeps pixel art crisp; the shader's filter does the
-/// antialiasing); downscaling and mips are alpha-weighted box filters in linear light.
+/// antialiasing); downscaling and mips are alpha-weighted box filters in linear light. Where every
+/// texel averaged is fully transparent the plain average of their colours is kept, so a filter
+/// straddling a cutout's edge mixes in the colour bled there by the importer, not black.
 pub fn mip_chain(img: &Image, size: u32) -> Vec<Vec<u8>> {
     let lut: Vec<f32> = (0..=255u8).map(srgb_to_linear).collect();
     let texel = |x: u32, y: u32| -> [f32; 4] {
@@ -165,33 +213,32 @@ pub fn mip_chain(img: &Image, size: u32) -> Vec<Vec<u8>> {
         let p = &img.rgba[i..i + 4];
         [lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize], p[3] as f32 / 255.0]
     };
-    // Level 0 in linear premultiplied form.
+    // Alpha-weighted mean of straight-alpha linear colours.
+    let mean = |px: &mut dyn Iterator<Item = [f32; 4]>| -> [f32; 4] {
+        let (mut pre, mut plain, mut n) = ([0.0f32; 3], [0.0f32; 3], 0.0f32);
+        let mut a = 0.0f32;
+        for p in px {
+            for k in 0..3 {
+                pre[k] += p[k] * p[3];
+                plain[k] += p[k];
+            }
+            a += p[3];
+            n += 1.0;
+        }
+        let c = |k: usize| if a > 1e-5 { pre[k] / a } else { plain[k] / n };
+        [c(0), c(1), c(2), a / n]
+    };
     let mut cur: Vec<[f32; 4]> = Vec::with_capacity((size * size) as usize);
     for y in 0..size {
         for x in 0..size {
             let (x0, x1) = span(x, size, img.width);
             let (y0, y1) = span(y, size, img.height);
-            let mut acc = [0.0f32; 4];
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    let t = texel(sx, sy);
-                    acc[0] += t[0] * t[3];
-                    acc[1] += t[1] * t[3];
-                    acc[2] += t[2] * t[3];
-                    acc[3] += t[3];
-                }
-            }
-            let k = 1.0 / ((x1 - x0) * (y1 - y0)) as f32;
-            cur.push(acc.map(|v| v * k));
+            cur.push(mean(&mut (y0..y1).flat_map(|sy| (x0..x1).map(move |sx| (sx, sy))).map(|(sx, sy)| texel(sx, sy))));
         }
     }
     let encode = |px: &[[f32; 4]]| -> Vec<u8> {
         px.iter()
-            .flat_map(|p| {
-                let a = p[3];
-                let un = |v: f32| if a > 1e-5 { v / a } else { 0.0 };
-                [linear_to_srgb(un(p[0])), linear_to_srgb(un(p[1])), linear_to_srgb(un(p[2])), (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8]
-            })
+            .flat_map(|p| [linear_to_srgb(p[0]), linear_to_srgb(p[1]), linear_to_srgb(p[2]), (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8])
             .collect()
     };
     let mut levels = vec![encode(&cur)];
@@ -202,8 +249,7 @@ pub fn mip_chain(img: &Image, size: u32) -> Vec<Vec<u8>> {
             .map(|i| {
                 let (x, y) = ((i % n) * 2, (i / n) * 2);
                 let at = |dx: u32, dy: u32| cur[((y + dy) * s + x + dx) as usize];
-                let (a, b, c, d) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
-                std::array::from_fn(|k| (a[k] + b[k] + c[k] + d[k]) * 0.25)
+                mean(&mut [at(0, 0), at(1, 0), at(0, 1), at(1, 1)].into_iter())
             })
             .collect();
         levels.push(encode(&next));
@@ -311,4 +357,49 @@ fn span(d: u32, dst: u32, src: u32) -> (u32, u32) {
     let a = (d as u64 * src as u64 / dst as u64) as u32;
     let b = (((d + 1) as u64 * src as u64).div_ceil(dst as u64) as u32).max(a + 1).min(src);
     (a.min(src - 1), b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Transparent texels keep their colour through the mips where nothing opaque is near.
+    #[test]
+    fn mips_keep_colour_under_zero_alpha() {
+        let rgba = (0..16u32).flat_map(|i| if i % 4 < 2 { [200, 40, 40, 0] } else { [40, 200, 40, 255] }).collect();
+        let m = mip_chain(&Image { width: 4, height: 4, rgba }, 4);
+        assert_eq!(m[0][..4], [200, 40, 40, 0]);
+        assert_eq!(m[1][..4], [200, 40, 40, 0]);
+        assert_eq!(m[2], [40, 200, 40, 128]);
+    }
+
+    /// Images only skies use go last; every material still points at its own image.
+    #[test]
+    fn sky_only_images_move_last() {
+        let surf = |material, mode| sl_map::Surface { material, offset: [0; 2], light: None, mode };
+        let json = include_str!("../../../levels/hangar.json");
+        let mut level = Level::from_json(json).unwrap();
+        level.materials.truncate(3);
+        level.media.clear();
+        level.cells.truncate(1);
+        let c = &mut level.cells[0];
+        c.edges.iter_mut().for_each(|e| (e.wall, e.upper, e.lower) = (Some(surf(1, SurfaceMode::Normal)), None, None));
+        // Material 0 is sky only; 2 is used both ways, so it stays with the walls.
+        c.edges[0].wall = Some(surf(2, SurfaceMode::Normal));
+        c.edges[1].wall = Some(surf(2, SurfaceMode::Sky));
+        c.ceiling = surf(0, SurfaceMode::Sky);
+        c.floor = surf(1, SurfaceMode::Normal);
+        let img = |width| Image { width, height: 1, rgba: vec![0; width as usize * 4] };
+        let mut t = LevelTextures {
+            images: vec![img(1), img(2), img(3)],
+            glow: vec![None; 3],
+            normal: vec![None; 3],
+            material_layer: vec![Some(0), Some(1), Some(2)],
+            ..Default::default()
+        };
+        t.move_skies_last(&level);
+        assert_eq!((t.skies, t.walls()), (1, 2));
+        let widths: Vec<u32> = t.material_layer.iter().map(|l| t.images[l.unwrap() as usize].width).collect();
+        assert_eq!((widths, t.material_layer[0]), (vec![1, 2, 3], Some(2)));
+    }
 }
