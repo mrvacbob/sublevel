@@ -5,6 +5,7 @@
 //! mirrored so that sampling it with the native uv rules reproduces what the source engine
 //! showed. The matching `Surface.offset` conversions live in `convert.rs`.
 
+use crate::glow;
 use crate::shapes::ShapesFile;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -92,14 +93,18 @@ pub struct Glow {
     /// Path relative to the level JSON, e.g. `textures/tex_c17_b5_glow.png`.
     pub path: String,
     pub png: Vec<u8>,
-    /// 0 or 255 per texel, same size as the texture.
+    /// 0..255 per texel, same size as the texture.
     pub mask: Vec<u8>,
+    /// Share of the texture that is lit screen, and whether it is molten rock (see `glow.rs`).
+    pub screen: f32,
+    pub molten: bool,
 }
 
 /// A shapes file plus a cache of everything rendered from it.
 pub struct TextureSource {
     shapes: ShapesFile,
     cache: RefCell<HashMap<TexKey, Result<Rc<Rendered>, String>>>,
+    panorama: RefCell<HashMap<u16, bool>>,
     /// Scenery catalogs built from this shapes file, keyed by `m1` (see `scenery.rs`).
     pub(crate) scenery: RefCell<HashMap<bool, Rc<crate::scenery::Catalog>>>,
 }
@@ -112,11 +117,28 @@ impl fmt::Debug for TextureSource {
 
 impl TextureSource {
     pub fn new(shapes: ShapesFile) -> Rc<TextureSource> {
-        Rc::new(TextureSource { shapes, cache: RefCell::new(HashMap::new()), scenery: RefCell::new(HashMap::new()) })
+        Rc::new(TextureSource { shapes, cache: RefCell::new(HashMap::new()), panorama: RefCell::new(HashMap::new()), scenery: RefCell::new(HashMap::new()) })
     }
 
     pub fn shapes(&self) -> &ShapesFile {
         &self.shapes
+    }
+
+    /// Whether a shape descriptor names a sky panorama, going by its bitmap: much wider than
+    /// tall once upright, where walls and floors are square. Maps sometimes put one on a surface
+    /// without marking the surface as sky.
+    pub fn is_panorama(&self, desc: u16) -> bool {
+        if let Some(&p) = self.panorama.borrow().get(&desc) {
+            return p;
+        }
+        let key = TexKey { desc, orient: Orient::Sky, cutout: false };
+        let p = self.shapes.collection(key.collection()).ok().is_some_and(|c| {
+            let bm = c.shape_bitmap(key.shape()).and_then(|b| c.bitmap(b).ok());
+            // Stored rotated: rows are the panorama's columns.
+            bm.is_some_and(|b| b.height >= 256 && b.height * 2 >= b.width * 3)
+        });
+        self.panorama.borrow_mut().insert(desc, p);
+        p
     }
 
     pub fn get(&self, key: TexKey) -> Result<Rc<Rendered>, String> {
@@ -142,7 +164,7 @@ impl TextureSource {
         let (w, h) = if matches!(key.orient, Orient::Floor | Orient::Sky) { (ih, iw) } else { (iw, ih) };
         let cut = bm.rle || key.cutout;
         let mut rgba = vec![0u8; w * h * 4];
-        let (mut sum, mut n) = ([0f64; 3], 0f64);
+        let mut keys = vec![false; w * h];
         for y in 0..h {
             for x in 0..w {
                 // Source image coordinates for output pixel (x, y).
@@ -160,18 +182,24 @@ impl TextureSource {
                 let c = table.get(idx as usize).copied().unwrap_or([0, 0, 0]);
                 px[..3].copy_from_slice(&c);
                 px[3] = 255;
-                for k in 0..3 {
-                    sum[k] += srgb_to_linear(c[k]) as f64;
-                }
-                n += 1.0;
+                keys[y * w + x] = is_key(idx as usize, c);
             }
+        }
+        clean_keys(w, h, &mut rgba, &keys);
+        let (mut sum, mut n) = ([0f64; 3], 0f64);
+        for p in rgba.chunks_exact(4).filter(|p| p[3] == 255) {
+            for k in 0..3 {
+                sum[k] += srgb_to_linear(p[k]) as f64;
+            }
+            n += 1.0;
         }
         let average = if n > 0.0 { [(sum[0] / n) as f32, (sum[1] / n) as f32, (sum[2] / n) as f32] } else { [0.2; 3] };
         let name = key.name();
         // Skies are backdrops, never emitters.
-        let glow = (key.orient != Orient::Sky).then(|| glow_mask(w, h, &rgba)).flatten().map(|mask| {
+        let glow = (key.orient != Orient::Sky).then(|| glow::detect(w, h, &rgba)).flatten().map(|g| {
+            let mask = g.mask;
             let px: Vec<u8> = mask.iter().flat_map(|&m| [m, m, m, 255]).collect();
-            Glow { path: format!("textures/{name}_glow.png"), png: encode_png(w, h, &px), mask }
+            Glow { path: format!("textures/{name}_glow.png"), png: encode_png(w, h, &px), mask, screen: g.screen, molten: g.molten }
         });
         Ok(Rendered {
             path: format!("textures/{name}.png"),
@@ -188,162 +216,90 @@ impl TextureSource {
     }
 }
 
-/// Glow mask for a `w`x`h` sRGB RGBA texture: texels that read as light sources. Candidates are
-/// near-white, low-saturation texels (luma above 0.90, saturation below 0.12) and strongly saturated bright ones
-/// (saturation above 0.75, value above 0.65). A 2x2 morphological open drops dither speckle and
-/// one-texel lines, blobs smaller than `max(8, area / 1024)` texels are dropped, and so is any
-/// single blob covering more than 30% of the texture (a plain bright wall, not a lamp). A blob
-/// must also stand out from its surroundings: its mean value (max channel) has to be at least
-/// 0.25 above that of the non-candidate texels within three texels of it, so lamps in dark fixtures
-/// qualify and highlights on snow or marble (which fade into mid tones) don't. Indexing wraps,
-/// since textures tile. Long thin diagonal blobs (hazard stripes, scratches) are rejected; at
-/// least four similar small blobs (a grid of little lamps) are accepted under the size limit.
-/// Returns 0/255 per texel, or `None` when nothing qualifies.
-pub fn glow_mask(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+/// Palette entries 0 and 1 of every collection are colour keys (pure blue, or cyan in one file,
+/// and magenta), never meant to be seen.
+fn is_key(index: usize, c: [u8; 3]) -> bool {
+    match index {
+        0 => c[2] > 240 && c[0] < 16 && (c[1] < 16 || c[1] > 240),
+        1 => c[0] > 240 && c[1] < 16 && c[2] > 240,
+        _ => false,
+    }
+}
+
+/// Replace opaque colour-key texels (`key` true). Strays (specks, border lines) take the colour
+/// of the texels around them; larger regions are see-through parts of a texture that is used on
+/// a solid surface, and become black: there is nothing behind them. Magenta inside something
+/// purple is art (a lamp), and stays.
+fn clean_keys(w: usize, h: usize, rgba: &mut [u8], key: &[bool]) {
     let n = w * h;
-    if n == 0 {
-        return None;
-    }
-    let value: Vec<f32> = rgba.chunks_exact(4).take(n).map(|p| p[0].max(p[1]).max(p[2]) as f32 / 255.0).collect();
-    let cand: Vec<bool> = rgba
-        .chunks_exact(4)
-        .take(n)
-        .map(|p| {
-            if p[3] < 128 {
-                return false;
-            }
-            let [r, g, b] = [p[0], p[1], p[2]].map(|v| v as f32 / 255.0);
-            let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
-            let sat = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
-            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            (luma > 0.90 && sat < 0.12) || (sat > 0.75 && mx > 0.65)
-        })
-        .collect();
-    let at = |m: &[bool], x: usize, y: usize| m[(y % h) * w + (x % w)];
-    // Open with a 2x2 square: erode toward +x/+y, dilate back toward -x/-y.
-    let eroded: Vec<bool> = (0..n)
-        .map(|i| {
-            let (x, y) = (i % w, i / w);
-            at(&cand, x, y) && at(&cand, x + 1, y) && at(&cand, x, y + 1) && at(&cand, x + 1, y + 1)
-        })
-        .collect();
-    let opened: Vec<bool> = (0..n)
-        .map(|i| {
-            let (x, y) = (i % w + w, i / w + h);
-            at(&eroded, x, y) || at(&eroded, x - 1, y) || at(&eroded, x, y - 1) || at(&eroded, x - 1, y - 1)
-        })
-        .collect();
-    // 4-connected components (wrapping), filtered by size.
-    let min_blob = (n / 1024).max(8);
-    let max_blob = n * 3 / 10;
-    let mut label = vec![u32::MAX; n];
-    let mut mask = vec![0u8; n];
-    let mut stack = Vec::new();
-    let mut members = Vec::new();
-    let mut stamp = vec![usize::MAX; n];
-    let mut any = false;
-    // Unwrapped position of each texel relative to its blob's first texel (blobs may wrap).
-    let mut off = vec![(0i32, 0i32); n];
-    // Small blobs that stand out but are under `min_blob`: kept if they come as a grid.
-    let mut small: Vec<Vec<usize>> = Vec::new();
+    let wrap = |x: isize, y: isize| (y.rem_euclid(h as isize) as usize) * w + x.rem_euclid(w as isize) as usize;
+    let around = |i: usize, r: isize| {
+        let (x, y) = ((i % w) as isize, (i / w) as isize);
+        (-r..=r).flat_map(move |dy| (-r..=r).map(move |dx| wrap(x + dx, y + dy)))
+    };
+    let mut seen = vec![false; n];
+    let mut fill = vec![false; n];
     for start in 0..n {
-        if !opened[start] || label[start] != u32::MAX {
+        if !key[start] || seen[start] {
             continue;
         }
-        members.clear();
-        label[start] = start as u32;
-        stack.push(start);
-        off[start] = (0, 0);
-        while let Some(i) = stack.pop() {
-            members.push(i);
-            let (x, y) = (i % w, i / w);
-            let (ox, oy) = off[i];
-            for (nx, ny, dx, dy) in [(x + 1, y, 1, 0), (x + w - 1, y, -1, 0), (x, y + 1, 0, 1), (x, y + h - 1, 0, -1)] {
-                let j = (ny % h) * w + nx % w;
-                if opened[j] && label[j] == u32::MAX {
-                    label[j] = start as u32;
-                    off[j] = (ox + dx, oy + dy);
-                    stack.push(j);
-                }
-            }
-        }
-        let mut stands_out = || {
-            let (mut inside, mut ring, mut rn) = (0.0f32, 0.0f32, 0usize);
-            for &i in &members {
-                inside += value[i];
-                let (x, y) = (i % w + 3 * w, i / w + 3 * h);
-                for dy in 0..7 {
-                    for dx in 0..7 {
-                        let j = ((y + dy - 3) % h) * w + (x + dx - 3) % w;
-                        if !cand[j] && stamp[j] != start {
-                            stamp[j] = start;
-                            ring += value[j];
-                            rn += 1;
-                        }
+        let mut at = vec![start];
+        seen[start] = true;
+        let mut k = 0;
+        let (mut deep, mut ring, mut rn) = (false, [0u32; 3], 0u32);
+        while k < at.len() {
+            let i = at[k];
+            k += 1;
+            deep |= around(i, 2).all(|j| key[j]);
+            for j in around(i, 1) {
+                if key[j] {
+                    if !seen[j] {
+                        seen[j] = true;
+                        at.push(j);
                     }
+                } else if rgba[j * 4 + 3] >= 128 {
+                    for c in 0..3 {
+                        ring[c] += rgba[j * 4 + c] as u32;
+                    }
+                    rn += 1;
                 }
             }
-            rn == 0 || inside / members.len() as f32 - ring / rn as f32 >= 0.25
-        };
-        // Long thin diagonal blobs are hazard stripes or scratches, not lamps (lamp tubes are
-        // axis-aligned): reject by second moments of the unwrapped blob.
-        let diagonal_streak = || {
-            let m = members.len() as f32;
-            let (mut sx, mut sy) = (0.0f32, 0.0f32);
-            for &i in &members {
-                sx += off[i].0 as f32;
-                sy += off[i].1 as f32;
-            }
-            let (cx, cy) = (sx / m, sy / m);
-            let (mut xx, mut yy, mut xy) = (0.0f32, 0.0f32, 0.0f32);
-            for &i in &members {
-                let (dx, dy) = (off[i].0 as f32 - cx, off[i].1 as f32 - cy);
-                xx += dx * dx;
-                yy += dy * dy;
-                xy += dx * dy;
-            }
-            let tr = xx + yy;
-            let d = ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt();
-            let (l1, l2) = ((tr + d) * 0.5, ((tr - d) * 0.5).max(1e-3));
-            let angle = (0.5 * (2.0 * xy).atan2(xx - yy)).to_degrees().abs();
-            l1 / l2 > 4.0 && (20.0..70.0).contains(&angle)
-        };
-        if members.len() > max_blob || members.len() < 4 || diagonal_streak() || !stands_out() {
+        }
+        let magenta = rgba[start * 4] > 128;
+        if magenta && rn > 0 && ring[0].min(ring[2]) / rn > ring[1] / rn + 30 {
             continue;
         }
-        if members.len() >= min_blob {
-            any = true;
-            for &i in &members {
-                mask[i] = 255;
-            }
-        } else {
-            // Compact (fills at least half its bounding box) and clearly brighter than its ring.
-            let (x0, x1) = (members.iter().map(|&i| off[i].0).min().unwrap_or(0), members.iter().map(|&i| off[i].0).max().unwrap_or(0));
-            let (y0, y1) = (members.iter().map(|&i| off[i].1).min().unwrap_or(0), members.iter().map(|&i| off[i].1).max().unwrap_or(0));
-            let bbox = ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
-            let mean_v = members.iter().map(|&i| value[i]).sum::<f32>() / members.len() as f32;
-            if members.len() * 2 >= bbox && mean_v > 0.8 {
-                small.push(members.clone());
+        let stray = rn > 0 && !deep && at.len() * 100 <= n * 3;
+        for i in at {
+            fill[i] = stray;
+            if !stray {
+                rgba[i * 4..i * 4 + 3].fill(0);
             }
         }
     }
-    // A grid of small lamps (at least 4 blobs of similar size) is accepted below `min_blob`.
-    if small.len() >= 4 {
-        let mut sizes: Vec<usize> = small.iter().map(|b| b.len()).collect();
-        sizes.sort_unstable();
-        let med = sizes[sizes.len() / 2];
-        let alike: Vec<&Vec<usize>> = small.iter().filter(|b| b.len() * 2 >= med && b.len() <= med * 2).collect();
-        // A lamp grid is a handful of round-ish blobs; dozens of specks are noise or sparkle.
-        if (4..=24).contains(&alike.len()) && alike.len() * 3 >= small.len() * 2 {
-            any = true;
-            for b in alike {
-                for &i in b {
-                    mask[i] = 255;
+    // Grow the surroundings inward over the strays.
+    while fill.iter().any(|&f| f) {
+        let mut done = Vec::new();
+        for i in (0..n).filter(|&i| fill[i]) {
+            let (mut acc, mut m) = ([0u32; 3], 0u32);
+            for j in around(i, 1).filter(|&j| !fill[j] && rgba[j * 4 + 3] >= 128) {
+                for c in 0..3 {
+                    acc[c] += rgba[j * 4 + c] as u32;
                 }
+                m += 1;
+            }
+            if m > 0 {
+                done.push((i, acc.map(|v| (v / m) as u8)));
             }
         }
+        if done.is_empty() {
+            break;
+        }
+        for (i, c) in done {
+            rgba[i * 4..i * 4 + 3].copy_from_slice(&c);
+            fill[i] = false;
+        }
     }
-    any.then_some(mask)
 }
 
 pub fn srgb_to_linear(v: u8) -> f32 {

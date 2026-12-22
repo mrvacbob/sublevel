@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Bump when the enhancement output changes, to invalidate the cache.
-const CACHE_VERSION: &[u8] = b"sl-enhance-v9";
+const CACHE_VERSION: &[u8] = b"sl-enhance-v24";
 /// Normal map slope gain at material strength 1.
 const NORMAL_GAIN: f32 = 3.0;
 
@@ -47,6 +47,8 @@ struct Job {
     strength: f32,
     /// Coherence gate for the height map (1 for man-made materials, 0 for rock and organics).
     gate: f32,
+    /// Synthesised fine grain, see [`enhance::add_grain`].
+    grain: f32,
 }
 
 struct Done {
@@ -60,7 +62,7 @@ struct Done {
 
 fn run_job(j: &Job, cache: &Path) -> Result<Done, String> {
     let mode_b = [j.mode as u8];
-    let sb = [j.strength.to_le_bytes(), j.gate.to_le_bytes()].concat();
+    let sb = [j.strength.to_le_bytes(), j.gate.to_le_bytes(), j.grain.to_le_bytes()].concat();
     let (wb, hb) = ((j.w as u32).to_le_bytes(), (j.h as u32).to_le_bytes());
     let glow_b: &[u8] = j.glow.as_deref().unwrap_or(&[]);
     let hash = enhance::fnv1a(&[CACHE_VERSION, &wb, &hb, &j.rgba, &mode_b, &sb, glow_b]);
@@ -83,14 +85,14 @@ fn run_job(j: &Job, cache: &Path) -> Result<Done, String> {
         }
     }
     let src = Img::from_rgba8(j.w, j.h, &j.rgba);
-    let (out, structure) = enhance::enhance_layers(&src, j.mode);
+    let (out, structure) = enhance::enhance_layers(&src, j.mode, j.grain);
     let albedo = encode_png_z(out.w, out.h, &out.to_rgba8());
     let normal = want_n.then(|| {
         let hm = enhance::height_map(&structure, j.gate);
         encode_png_z(out.w, out.h, &enhance::normal_map(&hm, out.w, out.h, NORMAL_GAIN * j.strength))
     });
     let glow = j.glow.as_ref().map(|m| {
-        let up = if out.w == j.w { m.clone() } else { enhance::upscale_mask(j.w, j.h, m) };
+        let up = enhance::upscale_mask(j.w, j.h, m, enhance::scale_for(j.w, j.h));
         let px: Vec<u8> = up.iter().flat_map(|&v| [v, v, v, 255]).collect();
         encode_png_z(out.w, out.h, &px)
     });
@@ -175,7 +177,7 @@ pub fn process(dir: &Path, levels: &mut [Level], textures: &[Rc<Rendered>], opts
         .iter()
         .map(|k| {
             let t = &reps[*k];
-            let st = material::stats(t.width, t.height, &t.rgba, t.glow.as_ref().map(|g| g.mask.as_slice()));
+            let st = material::stats(t.width, t.height, &t.rgba, t.glow.as_ref());
             ((*k).clone(), st, usage.get(*k).cloned().unwrap_or_default())
         })
         .collect();
@@ -186,7 +188,7 @@ pub fn process(dir: &Path, levels: &mut [Level], textures: &[Rc<Rendered>], opts
             println!(
                 "{k:16} {:14} l{:.2} sd{:.2} sat{:.2} gr{:.2} br{:.2} bl{:.2} wm{:.2} ax{:.2} or{:.2} ln{:.2} nz{:.2} sp{:.3} fl{:.2} gw{:.2} | f{} c{} w{} m{} liq{} pl{} an{} | {:?}",
                 guesses[k].kind, st.mean_l, st.std_l, st.mean_sat, st.green, st.brown, st.blue, st.warm, st.axis, st.oriented, st.lines, st.noise,
-                st.spec, st.flat, st.glow, u.floor, u.ceiling, u.wall, u.middle, u.liquid, u.platform, u.animated,
+                st.spec, st.flat, st.screen, u.floor, u.ceiling, u.wall, u.middle, u.liquid, u.platform, u.animated,
                 sc.map(|v| (v * 100.0).round() / 100.0)
             );
         }
@@ -214,10 +216,20 @@ pub fn process(dir: &Path, levels: &mut [Level], textures: &[Rc<Rendered>], opts
                     w: t.width,
                     h: t.height,
                     rgba: t.rgba.clone(),
-                    glow: if liquid { None } else { t.glow.as_ref().map(|g| g.mask.clone()) },
+                    glow: match t.glow.as_ref() {
+                        _ if mode == Mode::Sky => None,
+                        Some(g) if !liquid || g.molten => Some(g.mask.clone()),
+                        _ if liquid => crate::glow::liquid(&t.rgba),
+                        _ => None,
+                    },
                     mode,
                     strength: if mode == Mode::Sky { 0.0 } else { g.map_or(0.5, |g| g.normal_strength) },
                     gate: if g.is_some_and(|g| matches!(g.kind, "stone" | "organic" | "concrete")) { 0.0 } else { 1.0 },
+                    grain: match g.map(|g| g.kind) {
+                        Some("stone" | "concrete" | "organic") => 1.0,
+                        Some("liquid" | "screen" | "glass") => 0.0,
+                        _ => 0.7,
+                    },
                 }
             })
             .collect();
@@ -310,7 +322,7 @@ pub fn process(dir: &Path, levels: &mut [Level], textures: &[Rc<Rendered>], opts
                     w: t.width,
                     h: t.height,
                     rgba: t.rgba.clone(),
-                    mine_glow: t.glow.is_some() && g.is_none_or(|g| g.kind != "liquid"),
+                    mine_glow: t.glow.as_ref().is_some_and(|m| m.molten || g.is_none_or(|g| g.kind != "liquid")),
                     kind: g.map_or("other", |g| g.kind),
                 }
             })

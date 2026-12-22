@@ -170,7 +170,11 @@ impl Ctx<'_> {
     }
 
     fn surface(&mut self, tex: u16, offset: [i16; 2], light: i16, xfer: i16, place: Place) -> Surface {
-        let mode = mode_for(xfer);
+        let mut mode = mode_for(xfer);
+        if mode != SurfaceMode::Sky && tex != UNONE && self.tex.as_ref().is_some_and(|t| t.is_panorama(tex)) {
+            mode = SurfaceMode::Sky;
+            self.rep.bump("panorama_surface_made_sky");
+        }
         let (material, offset) = self.material(tex, offset, mode, place);
         Surface { material, offset, light: self.light(light), mode }
     }
@@ -300,11 +304,14 @@ impl Ctx<'_> {
             }
         }
         let Some((&(material, light), _)) = counts.iter().max_by_key(|(k, c)| (**c, std::cmp::Reverse(**k))) else { return };
+        // The mode goes with the material: a sky panorama must not end up stretched over a wall.
+        let mode = edges.iter().flat_map(|e| [&e.wall, &e.upper, &e.lower]).flatten().find(|sf| sf.material == material).map_or(SurfaceMode::Normal, |sf| sf.mode);
         for e in edges.iter_mut().filter(|e| e.neighbor.is_some()) {
             for sf in [&mut e.upper, &mut e.lower].into_iter().flatten() {
                 if sf.material == none {
                     sf.material = material;
                     sf.light = light;
+                    sf.mode = mode;
                     self.rep.bump("piece_filled_from_cell");
                 }
             }

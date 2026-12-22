@@ -4,6 +4,7 @@
 pub mod check;
 pub mod convert;
 pub mod enhance;
+pub mod glow;
 pub mod material;
 pub mod pipeline;
 pub mod raw;

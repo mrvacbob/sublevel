@@ -2,19 +2,25 @@
 //! that make 64/128-texel palette textures hold up on a modern screen without changing what
 //! they depict.
 //!
-//! Pipeline for one texture (all wrapping at the edges, since textures tile):
-//! 1. [`dedither`]: an edge-preserving 3x3 filter whose strength follows a local measure of
-//!    checkerboard (Nyquist) energy, so ordered dither and palette speckle are smoothed while
-//!    panel lines and real detail, which have most of their energy at lower frequencies, stay.
-//! 2. [`upscale4`]: two passes of directional cubic convolution interpolation (DCCI, Zhou et
-//!    al. 2012): each new texel is interpolated along the local edge direction instead of
-//!    across it, and clamped to its nearest source texels, so there is no ringing.
-//! 3. [`crisp`]: a clamped unsharp mask (never leaves the local 3x3 min/max), so panel lines are
-//!    crisp without halos. Skipped for skies, which only get light dedithering and no upscale.
-//!    Cutout textures bleed colour into their transparent texels first and threshold alpha
-//!    after, so edges stay clean.
-//! 4. [`height_map`] and [`normal_map`]: a band-pass of luminance (dark seams become grooves,
-//!    bright panels raised) turned into a tangent-space normal map, OpenGL convention.
+//! Pipeline for one wall / floor texture (wrapping at the edges, since textures tile):
+//! 1. [`dedither`]: a weak edge-preserving 3x3 filter that only acts on checkerboard (Nyquist)
+//!    energy, so ordered dither is evened out while grain, panel lines and lettering stay.
+//! 2. [`upscale_to`]: directional cubic interpolation (DCCI, Zhou et al. 2012) to twice the
+//!    output size gives the shape of every edge; each texel then snaps to the nearby *source*
+//!    colours closest to it, so edges come out hard and flats keep their palette colours instead
+//!    of a soft ramp; averaging 2x2 antialiases the contours.
+//! 3. [`add_grain`]: fine detail below the source's texel size, taken from the texture's own
+//!    high-pass at a quarter of the scale, as strong as the grain already at that spot. Flat
+//!    paint, screens and lettering get none.
+//! 4. [`back_project`]: corrections until the result, box-filtered down, is the source again. At
+//!    normal viewing distance (where mips take over) the enhanced set therefore looks like the
+//!    original, neither softer nor duller.
+//! 5. [`height_map`] and [`normal_map`]: a band-pass of the structure layer's luminance (dark
+//!    seams become grooves, bright panels raised) as a tangent-space normal map, OpenGL convention.
+//!
+//! Cutout textures bleed colour into their transparent texels first and threshold alpha after.
+//! Skies ([`enhance_sky`]) are panoramas of dithered gradients: the dither is removed with a wide
+//! joint filter that keeps silhouettes and stars, then they are resampled to a square layer.
 //!
 //! Images here are straight-alpha sRGB values in 0..1.
 
@@ -56,6 +62,15 @@ impl Img {
 
     fn at(&self, x: isize, y: isize, wrap_y: bool) -> [f32; 4] {
         self.px[self.idx(x, y, wrap_y)]
+    }
+
+    /// Bilinear sample at texel coordinates (0 = centre of the first texel).
+    fn bilinear(&self, x: f32, y: f32, wrap_y: bool) -> [f32; 4] {
+        let (x0, y0) = (x.floor(), y.floor());
+        let (tx, ty) = (x - x0, y - y0);
+        let (x0, y0) = (x0 as isize, y0 as isize);
+        let q = [self.at(x0, y0, wrap_y), self.at(x0 + 1, y0, wrap_y), self.at(x0, y0 + 1, wrap_y), self.at(x0 + 1, y0 + 1, wrap_y)];
+        std::array::from_fn(|k| (q[0][k] * (1.0 - tx) + q[1][k] * tx) * (1.0 - ty) + (q[2][k] * (1.0 - tx) + q[3][k] * tx) * ty)
     }
 }
 
@@ -115,9 +130,9 @@ pub fn bleed(img: &mut Img, wrap_y: bool) {
 /// local share of checkerboard energy (the 2x2 Haar diagonal coefficient against the two edge
 /// coefficients). Smooth gradients drawn with ordered dither come out smooth; edges with real
 /// contrast, which carry their energy in the edge coefficients, stay put. Two passes.
-/// `strength` scales the sigma (1 = walls, about 0.5 for skies).
+/// `strength` scales the sigma.
 pub fn dedither(img: &Img, strength: f32, wrap_y: bool) -> Img {
-    bilateral(img, 0.02 * strength, 0.08 * strength, 2, wrap_y)
+    bilateral(img, 0.01 * strength, 0.08 * strength, 2, wrap_y)
 }
 
 /// The filter behind [`dedither`]: range sigma `base + boost * checker share`, `passes` times.
@@ -276,118 +291,396 @@ pub fn upscale2(src: &Img, wrap_y: bool) -> Img {
     g
 }
 
-/// Two DCCI passes, then a one-texel roll so texel centres line up with the source's (each pass
-/// puts source texel i at output 2i, which is a quarter source texel off-centre; after two
-/// passes the error is 3/8 of a source texel, and rolling by one output texel leaves 1/8).
-pub fn upscale4(src: &Img, wrap_y: bool) -> Img {
-    let up = upscale2(&upscale2(src, wrap_y), wrap_y);
-    roll(&up, 1, if wrap_y { 1 } else { 0 })
-}
-
-fn roll(img: &Img, dx: isize, dy: isize) -> Img {
+fn roll(img: &Img, dx: isize, dy: isize, wrap_y: bool) -> Img {
     let mut out = img.clone();
     for y in 0..img.h as isize {
         for x in 0..img.w as isize {
-            out.px[(y as usize) * img.w + x as usize] = img.at(x - dx, y - dy, true);
+            out.px[(y as usize) * img.w + x as usize] = img.at(x - dx, y - dy, wrap_y);
         }
     }
     out
 }
 
-/// Clamped unsharp mask: `p + k (p - blur3x3(p))`, kept inside the 3x3 min/max of the input, so
-/// edges get steeper without overshooting into halos. Alpha passes through.
-pub fn crisp(img: &Img, k: f32, wrap_y: bool) -> Img {
-    let mut out = img.clone();
-    for y in 0..img.h as isize {
-        for x in 0..img.w as isize {
-            let c = img.at(x, y, wrap_y);
-            let mut blur = [0f32; 3];
-            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-            for dy in -1..=1isize {
-                for dx in -1..=1isize {
-                    let p = img.at(x + dx, y + dy, wrap_y);
-                    let wgt = [1.0, 2.0, 1.0][(dx + 1) as usize] * [1.0, 2.0, 1.0][(dy + 1) as usize] / 16.0;
+/// Longest edge of an enhanced texture (the renderer's largest layer).
+pub const MAX_OUT: usize = 1024;
+
+/// Output scale for a `w`x`h` wall or floor texture: 4x, less for textures that are already
+/// large, so nothing is written that the renderer would only scale down again.
+pub fn scale_for(w: usize, h: usize) -> usize {
+    match w.max(h) {
+        0..=256 => 4,
+        257..=512 => 2,
+        _ => 1,
+    }
+}
+
+/// Colour for one texture and the structure layer its height map is built from (upscaled, no
+/// grain: grime and grain make lumpy relief, seams and panels don't). `grain` scales the
+/// synthesised fine detail (0 = none). Same size for both, [`scale_for`] times the source.
+pub fn enhance_layers(src: &Img, mode: Mode, grain: f32) -> (Img, Img) {
+    if mode == Mode::Sky {
+        let s = enhance_sky(src);
+        return (s.clone(), s);
+    }
+    let f = scale_for(src.w, src.h);
+    let mut s = src.clone();
+    bleed(&mut s, true);
+    let d = dedither(&s, 0.5, true);
+    let structure = upscale_smooth(&bilateral(&d, 0.07, 0.05, 3, true), f, true);
+    let mut up = upscale_to(&d, f, true);
+    if f > 1 {
+        back_project(&mut up, &d, f);
+        add_grain(&mut up, &d, f, grain);
+        back_project(&mut up, &d, f);
+    }
+    if mode == Mode::Cutout {
+        for p in &mut up.px {
+            p[3] = if p[3] >= 0.5 { 1.0 } else { 0.0 };
+        }
+    }
+    (up, structure)
+}
+
+/// DCCI to `2^passes` times the size, rolled so source texel centres land within a sixteenth of
+/// a source texel (8x) of where they were.
+fn dcci(src: &Img, passes: u32, wrap_y: bool) -> Img {
+    let mut up = src.clone();
+    for _ in 0..passes {
+        up = upscale2(&up, wrap_y);
+    }
+    let r = (1isize << passes) / 2 - 1;
+    if r > 0 { roll(&up, r, r, wrap_y) } else { up }
+}
+
+/// Average 2x2 blocks (plain, all channels).
+fn half(img: &Img) -> Img {
+    let (w, h) = (img.w / 2, img.h / 2);
+    let mut px = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let i = 2 * y * img.w + 2 * x;
+            let q = [img.px[i], img.px[i + 1], img.px[i + img.w], img.px[i + img.w + 1]];
+            px.push(std::array::from_fn(|k| (q[0][k] + q[1][k] + q[2][k] + q[3][k]) * 0.25));
+        }
+    }
+    Img { w, h, px }
+}
+
+/// Smooth edge-directed upscale by `f` (1, 2 or 4).
+pub fn upscale_smooth(src: &Img, f: usize, wrap_y: bool) -> Img {
+    if f <= 1 {
+        return src.clone();
+    }
+    half(&dcci(src, f.trailing_zeros() + 1, wrap_y))
+}
+
+/// Colour distance (0..1 units) at which palette snapping lets go: steps well above it become
+/// hard edges, steps below it stay smooth ramps.
+const SNAP_SIGMA: f32 = 0.055;
+
+/// Edge-directed upscale by `f` (1, 2 or 4) that keeps the source's hard edges and colours: see
+/// the module docs, step 2.
+pub fn upscale_to(src: &Img, f: usize, wrap_y: bool) -> Img {
+    if f <= 1 {
+        return src.clone();
+    }
+    let k = 2 * f;
+    let mut hi = dcci(src, k.trailing_zeros(), wrap_y);
+    let spatial: Vec<[f32; 3]> = (0..k)
+        .map(|i| {
+            let c = (i as f32 + 0.5) / k as f32 - 0.5;
+            [-1.0f32, 0.0, 1.0].map(|o| (-(c - o) * (c - o) / 0.7).exp())
+        })
+        .collect();
+    let inv = 1.0 / (2.0 * SNAP_SIGMA * SNAP_SIGMA);
+    let w = hi.w;
+    for sy in 0..src.h {
+        for sx in 0..src.w {
+            let nb: [[f32; 4]; 9] =
+                std::array::from_fn(|i| src.at(sx as isize + (i % 3) as isize - 1, sy as isize + (i / 3) as isize - 1, wrap_y));
+            for y in 0..k {
+                for x in 0..k {
+                    let o = &mut hi.px[(sy * k + y) * w + sx * k + x];
+                    let (mut acc, mut sum) = ([0f32; 3], 1e-12f32);
+                    for (i, c) in nb.iter().enumerate() {
+                        let d2 = (c[0] - o[0]).powi(2) + (c[1] - o[1]).powi(2) + (c[2] - o[2]).powi(2);
+                        let wgt = spatial[x][i % 3] * spatial[y][i / 3] * (-d2 * inv).exp();
+                        for ch in 0..3 {
+                            acc[ch] += c[ch] * wgt;
+                        }
+                        sum += wgt;
+                    }
+                    // Mixes far from every source colour keep the smooth value.
+                    let t = smoothstep(0.0, 0.02, sum);
                     for ch in 0..3 {
-                        blur[ch] += p[ch] * wgt;
-                        lo[ch] = lo[ch].min(p[ch]);
-                        hi[ch] = hi[ch].max(p[ch]);
+                        o[ch] += (acc[ch] / sum - o[ch]) * t;
                     }
                 }
             }
-            let o = &mut out.px[img.idx(x, y, wrap_y)];
-            for ch in 0..3 {
-                o[ch] = (c[ch] + k * (c[ch] - blur[ch])).clamp(lo[ch], hi[ch]);
+        }
+    }
+    half(&hi)
+}
+
+fn to_linear(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// Nudge `up` (`f` times `src`, wrapping) until its linear-light box average over every source
+/// texel matches the source, staying inside the range of the 3x3 source texels around (plus a
+/// little for grain), so there are no halos.
+pub fn back_project(up: &mut Img, src: &Img, f: usize) {
+    let (w, h) = (src.w, src.h);
+    let n = 1.0 / (f * f) as f32;
+    let range: Vec<([f32; 3], [f32; 3])> = (0..w * h)
+        .map(|i| {
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let p = src.at((i % w) as isize + dx, (i / w) as isize + dy, true);
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k] - 0.08 * p[k]);
+                        hi[k] = hi[k].max(p[k] + 0.06 * p[k]);
+                    }
+                }
+            }
+            (lo, hi)
+        })
+        .collect();
+    for _ in 0..3 {
+        let mut err = Img { w, h, px: vec![[0.0; 4]; w * h] };
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = [0f32; 3];
+                for dy in 0..f {
+                    for dx in 0..f {
+                        let p = up.px[(y * f + dy) * up.w + x * f + dx];
+                        for k in 0..3 {
+                            acc[k] += to_linear(p[k]);
+                        }
+                    }
+                }
+                let s = src.px[y * w + x];
+                err.px[y * w + x] = [s[0] - to_srgb(acc[0] * n), s[1] - to_srgb(acc[1] * n), s[2] - to_srgb(acc[2] * n), 0.0];
+            }
+        }
+        for y in 0..up.h {
+            for x in 0..up.w {
+                // Part per texel (exact), part spread so corrections don't draw squares.
+                let e0 = err.px[(y / f) * w + x / f];
+                let e1 = err.bilinear((x as f32 + 0.5) / f as f32 - 0.5, (y as f32 + 0.5) / f as f32 - 0.5, true);
+                let (lo, hi) = range[(y / f) * w + x / f];
+                let o = &mut up.px[y * w * f + x];
+                for k in 0..3 {
+                    o[k] = (o[k] + 0.3 * e0[k] + 0.7 * e1[k]).clamp(lo[k], hi[k]).clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+}
+
+/// Largest luma step the grain exemplar may contain: larger ones are drawing (seams, letters),
+/// not surface grain.
+const GRAIN_CLIP: f32 = 0.07;
+
+/// Synthesise detail finer than the source's texels: the source's own high-pass, read one source
+/// texel per output texel (so rock gets rock grain, brushed metal gets streaks, and it tiles),
+/// scaled by how grainy the source is at that spot and averaging zero over each source texel.
+pub fn add_grain(up: &mut Img, src: &Img, f: usize, gain: f32) {
+    if gain <= 0.0 {
+        return;
+    }
+    let (w, h) = (src.w, src.h);
+    let l: Vec<f32> = src.px.iter().map(|&p| luma(p)).collect();
+    let low = blur(&l, w, h, 1);
+    let hp: Vec<f32> = l
+        .iter()
+        .zip(&low)
+        .map(|(a, b)| {
+            let d = a - b;
+            // Fade steps out past the clip instead of saturating, so seams leave no trace.
+            d * (1.0 - smoothstep(GRAIN_CLIP, 2.0 * GRAIN_CLIP, d.abs()))
+        })
+        .collect();
+    let rms = (hp.iter().map(|v| v * v).sum::<f32>() / hp.len().max(1) as f32).sqrt();
+    if rms < 1e-4 {
+        return;
+    }
+    let act = blur(&hp.iter().map(|v| v.abs()).collect::<Vec<_>>(), w, h, 2);
+    let act = Img { w, h, px: act.into_iter().map(|a| [a, 0.0, 0.0, 0.0]).collect() };
+    let uw = up.w;
+    let mut block = vec![0f32; f * f];
+    for y in 0..h {
+        for x in 0..w {
+            for (i, b) in block.iter_mut().enumerate() {
+                // Shift each quarter-size copy so the exemplar's layout doesn't show as a grid.
+                let (gx, gy) = (x * f + i % f, y * f + i / f);
+                let (cx, cy) = (gx / w, gy / h);
+                *b = hp[((gy + cx * 37 + cy * 11) % h) * w + (gx + cy * 53 + cx * 17) % w];
+            }
+            let mean = block.iter().sum::<f32>() / (f * f) as f32;
+            for (i, b) in block.iter().enumerate() {
+                let (gx, gy) = (x * f + i % f, y * f + i / f);
+                let a = act.bilinear((gx as f32 + 0.5) / f as f32 - 0.5, (gy as f32 + 0.5) / f as f32 - 0.5, true)[0];
+                let d = gain * (b - mean) * (a / rms).min(1.5);
+                let o = &mut up.px[gy * uw + gx];
+                // Multiplicative, so grain keeps the hue and vanishes in black; none on lamps.
+                let l = luma(*o);
+                let k = 1.0 + (d * (1.0 - smoothstep(0.85, 0.97, l)) / l.max(0.12)).clamp(-0.35, 0.35);
+                for ch in 0..3 {
+                    o[ch] = (o[ch] * k).clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+}
+
+/// Resample to `w`x`h` with a triangle filter as wide as the larger texel (antialiased both
+/// ways), wrapping in x and clamping in y.
+fn resize(img: &Img, w: usize, h: usize) -> Img {
+    let taps = |n: usize, m: usize| -> Vec<Vec<(isize, f32)>> {
+        let s = n as f32 / m as f32;
+        let r = s.max(1.0);
+        (0..m)
+            .map(|i| {
+                let c = (i as f32 + 0.5) * s - 0.5;
+                let v: Vec<(isize, f32)> = ((c - r).ceil() as isize..=(c + r).floor() as isize)
+                    .map(|j| (j, 1.0 - (j as f32 - c).abs() / r))
+                    .filter(|t| t.1 > 0.0)
+                    .collect();
+                let sum: f32 = v.iter().map(|t| t.1).sum();
+                v.into_iter().map(|(j, g)| (j, g / sum)).collect()
+            })
+            .collect()
+    };
+    let run = |src: &Img, taps: &[Vec<(isize, f32)>], horizontal: bool| -> Img {
+        let (ow, oh) = if horizontal { (taps.len(), src.h) } else { (src.w, taps.len()) };
+        let mut px = Vec::with_capacity(ow * oh);
+        for y in 0..oh {
+            for x in 0..ow {
+                let mut acc = [0f32; 4];
+                for &(j, g) in &taps[if horizontal { x } else { y }] {
+                    let p = if horizontal { src.at(j, y as isize, false) } else { src.at(x as isize, j, false) };
+                    for k in 0..4 {
+                        acc[k] += p[k] * g;
+                    }
+                }
+                px.push(acc);
+            }
+        }
+        Img { w: ow, h: oh, px }
+    };
+    run(&run(img, &taps(img.w, w), true), &taps(img.h, h), false)
+}
+
+/// Sky panoramas: remove the palette dither completely (the texture is stretched over a quarter
+/// turn, so leftover speckle turns into streaks), keep silhouettes and stars, and resample to at
+/// most [`MAX_OUT`] square so the renderer has nothing left to stretch by pixel repetition.
+pub fn enhance_sky(src: &Img) -> Img {
+    let d = smooth_sky(src);
+    let (w, h) = ((4 * src.w).min(MAX_OUT), (4 * src.h).min(MAX_OUT));
+    let f = if src.w >= 2 * MAX_OUT { 1 } else if src.w >= MAX_OUT { 2 } else { 4 };
+    // Hard edges where there is contrast (ridges, buildings, stars), smooth ramps elsewhere.
+    let mut up = upscale_smooth(&d, f, false);
+    if f > 1 {
+        let crisp = upscale_to(&d, f, false);
+        for y in 0..up.h {
+            for x in 0..up.w {
+                let (sx, sy) = ((x / f) as isize, (y / f) as isize);
+                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                for (dx, dy) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let l = luma(d.at(sx + dx, sy + dy, false));
+                    lo = lo.min(l);
+                    hi = hi.max(l);
+                }
+                let t = smoothstep(0.08, 0.2, hi - lo);
+                let i = y * up.w + x;
+                let c = crisp.px[i];
+                for k in 0..3 {
+                    up.px[i][k] += (c[k] - up.px[i][k]) * t;
+                }
+            }
+        }
+    }
+    let mut out = resize(&up, w, h);
+    // One 8-bit step of noise, so slow gradients don't band after quantisation.
+    for (i, p) in out.px.iter_mut().enumerate() {
+        let n = (i as u32).wrapping_mul(0x9E37_79B1);
+        let n = (n ^ (n >> 15)).wrapping_mul(0x85EB_CA6B);
+        let n = (((n ^ (n >> 13)) >> 8) as f32 / 16_777_215.0 - 0.5) / 255.0;
+        for v in p.iter_mut().take(3) {
+            *v = (*v + n).clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
+/// Dither removal for skies: a 7x7 average weighted by similarity in a blurred guide (so dither
+/// doesn't count as contrast but silhouettes do), with isolated bright outliers (stars) put back.
+fn smooth_sky(src: &Img) -> Img {
+    let (w, h) = (src.w as isize, src.h as isize);
+    let gather = |img: &Img, r: isize, sigma: f32, guide: Option<&Img>| -> Img {
+        let mut px = Vec::with_capacity(img.px.len());
+        for y in 0..h {
+            for x in 0..w {
+                let g0 = guide.map(|g| g.at(x, y, false));
+                let (mut acc, mut sum) = ([0f32; 3], 0f32);
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        let p = img.at(x + dx, y + dy, false);
+                        let mut wgt = (-((dx * dx + dy * dy) as f32) / (2.0 * sigma * sigma)).exp();
+                        if let (Some(g), Some(c)) = (guide, g0) {
+                            let q = g.at(x + dx, y + dy, false);
+                            let d2 = (0..3).map(|k| (q[k] - c[k]).powi(2)).sum::<f32>();
+                            wgt *= (-d2 / (2.0 * 0.045 * 0.045)).exp();
+                        }
+                        for k in 0..3 {
+                            acc[k] += p[k] * wgt;
+                        }
+                        sum += wgt;
+                    }
+                }
+                px.push([acc[0] / sum, acc[1] / sum, acc[2] / sum, img.at(x, y, false)[3]]);
+            }
+        }
+        Img { w: img.w, h: img.h, px }
+    };
+    let guide = gather(src, 2, 1.0, None);
+    let mut out = gather(src, 3, 1.8, Some(&guide));
+    let dev: Vec<f32> = src.px.iter().zip(&out.px).map(|(a, b)| luma(*a) - luma(*b)).collect();
+    for y in 0..h {
+        for x in 0..w {
+            let i = src.idx(x, y, false);
+            if dev[i] < 0.025 {
+                continue;
+            }
+            let (mut s, mut n) = (0.0, 0.0);
+            for dy in -3..=3isize {
+                for dx in -3..=3isize {
+                    if dx.abs().max(dy.abs()) > 1 {
+                        s += dev[src.idx(x + dx, y + dy, false)].abs();
+                        n += 1.0;
+                    }
+                }
+            }
+            let t = smoothstep(3.0, 5.0, dev[i] / (s / n + 0.003));
+            for k in 0..3 {
+                out.px[i][k] += (src.px[i][k] - out.px[i][k]) * t;
             }
         }
     }
     out
 }
 
-/// The full colour pipeline for one texture. Returns the enhanced image (4x for opaque and
-/// cutout textures, same size for skies).
-pub fn enhance(src: &Img, mode: Mode) -> Img {
-    enhance_layers(src, mode).0
-}
-
-/// [`enhance`], also returning the upscaled structure layer (no grain), which is what the
-/// height map should be built from: grime and grain make lumpy relief, seams and panels don't.
-pub fn enhance_layers(src: &Img, mode: Mode) -> (Img, Img) {
-    match mode {
-        Mode::Sky => {
-            let d = dedither(src, 1.0, false);
-            (d.clone(), d)
-        }
-        Mode::Opaque => two_layer(&dedither(src, 1.0, true)),
-        Mode::Cutout => {
-            let mut s = src.clone();
-            bleed(&mut s, true);
-            let (mut up, st) = two_layer(&dedither(&s, 1.0, true));
-            for p in &mut up.px {
-                p[3] = if p[3] >= 0.5 { 1.0 } else { 0.0 };
-            }
-            (up, st)
-        }
-    }
-}
-
-/// Fraction of the fine grain (texture minus its structure layer) added back after upscaling.
-pub const DETAIL_GAIN: f32 = 0.75;
-
-/// Structure / detail split: edge-directed upscaling of isolated grain specks turns them into
-/// rounded blobs (the "oil paint" look), so only the structure layer (a stronger bilateral:
-/// panels, seams, lamps) goes through DCCI and the crisp filter; the grain residual is
-/// upscaled bilinearly and added back at [`DETAIL_GAIN`], so it reads as soft surface grain.
-fn two_layer(d: &Img) -> (Img, Img) {
-    let st = bilateral(d, 0.07, 0.05, 3, true);
-    let up_st = crisp(&upscale4(&st, true), 0.8, true);
-    let mut up = up_st.clone();
-    let (w, h) = (d.w as isize, d.h as isize);
-    for y in 0..up.h {
-        for x in 0..up.w {
-            // Centre-aligned source coordinate of this output texel.
-            let fx = (x as f32 + 0.5) / 4.0 - 0.5;
-            let fy = (y as f32 + 0.5) / 4.0 - 0.5;
-            let (x0, y0) = (fx.floor() as isize, fy.floor() as isize);
-            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-            let r = |xx: isize, yy: isize, k: usize| {
-                let i = (yy.rem_euclid(h) * w + xx.rem_euclid(w)) as usize;
-                d.px[i][k] - st.px[i][k]
-            };
-            let o = &mut up.px[y * d.w * 4 + x];
-            for k in 0..3 {
-                let v = (r(x0, y0, k) * (1.0 - tx) + r(x0 + 1, y0, k) * tx) * (1.0 - ty)
-                    + (r(x0, y0 + 1, k) * (1.0 - tx) + r(x0 + 1, y0 + 1, k) * tx) * ty;
-                o[k] = (o[k] + DETAIL_GAIN * v).clamp(0.0, 1.0);
-            }
-        }
-    }
-    (up, up_st)
-}
-
-/// Upscale a 0/255 mask the same way as the texture (so it stays registered), thresholded.
-pub fn upscale_mask(w: usize, h: usize, mask: &[u8]) -> Vec<u8> {
+/// Upscale a 0..255 mask the same way as the texture (so it stays registered), kept soft.
+pub fn upscale_mask(w: usize, h: usize, mask: &[u8], f: usize) -> Vec<u8> {
     let img = Img { w, h, px: mask.iter().map(|&m| [m as f32 / 255.0, m as f32 / 255.0, m as f32 / 255.0, 1.0]).collect() };
-    upscale4(&img, true).px.iter().map(|p| if p[0] >= 0.5 { 255 } else { 0 }).collect()
+    upscale_smooth(&img, f, true).px.iter().map(|p| (p[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect()
 }
 
 /// Separable box blur of radius `r` (wrapping), applied three times (close to a Gaussian with
@@ -422,15 +715,19 @@ fn blur(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 /// Height map from luminance (0 = mid height): a band-pass, fine detail plus panel-scale
 /// structure, normalised so the strongest 2% of the texture reaches about +-1 (but low-contrast
 /// textures are not boosted past a floor). `gate` 0..1 keeps relief only where the structure
-/// is coherent (straight seams, panel edges), for man-made materials; rock keeps its grain. Dark seams and
+/// is coherent (straight seams, panel edges), for man-made materials; 0 (rock) keeps all large
+/// relief but drops the fine detail. Dark seams and
 /// recesses come out low, bright panels high. Sizes are in texels of `img` relative to 512.
 pub fn height_map(img: &Img, gate: f32) -> Vec<f32> {
     let (w, h) = (img.w, img.h);
     let s = (w.max(h) as f32 / 512.0).max(0.125);
     let l: Vec<f32> = img.px.iter().map(|&p| luma(p) * p[3] + 0.5 * (1.0 - p[3])).collect();
     let r = |x: f32| (x * s).round().max(1.0) as usize;
-    let b1 = blur(&l, w, h, r(1.0));
-    let b2 = blur(&l, w, h, r(4.0));
+    // Rock and concrete: only lumps several source texels wide, or every grain becomes a bump
+    // that sparkles under a moving light.
+    let coarse = 1.0 - gate;
+    let b1 = blur(&l, w, h, r(1.0 + 2.0 * coarse));
+    let b2 = blur(&l, w, h, r(4.0 + 2.0 * coarse));
     let b3 = blur(&l, w, h, r(14.0));
     // Edge coherence from the smoothed structure tensor: 1 along straight seams and panel
     // edges, low on blotches and speckle. Relief is kept where structure is coherent.
@@ -456,7 +753,7 @@ pub fn height_map(img: &Img, gate: f32) -> Vec<f32> {
         (d / tr).powi(2)
     };
     let mut hm: Vec<f32> = (0..l.len())
-        .map(|i| (0.6 * (b1[i] - b2[i]) + (b2[i] - b3[i])) * (1.0 - gate + gate * smoothstep(0.3, 0.75, coherence(i))))
+        .map(|i| ((0.6 - 0.3 * coarse) * (b1[i] - b2[i]) + (b2[i] - b3[i])) * (1.0 - gate + gate * smoothstep(0.3, 0.75, coherence(i))))
         .collect();
     let mut mags: Vec<f32> = hm.iter().map(|v| v.abs()).collect();
     mags.sort_by(f32::total_cmp);
@@ -467,7 +764,7 @@ pub fn height_map(img: &Img, gate: f32) -> Vec<f32> {
         let x = *v / p98;
         *v = (x.signum() * (x.abs() - HEIGHT_THRESHOLD).max(0.0) / (1.0 - HEIGHT_THRESHOLD)).clamp(-1.5, 1.5);
     }
-    blur(&hm, w, h, r(0.75))
+    blur(&hm, w, h, r(0.75 + 1.25 * coarse))
 }
 
 /// Share of the normalised height band-pass treated as flat (see [`height_map`]).
@@ -515,11 +812,6 @@ pub fn downsample(img: &Img, f: usize) -> Img {
     if f <= 1 {
         return img.clone();
     }
-    let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-    let enc = |c: f32| {
-        let c = c.clamp(0.0, 1.0);
-        if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
-    };
     let (w, h) = (img.w / f, img.h / f);
     let mut px = Vec::with_capacity(w * h);
     for y in 0..h {
@@ -529,13 +821,13 @@ pub fn downsample(img: &Img, f: usize) -> Img {
                 for dx in 0..f {
                     let p = img.px[(y * f + dy) * img.w + x * f + dx];
                     for k in 0..3 {
-                        acc[k] += lin(p[k]) * p[3];
+                        acc[k] += to_linear(p[k]) * p[3];
                     }
                     acc[3] += p[3];
                 }
             }
             let a = acc[3] / (f * f) as f32;
-            let un = |v: f32| if acc[3] > 1e-6 { enc(v / acc[3]) } else { 0.0 };
+            let un = |v: f32| if acc[3] > 1e-6 { to_srgb(v / acc[3]) } else { 0.0 };
             px.push([un(acc[0]), un(acc[1]), un(acc[2]), a]);
         }
     }
@@ -546,8 +838,7 @@ pub fn downsample(img: &Img, f: usize) -> Img {
 mod tests {
     use super::*;
 
-    /// A tiling two-tone panel with a seam: the 4x result keeps the size contract, tiles (left
-    /// and right columns match as well as interior neighbours do), stays inside the source's
+    /// A tiling two-tone panel with a seam: the 4x result keeps the size contract, tiles, stays inside the source's
     /// value range (no ringing), and a checkerboard dither is flattened.
     #[test]
     fn upscale_tiles_without_ringing_and_dedither_flattens_checkers() {
@@ -560,17 +851,16 @@ mod tests {
             })
             .collect();
         let img = Img { w, h, px };
-        let up = enhance(&img, Mode::Opaque);
+        let up = enhance_layers(&img, Mode::Opaque, 1.0).0;
         assert_eq!((up.w, up.h), (64, 64));
         for p in &up.px {
-            assert!(p[0] >= 0.1 - 1e-4 && p[0] <= 0.8 + 1e-4, "ringing: {}", p[0]);
+            assert!(p[0] >= 0.1 * 0.92 - 1e-4 && p[0] <= 0.8 * 1.06 + 1e-4, "ringing: {}", p[0]);
         }
-        // Wrap seam: the jump between the last and first column is no bigger than the biggest
-        // jump anywhere else in that row.
-        let row = 20;
-        let jump = |a: usize, b: usize| (up.px[row * 64 + a][0] - up.px[row * 64 + b][0]).abs();
-        let inner = (0..63).map(|x| jump(x, x + 1)).fold(0.0f32, f32::max);
-        assert!(jump(63, 0) <= inner + 1e-4);
+        // Tiling: scrolling the source by some texels only scrolls the result, so the wrap seam is
+        // treated like any other place.
+        let plain = enhance_layers(&img, Mode::Opaque, 0.0).0;
+        let moved = roll(&enhance_layers(&roll(&img, 5, 3, true), Mode::Opaque, 0.0).0, -20, -12, true);
+        assert!(plain.px.iter().zip(&moved.px).all(|(a, b)| (a[0] - b[0]).abs() < 1e-3));
 
         let checker = Img {
             w: 8,
@@ -580,5 +870,24 @@ mod tests {
         let d = dedither(&checker, 1.0, true);
         let spread = d.px.iter().map(|p| p[0]).fold(f32::MIN, f32::max) - d.px.iter().map(|p| p[0]).fold(f32::MAX, f32::min);
         assert!(spread < 0.02, "checker spread after dedither {spread}");
+    }
+
+    /// Seen from far enough for mips, the enhanced texture is the original: averaging each 4x4
+    /// block (in linear light) gives the source back, grain and all.
+    #[test]
+    fn enhanced_texture_averages_back_to_the_source() {
+        let (w, h) = (32, 32);
+        let px = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let grain = fnv1a(&[&[x as u8, y as u8]]) % 64;
+                let v = if x % 16 == 3 || y == 20 { 0.12 } else { 0.4 + grain as f32 / 640.0 };
+                [v, v * 0.9, v * 0.7, 1.0]
+            })
+            .collect();
+        let img = Img { w, h, px };
+        let back = downsample(&enhance_layers(&img, Mode::Opaque, 1.0).0, 4);
+        let err = back.px.iter().zip(&img.px).map(|(a, b)| (a[0] - b[0]).abs()).sum::<f32>() / (w * h) as f32;
+        assert!(err < 0.015, "mean error {err}");
     }
 }
