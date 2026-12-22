@@ -264,6 +264,38 @@ fn coincident_vertices_merge_and_edge_spawn_moves_inside() {
     assert_eq!(report.counts.get("spawn_nudged_off_cell_edge"), Some(&1));
 }
 
+/// Palette entry 0 (blue) and 1 (magenta) are colour keys: whatever the orientation and use, no
+/// opaque texel keeps one, strays take their surroundings' colour, and skies never glow.
+#[test]
+fn colour_keys_never_survive_and_skies_have_no_glow() {
+    use crate::shapes::{synthetic_file, ShapesFile};
+    use crate::tex::{Orient, TexKey, TextureSource};
+    let clut = [[0, 0, 0xffff], [0xffff, 0, 0xffff], [0x6000, 0x6000, 0x6000], [0xffff, 0xffff, 0xffff]];
+    let n = 32usize;
+    // Grey with a white lamp, a see-through hole, and stray texels of both keys.
+    let texels: Vec<u8> = (0..n * n)
+        .map(|i| match (i % n, i / n) {
+            (4..=11, 4..=11) => 3,
+            (18..=28, 18..=28) => 0,
+            (20, 5) => 0,
+            (15, 15) | (24, 8) => 1,
+            _ => 2,
+        })
+        .collect();
+    let src = TextureSource::new(ShapesFile::parse(synthetic_file(n as i16, n as i16, true, false, &texels, &clut)).unwrap());
+    for orient in [Orient::WallPlain, Orient::Wall, Orient::Floor, Orient::Sky] {
+        for cutout in [false, true] {
+            let r = src.get(TexKey { desc: 17 << 8, orient, cutout }).unwrap();
+            for p in r.rgba.chunks(4).filter(|p| p[3] > 0) {
+                assert!(p[0] == p[1] && p[1] == p[2], "{orient:?}: coloured texel {p:?}");
+            }
+            assert_eq!(r.rgba.chunks(4).filter(|p| p[3] == 0).count(), if cutout { 122 } else { 0 });
+            assert_eq!(r.rgba.chunks(4).filter(|p| p[..3] == [0, 0, 0] && p[3] > 0).count(), if cutout { 0 } else { 121 });
+            assert_eq!(r.glow.is_some(), orient != Orient::Sky);
+        }
+    }
+}
+
 /// Glow extraction keeps a solid lamp-sized white block on a dark wall and ignores isolated
 /// white dither speckle (and a material without `glow` still loads: the field is optional).
 #[test]
@@ -278,7 +310,7 @@ fn glow_mask_keeps_lamps_and_ignores_speckle() {
         let v = if lamp || speck { 255 } else { 40 };
         px.copy_from_slice(&[v, v, v, 255]);
     }
-    let mask = crate::tex::glow_mask(w, h, &rgba).expect("the lamp qualifies");
+    let mask = crate::glow::detect(w, h, &rgba).expect("the lamp qualifies").mask;
     for (i, &m) in mask.iter().enumerate() {
         let (x, y) = (i % w, i / w);
         let lamp = (10..18).contains(&x) && (20..26).contains(&y);
@@ -290,7 +322,7 @@ fn glow_mask_keeps_lamps_and_ignores_speckle() {
             px.copy_from_slice(&[40, 40, 40, 255]);
         }
     }
-    assert!(crate::tex::glow_mask(w, h, &rgba).is_none());
+    assert!(crate::glow::detect(w, h, &rgba).is_none());
 
     let level = sl_map::Level::from_json(
         r#"{"version":1,"name":"t","vertices":[],"cells":[],"materials":[{"name":"m","color":[1,1,1],"texture":"a.png"}]}"#,

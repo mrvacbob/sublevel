@@ -138,10 +138,12 @@ pub struct Stats {
     pub spec: f32,
     /// Share of texels with almost no gradient.
     pub flat: f32,
-    pub glow: f32,
+    /// Share of the texture that is lit screen (terminals, readouts), not lamps.
+    pub screen: f32,
+    pub molten: bool,
 }
 
-fn hsv(p: &[u8]) -> (f32, f32, f32) {
+pub(crate) fn hsv(p: &[u8]) -> (f32, f32, f32) {
     let [r, g, b] = [p[0], p[1], p[2]].map(|v| v as f32 / 255.0);
     let mx = r.max(g).max(b);
     let mn = r.min(g).min(b);
@@ -159,9 +161,9 @@ fn hsv(p: &[u8]) -> (f32, f32, f32) {
     (h, s, mx)
 }
 
-pub fn stats(w: usize, h: usize, rgba: &[u8], glow: Option<&[u8]>) -> Stats {
+pub fn stats(w: usize, h: usize, rgba: &[u8], glow: Option<&crate::tex::Glow>) -> Stats {
     let n = w * h;
-    let mut st = Stats::default();
+    let mut st = Stats { screen: glow.map_or(0.0, |g| g.screen), molten: glow.is_some_and(|g| g.molten), ..Default::default() };
     if n == 0 || rgba.len() < n * 4 {
         return st;
     }
@@ -277,7 +279,6 @@ pub fn stats(w: usize, h: usize, rgba: &[u8], glow: Option<&[u8]>) -> Stats {
     st.noise = (extrema as f32 / cnt / 0.22).min(1.5);
     st.flat = flat as f32 / cnt;
     st.spec = hi_cnt as f32 / cnt;
-    st.glow = glow.map_or(0.0, |g| g.iter().filter(|&&m| m != 0).count() as f32 / cnt);
     st
 }
 
@@ -311,7 +312,7 @@ pub fn scores(s: &Stats, u: &Usage) -> [f32; 9] {
     // grainy rock reads about 1.
     let noise = (s.noise / 0.25).min(1.0);
     let contrast = (s.std_l / 0.2).min(1.0);
-    let glowing = (s.glow * 20.0).min(1.0);
+    let glowing = (s.screen * 20.0).min(1.0);
     // Regular structure: axis-aligned panel lines, or straight lines in any one direction.
     let structure = s.axis.max(0.35 + 0.65 * s.oriented);
     let bare_metal = 1.1 * (1.0 - sat) + 0.9 * structure + 0.6 * s.lines + 6.0 * s.spec.min(0.15) + 0.5 * platform + 0.3 * ceil
@@ -327,7 +328,7 @@ pub fn scores(s: &Stats, u: &Usage) -> [f32; 9] {
     let organic = 2.2 * s.green.min(0.6) + 1.2 * s.brown * noise + 1.0 * s.warm * noise * (1.0 - s.axis) + 0.4 * (1.0 - s.axis) - 1.0;
     let glass = 1.6 * middle * (1.0 - noise) + 0.6 * s.blue * s.flat - 0.8;
     let liquid_s = 3.0 * liquid + 1.6 * anim * (1.0 - 2.0 * s.lines).max(0.0) + 0.3 * s.blue * noise - 0.6 * s.lines - 0.4;
-    let screen = 5.0 * s.glow.min(0.4) + 0.5 * glowing * sat * (1.0 - s.mean_l) + 0.3 * glowing * (u.mean_light() - 0.6).max(0.0)
+    let screen = 4.0 * s.screen.min(0.5) + 0.5 * glowing * sat * (1.0 - s.mean_l) + 0.3 * glowing * (u.mean_light() - 0.6).max(0.0)
         - 0.5 * floor
         - 0.6;
     let other = -0.2;
@@ -344,9 +345,9 @@ pub fn decide(sc: &[f32; 9], s: &Stats, u: &Usage) -> Guess {
     let (roughness, metalness, normal_strength) = match KINDS[k] {
         "bare_metal" => (0.42 + 0.3 * noise, 0.8, 0.8),
         "painted_metal" => (0.5 + 0.3 * noise, 0.2, 0.8),
-        "stone" => (0.80 + 0.15 * noise, 0.0, 1.1),
-        "concrete" => (0.88, 0.0, 0.6),
-        "organic" => (0.55 + 0.3 * noise, 0.0, 0.9),
+        "stone" => (0.88 + 0.10 * noise, 0.0, 0.8),
+        "concrete" => (0.92, 0.0, 0.4),
+        "organic" => (0.55 + 0.3 * noise, 0.0, 0.7),
         "glass" => (0.08, 0.0, 0.1),
         "liquid" => (0.10, 0.0, 0.0),
         "screen" => (0.25, 0.0, 0.25),
@@ -369,6 +370,12 @@ pub fn classify(items: &[(String, Stats, Usage)]) -> HashMap<String, Guess> {
         }
         e.1 += 1;
     }
+    // Share of each collection that looks like stone or concrete on its own.
+    let rock = |sc: &[f32; 9]| sc[2].max(sc[3]) >= sc.iter().copied().fold(f32::MIN, f32::max);
+    let mut rocks: HashMap<Option<u32>, usize> = HashMap::new();
+    for ((k, _, _), sc) in items.iter().zip(&raw) {
+        *rocks.entry(collection_of(k)).or_default() += rock(sc) as usize;
+    }
     items
         .iter()
         .zip(&raw)
@@ -381,8 +388,14 @@ pub fn classify(items: &[(String, Stats, Usage)]) -> HashMap<String, Guess> {
                     blended[i] = 0.8 * sc[i] + 0.2 * others;
                 }
             }
+            // Columns and carved slabs in a masonry set have the straight lines of metal panels:
+            // there, metal needs clearly better evidence, or marble gets a metallic sparkle.
+            if rocks[&collection_of(k)] * 2 >= n && n >= 8 {
+                blended[0] -= 0.5;
+                blended[1] -= 0.3;
+            }
             // Hard usage evidence wins over image statistics.
-            if u.liquid > 0 {
+            if u.liquid > 0 || s.molten {
                 blended[6] += 10.0;
             }
             (k.clone(), decide(&blended, s, u))
