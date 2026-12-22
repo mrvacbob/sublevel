@@ -15,17 +15,15 @@ pub const PER_UPDATE: u32 = 1 << 18;
 pub const SLOTS: u32 = 64;
 const SLOT_STRIDE: u64 = 256;
 /// Cells measured below this share of their (lifted) authored light get the rest as ambient.
-const AMB_SHARE: f32 = 1.0;
+const AMB_SHARE: f32 = 0.95;
 /// Least light, as a share of the authored light (`GI_FLOOR` in scene_gi.wgsl), and how far
 /// ambient occlusion takes it down (`GI_FLOOR_AO`).
-const FLOOR: f32 = 1.0;
-const FLOOR_AO: f32 = 0.6;
+const FLOOR: f32 = 0.85;
+const FLOOR_AO: f32 = 0.45;
 /// Ambient occlusion on the bounce light (`GI_AO_IND` in scene_gi.wgsl).
-const AO_IND: f32 = 1.0;
+const AO_IND: f32 = 0.85;
 /// ... and on the soft emitters (`GI_AO_SOFT`).
-const AO_SOFT: f32 = 0.8;
-/// ... and on the hard emitters (`GI_AO_HARD`).
-const AO_HARD: f32 = 0.35;
+const AO_SOFT: f32 = 0.5;
 /// Ambient occlusion as the scene shader applies it (contrast curve).
 fn ao_curve(ao: f32) -> f32 {
     let a = ((ao - 0.2) / 0.75).clamp(0.0, 1.0);
@@ -634,8 +632,7 @@ impl GiGpu {
                 let ao = ao_curve(f(x[k]));
                 let aoi = 1.0 + AO_IND * (ao - 1.0);
                 let aod = 1.0 + AO_SOFT * (ao - 1.0);
-                let aoh = 1.0 + AO_HARD * (ao - 1.0);
-                let mut rgb: [f32; 3] = std::array::from_fn(|j| f(d[k + j]) * aod + f(x[k + 1 + j]) * aoh + f(i[k + j]) * aoi);
+                let mut rgb: [f32; 3] = std::array::from_fn(|j| f(d[k + j]) * aod + f(x[k + 1 + j]) + f(i[k + j]) * aoi);
                 if let Some((dir, col)) = self.cal.sun {
                     let s = f(d[k + 3]) * normal.dot(dir).max(0.0);
                     for j in 0..3 {
