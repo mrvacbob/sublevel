@@ -165,6 +165,9 @@ impl TextureSource {
         let cut = bm.rle || key.cutout;
         let mut rgba = vec![0u8; w * h * 4];
         let mut keys = vec![false; w * h];
+        // Texels of the see-through colour (index 0, when it is one of the usual keys).
+        let blue_key = table.first().is_some_and(|&c| is_key(0, c));
+        let mut holes = vec![false; w * h];
         for y in 0..h {
             for x in 0..w {
                 // Source image coordinates for output pixel (x, y).
@@ -176,6 +179,7 @@ impl TextureSource {
                 };
                 let idx = bm.at(sx, sy);
                 let px = &mut rgba[(y * w + x) * 4..][..4];
+                holes[y * w + x] = idx == 0 && blue_key;
                 if idx == 0 && cut {
                     continue;
                 }
@@ -184,6 +188,9 @@ impl TextureSource {
                 px[3] = 255;
                 keys[y * w + x] = is_key(idx as usize, c);
             }
+        }
+        for i in despill(w, h, &mut rgba, &holes) {
+            if cut { rgba[i * 4..i * 4 + 4].fill(0) } else { keys[i] = true }
         }
         clean_keys(w, h, &mut rgba, &keys);
         let (mut sum, mut n) = ([0f64; 3], 0f64);
@@ -224,6 +231,71 @@ fn is_key(index: usize, c: [u8; 3]) -> bool {
         1 => c[0] > 240 && c[1] < 16 && c[2] > 240,
         _ => false,
     }
+}
+
+/// Remove blue left around the holes of a see-through texture by art that was scaled or smoothed
+/// against its blue key. Acts only where that is clearly what happened: a modest share of blue
+/// texels, nearly all next to a hole, in a texture that is otherwise not blue. Darker ones take
+/// the colour of the art around them; the rest are mostly key, and their indices are returned for
+/// the caller to treat as holes.
+fn despill(w: usize, h: usize, rgba: &mut [u8], hole: &[bool]) -> Vec<usize> {
+    let n = w * h;
+    let around = |i: usize, r: isize| {
+        let (x, y) = ((i % w) as isize, (i / w) as isize);
+        (-r..=r).flat_map(move |dy| {
+            (-r..=r).map(move |dx| ((y + dy).rem_euclid(h as isize) as usize) * w + (x + dx).rem_euclid(w as isize) as usize)
+        })
+    };
+    let art = |i: usize| !hole[i] && rgba[i * 4 + 3] >= 128;
+    let blue = |i: usize| {
+        let [r, g, b] = [rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]].map(|v| v as u32);
+        art(i) && b > 30 && 2 * b > 3 * r && 4 * b > 5 * g
+    };
+    let mut spill: Vec<bool> = (0..n).map(blue).collect();
+    let near: Vec<bool> = (0..n).map(|i| spill[i] && around(i, 2).any(|j| hole[j])).collect();
+    let (count, close) = (spill.iter().filter(|&&s| s).count(), near.iter().filter(|&&s| s).count());
+    let (mut rest, mut m) = ([0u64; 3], 0usize);
+    for i in (0..n).filter(|&i| art(i) && !spill[i]) {
+        for c in 0..3 {
+            rest[c] += rgba[i * 4 + c] as u64;
+        }
+        m += 1;
+    }
+    let total = count + m;
+    if count * 100 < total || count * 10 > total * 3 || close * 5 < count * 4 || rest[2] * 6 > rest[0].max(rest[1]) * 7 {
+        return Vec::new();
+    }
+    let gone: Vec<usize> = (0..n).filter(|&i| near[i] && rgba[i * 4 + 2] > 90).collect();
+    let mut open = hole.to_vec();
+    for &i in &gone {
+        open[i] = true;
+        spill[i] = false;
+    }
+    // Grow the surrounding art over the rest, ring by ring.
+    loop {
+        let mut done = Vec::new();
+        for i in (0..n).filter(|&i| spill[i]) {
+            let (mut acc, mut k) = ([0u32; 3], 0u32);
+            for j in around(i, 1).filter(|&j| !spill[j] && !open[j] && rgba[j * 4 + 3] >= 128) {
+                for c in 0..3 {
+                    acc[c] += rgba[j * 4 + c] as u32;
+                }
+                k += 1;
+            }
+            if k > 0 {
+                done.push((i, acc.map(|v| (v / k) as u8)));
+            }
+        }
+        if done.is_empty() {
+            break;
+        }
+        for (i, c) in done {
+            rgba[i * 4..i * 4 + 3].copy_from_slice(&c);
+            spill[i] = false;
+        }
+    }
+    // Specks with no art next to them are key too.
+    (0..n).filter(|&i| spill[i]).chain(gone).collect()
 }
 
 /// Replace opaque colour-key texels (`key` true). Strays (specks, border lines) take the colour
@@ -470,4 +542,34 @@ pub fn contact_sheet(items: &[Rc<Rendered>], cols: usize, cell: usize) -> Vec<u8
         }
     }
     encode_png(w, h, &img)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Blue left between brown art and a hole goes away; a texture that is blue by design stays.
+    #[test]
+    fn despill_removes_blue_fringes_but_not_blue_art() {
+        let (w, h) = (16, 16);
+        let hole: Vec<bool> = (0..w * h).map(|i| i % w < 4).collect();
+        let paint = |fringe_to: usize| -> Vec<u8> {
+            (0..w * h)
+                .flat_map(|i| match i % w {
+                    x if x < 4 => [0, 0, 0, 0],
+                    x if x == 4 && i / w < fringe_to => [28, 88, 150, 255],
+                    x if x == 5 && i / w < fringe_to => [20, 24, 60, 255],
+                    _ if fringe_to > h => [28, 88, 150, 255],
+                    _ => [120, 70, 60, 255],
+                })
+                .collect()
+        };
+        let mut px = paint(h);
+        let gone = despill(w, h, &mut px, &hole);
+        assert_eq!(gone.len(), h, "the bright column is key");
+        assert_eq!(px[5 * 4..5 * 4 + 3], [120, 70, 60], "the dark column takes the art's colour");
+        let mut blue = paint(h + 1);
+        let before = blue.clone();
+        assert!(despill(w, h, &mut blue, &hole).is_empty() && blue == before);
+    }
 }

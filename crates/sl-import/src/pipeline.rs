@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Bump when the enhancement output changes, to invalidate the cache.
-const CACHE_VERSION: &[u8] = b"sl-enhance-v24";
+const CACHE_VERSION: &[u8] = b"sl-enhance-v25";
 /// Normal map slope gain at material strength 1.
 const NORMAL_GAIN: f32 = 3.0;
 

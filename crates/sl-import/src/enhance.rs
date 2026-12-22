@@ -584,7 +584,12 @@ fn resize(img: &Img, w: usize, h: usize) -> Img {
 pub fn enhance_sky(src: &Img) -> Img {
     let d = smooth_sky(src);
     let (w, h) = ((4 * src.w).min(MAX_OUT), (4 * src.h).min(MAX_OUT));
-    let f = if src.w >= 2 * MAX_OUT { 1 } else if src.w >= MAX_OUT { 2 } else { 4 };
+    // By the longer side: the filters work at twice this scale, so a huge sheet must not grow.
+    let f = match src.w.max(src.h) {
+        n if n >= 2 * MAX_OUT => 1,
+        n if n >= MAX_OUT => 2,
+        _ => 4,
+    };
     // Hard edges where there is contrast (ridges, buildings, stars), smooth ramps elsewhere.
     let mut up = upscale_smooth(&d, f, false);
     if f > 1 {
@@ -598,7 +603,7 @@ pub fn enhance_sky(src: &Img) -> Img {
                     lo = lo.min(l);
                     hi = hi.max(l);
                 }
-                let t = smoothstep(0.08, 0.2, hi - lo);
+                let t = smoothstep(0.03, 0.1, hi - lo);
                 let i = y * up.w + x;
                 let c = crisp.px[i];
                 for k in 0..3 {
@@ -620,6 +625,9 @@ pub fn enhance_sky(src: &Img) -> Img {
     out
 }
 
+/// Share of the mid-size detail lost to dither removal that is put back.
+const SKY_DETAIL: f32 = 1.0;
+
 /// Dither removal for skies: a 7x7 average weighted by similarity in a blurred guide (so dither
 /// doesn't count as contrast but silhouettes do), with isolated bright outliers (stars) put back.
 fn smooth_sky(src: &Img) -> Img {
@@ -629,6 +637,8 @@ fn smooth_sky(src: &Img) -> Img {
         for y in 0..h {
             for x in 0..w {
                 let g0 = guide.map(|g| g.at(x, y, false));
+                // Palette steps, and so both dither and drawing, are finer in the dark.
+                let range = 0.045 * g0.map_or(1.0, |c| (luma(c) / 0.25).clamp(0.3, 1.0));
                 let (mut acc, mut sum) = ([0f32; 3], 0f32);
                 for dy in -r..=r {
                     for dx in -r..=r {
@@ -637,7 +647,7 @@ fn smooth_sky(src: &Img) -> Img {
                         if let (Some(g), Some(c)) = (guide, g0) {
                             let q = g.at(x + dx, y + dy, false);
                             let d2 = (0..3).map(|k| (q[k] - c[k]).powi(2)).sum::<f32>();
-                            wgt *= (-d2 / (2.0 * 0.045 * 0.045)).exp();
+                            wgt *= (-d2 / (2.0 * range * range)).exp();
                         }
                         for k in 0..3 {
                             acc[k] += p[k] * wgt;
@@ -668,10 +678,23 @@ fn smooth_sky(src: &Img) -> Img {
                     }
                 }
             }
-            let t = smoothstep(3.0, 5.0, dev[i] / (s / n + 0.003));
+            // Dense star fields have no quiet surroundings to stand out from: on dark sky, any
+            // texel far brighter than its neighbourhood counts too.
+            let dark = 1.0 - smoothstep(0.06, 0.14, luma(out.px[i]));
+            let t = smoothstep(3.0, 5.0, dev[i] / (s / n + 0.003)).max(dark * smoothstep(0.035, 0.08, dev[i]));
             for k in 0..3 {
                 out.px[i][k] += (src.px[i][k] - out.px[i][k]) * t;
             }
+        }
+    }
+    // Put back drawing the filter took for dither (craters, cloud texture): what it removed,
+    // blurred just enough that checkerboards cancel, where that leaves something.
+    let removed = Img { w: src.w, h: src.h, px: src.px.iter().zip(&out.px).map(|(a, b)| std::array::from_fn(|k| a[k] - b[k])).collect() };
+    let detail = gather(&removed, 1, 0.75, None);
+    for (o, d) in out.px.iter_mut().zip(&detail.px) {
+        let t = SKY_DETAIL * smoothstep(0.004, 0.016, luma(*d).abs());
+        for k in 0..3 {
+            o[k] = (o[k] + d[k] * t).clamp(0.0, 1.0);
         }
     }
     out
@@ -692,20 +715,22 @@ fn blur(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     let mut cur = v.to_vec();
     let mut tmp = vec![0f32; v.len()];
     let n = (2 * r + 1) as f32;
+    // -r, wrapped (r may exceed a narrow texture's size).
+    let (rw, rh) = (w - r % w, h - r % h);
     for _ in 0..3 {
         for y in 0..h {
             let row = &cur[y * w..(y + 1) * w];
-            let mut s: f32 = (0..=2 * r).map(|k| row[(k + w * 4 - r) % w]).sum();
+            let mut s: f32 = (0..=2 * r).map(|k| row[(k + rw) % w]).sum();
             for x in 0..w {
                 tmp[y * w + x] = s / n;
-                s += row[(x + r + 1) % w] - row[(x + w * 4 - r) % w];
+                s += row[(x + r + 1) % w] - row[(x + rw) % w];
             }
         }
         for x in 0..w {
-            let mut s: f32 = (0..=2 * r).map(|k| tmp[((k + h * 4 - r) % h) * w + x]).sum();
+            let mut s: f32 = (0..=2 * r).map(|k| tmp[((k + rh) % h) * w + x]).sum();
             for y in 0..h {
                 cur[y * w + x] = s / n;
-                s += tmp[((y + r + 1) % h) * w + x] - tmp[((y + h * 4 - r) % h) * w + x];
+                s += tmp[((y + r + 1) % h) * w + x] - tmp[((y + rh) % h) * w + x];
             }
         }
     }
