@@ -932,11 +932,35 @@ impl PtScene {
     }
 }
 
-/// Cell of a level position, for tests.
 #[cfg(test)]
-fn sees(flood: &Flood, p: Vec3, cell: u32) -> Vec<u32> {
-    let mut seen = vec![false; flood.level.cells.len()];
-    let mut out = Vec::new();
-    flood.from_point(p, cell as usize, Vec3::ZERO, &mut seen, &mut out);
-    out
+mod tests {
+    use super::*;
+
+    /// Two rooms share the same space in overlap.json (cells 12-14 and 15-17): their geometry must
+    /// be in different ray layers, and light starting in one must never reach the other except
+    /// around through the corridor.
+    #[test]
+    fn overlapping_rooms_stay_apart() {
+        let json = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../levels/overlap.json")).expect("level");
+        let level = Level::from_json(&json).expect("parses");
+        let (layer, clashes) = ray_layers(&level);
+        assert_eq!(clashes, 0);
+        for a in 12..15 {
+            for b in 15..18 {
+                assert_ne!(layer[a], layer[b], "cells {a} and {b} overlap");
+            }
+        }
+        let flood = Flood::new(&level);
+        for (from, others) in [(13usize, 15..18u32), (16, 12..15)] {
+            let c = &level.cells[from];
+            let pts = lights::cell_points(&level, c);
+            let mid = pts.iter().copied().sum::<Vec2>() / pts.len() as f32;
+            let p = w3(mid, c.floor_h as f32 + 2000.0);
+            let mut seen = vec![false; level.cells.len()];
+            let mut out = Vec::new();
+            flood.from_point(p, from, Vec3::ZERO, &mut seen, &mut out);
+            assert!(out.len() > 1, "light leaves cell {from}");
+            assert!(!out.iter().any(|c| others.contains(c)), "light from cell {from} reaches {out:?}");
+        }
+    }
 }
