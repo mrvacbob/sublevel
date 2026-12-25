@@ -37,9 +37,9 @@ const HISTORY_MOVE: u32 = 12;
 const SETTLE: u32 = 24;
 /// Exposure: middle brightness aimed for, how far toward it, and its limits. The exponent keeps
 /// dark places darker than bright ones.
-const EXPO_KEY: f32 = 0.11;
-const EXPO_POWER: f32 = 0.78;
-const EXPO_RANGE: [f32; 2] = [0.4, 8.0];
+const EXPO_KEY: f32 = 0.10;
+const EXPO_POWER: f32 = 0.7;
+const EXPO_RANGE: [f32; 2] = [0.4, 7.0];
 /// Share of the way the exposure moves per frame.
 const EXPO_RATE: f32 = 0.05;
 /// Sun's angular radius, radians.
@@ -842,7 +842,6 @@ impl PtGpu {
         };
         queue.write_buffer(&self.block_buf, 0, bytemuck::cast_slice(&list));
         for _ in 0..sweeps {
-            if self.frame > 0 && std::env::var("SL_PT_SKIP").unwrap_or_default().contains("cache") { break; } //TMP
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("pt cache"), timestamp_writes: None });
                 pass.set_pipeline(&self.update_pipe);
@@ -872,9 +871,7 @@ impl PtGpu {
             _ => (gx, gy),
         };
         // One pass per step: wgpu orders the texture accesses between dispatches.
-        let skip = std::env::var("SL_PT_SKIP").unwrap_or_default(); //TMP
         let mut run = |label: &'static str, pipe: &wgpu::ComputePipeline, bg: &wgpu::BindGroup, x, y| {
-            if skip.contains(label.trim_start_matches("pt ")) { return; } //TMP
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, &self.common_bg, &[]);

@@ -303,6 +303,12 @@ pub struct Look {
     /// changing one mode's look leaves the others alone.
     pub bands_traced: u32,
     pub recede_traced: bool,
+    /// Inferred lights: least light on a surface, as a share of its authored light. 0 lets rooms
+    /// no lamp reaches go black; about 0.85 keeps every room as bright as authored.
+    pub light_floor: f32,
+    /// Camera fill light (`headlight`) in inferred and traced lights, for finding the way in the
+    /// dark. Authored light always has it.
+    pub fill: bool,
     /// Work per pixel of traced lights.
     pub pt_quality: PtQuality,
 }
@@ -371,6 +377,8 @@ impl Default for Look {
             props: true,
             bands_traced: 0,
             recede_traced: false,
+            light_floor: 0.4,
+            fill: false,
             pt_quality: PtQuality::Medium,
         }
     }
@@ -1958,19 +1966,28 @@ impl Renderer {
 
         let on = |b: bool| if b { 1.0 } else { 0.0 };
         let vp = camera.view_proj(aspect);
+        // Share of the authored look's black-lifting terms (ambient floor, camera fill, haze) that
+        // stays: inferred light scales them with its floor, traced light has none.
+        let lift = match look.lights {
+            _ if traced => 0.0,
+            _ if inferred => (look.light_floor / gi_gpu::FLOOR).clamp(0.0, 1.0),
+            _ => 1.0,
+        };
+        let fill = if look.fill { 1.0 } else { lift };
+        let haze_k = if traced { 1.0 } else { lift };
         let globals = Globals {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
             cam_pos: [camera.pos.x, camera.pos.y, camera.pos.z, look.time],
-            haze: [look.haze_color[0], look.haze_color[1], look.haze_color[2], look.haze_density],
-            look0: [if traced { look.bands_traced } else { look.bands } as f32, look.ambient, look.headlight, look.headlight_range],
+            haze: [look.haze_color[0] * haze_k, look.haze_color[1] * haze_k, look.haze_color[2] * haze_k, look.haze_density],
+            look0: [if traced { look.bands_traced } else { look.bands } as f32, look.ambient * lift, look.headlight * fill, look.headlight_range],
             look1: [look.recede_distance, on(if traced { look.recede_traced } else { look.recede }), on(look.textures), self.lights.len() as f32],
             warm: [look.warm_key[0], look.warm_key[1], look.warm_key[2], look.warm_strength],
             look2: [on(look.bright_bands), look.bright_threshold, BRIGHT_STEPS as f32, look.bright_top],
             look3: [look.headlight_falloff, on(look.shadow_style), on(look.glow && look.textures), look.glow_gain],
             look4: [look.desat_amount, look.desat_start, look.dim_floor, on(inferred && look.shadows && self.light_info.ray_query)],
             look5: [on(look.materials && look.textures), self.debug_output as u32 as f32, on(transparent), on(inferred || traced)],
-            look6: underwater.map_or([0.0; 4], |m| [m.color[0], m.color[1], m.color[2], 0.0]),
+            look6: underwater.map_or([0.0, 0.0, 0.0, look.light_floor], |m| [m.color[0], m.color[1], m.color[2], look.light_floor]),
             look7: underwater.map_or([0.0, -1.0, 0.0, self.first_sky as f32], |m| [m.height, m.kind as f32, 1.0, self.first_sky as f32]),
             bright_tint: [look.bright_tint[0], look.bright_tint[1], look.bright_tint[2], self.sky_layer.map_or(-1.0, |l| l as f32)],
         };

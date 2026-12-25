@@ -18,8 +18,9 @@ struct GOut {
 // Exposure: x.
 @group(3) @binding(30) var<storage, read> pt_expo: array<vec4<f32>>;
 
-// Ambient light of last resort (cool), so nothing is ever exactly black.
-const PT_AMBIENT: vec3<f32> = vec3<f32>(0.0045, 0.0058, 0.0085);
+// Ambient light of last resort: none, what no light reaches is black (the camera fill, `Look::fill`,
+// is there for finding the way).
+const PT_AMBIENT: vec3<f32> = vec3<f32>(0.0);
 // The sky is drawn this much brighter than its image, to sit right next to sunlit surfaces.
 const PT_SKY_LOOK: f32 = 1.2;
 
@@ -186,7 +187,9 @@ fn pt_grade(c0: vec3<f32>, dist: f32) -> vec3<f32> {
     let far = g.look1.y * smoothstep(g.look4.y, g.look1.x, dist);
     var c = mix(c0, vec3<f32>(luma(c0)), g.look4.x * 0.6 * far);
     c *= mix(1.0, g.look4.z, far);
-    return mix(c, g.haze.rgb * 0.5, 1.0 - exp(-g.haze.a * 0.4 * dist));
+    // Haze glows only as far as there is light in it: black stays black.
+    let glow = clamp(luma(c0) * 20.0, 0.0, 1.0);
+    return mix(c, g.haze.rgb * (0.5 * glow), 1.0 - exp(-g.haze.a * 0.4 * dist));
 }
 
 // SL_PT_SHOW: 1 direct light, 2 bounced light, 3 radiance cache, 4 ray check (a ray from the eye
@@ -300,7 +303,10 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
     if dbg == 1u {
         return vec4<f32>(albedo, 1.0);
     }
-    c = pt_grade(c * ex, dist);
+    // Camera fill, on what is dark only.
+    let dark = clamp(1.0 - 2.5 * max(e.r, max(e.g, e.b)) * ex, 0.0, 1.0);
+    let head = g.look0.z * 0.3 * dark * pow(clamp(1.0 - dist / max(g.look0.w, 1e-3), 0.0, 1.0), g.look3.x) * (0.4 + 0.6 * max(dot(ns, -normalize(ray)), 0.0));
+    c = pt_grade(c * ex + albedo * head, dist);
     c += emit * glow_ex;
     return vec4<f32>(c, 1.0);
 }

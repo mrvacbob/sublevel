@@ -9,6 +9,7 @@
 //!                                     [--transparent on|off] [--lights authored|inferred|traced]
 //!                                     [--quality low|medium|high]
 //!                                     [--shadows on|off] [--ao on|off] [--props on|off]
+//!                                     [--light-floor 0..1] [--fill on|off]
 //!                                     [--accumulate N] [--sdr] [--frames N]
 //!                                     [--capture-set dir] [--path forward,right,yaw,frames]
 //!
@@ -19,7 +20,8 @@
 //!
 //! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures, H bright
 //! bands, K shadow style, L glow masks, M materials, O transparent pass, X texture set, J light
-//! model: authored, inferred, traced, U shadow rays, Y ambient occlusion, V props); P prints
+//! model: authored, inferred, traced, U shadow rays, Y ambient occlusion, V props,
+//! I camera fill); P prints
 //! the full argument list for the current view. `--time` sets the light-animation clock for
 //! screenshots. `--sdr` forces SDR output in the window (HDR is used when the surface offers
 //! extended-range output). `--frames N` closes the window after N frames.
@@ -33,6 +35,10 @@
 //! is shown otherwise). `--quality` sets its rays per pixel, `--accumulate N` is the number of
 //! frames averaged at the pose. Bands and distance desaturation are off by default in this mode
 //! only; B and G (or the flags) turn them on.
+//!
+//! `--light-floor f`: least light inferred lights leave on a surface, as a share of its authored
+//! light (0 none: rooms no lamp reaches go black). `--fill on` (key I) adds a faint light at the
+//! camera in inferred and traced modes, for finding the way in the dark.
 //!
 //! `--path forward,right,yaw,frames` (with `--screenshot out.png`): after the picture, fly on by
 //! that many map units and radians, writing every frame as out.001.png, ... for judging motion.
@@ -92,7 +98,7 @@ pub fn look_args(look: &Look) -> String {
     let onoff = |b: bool| if b { "on" } else { "off" };
     let bands = if look.bands_now() == 0 { "off".to_string() } else { look.bands_now().to_string() };
     format!(
-        "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --shadow-style {} --glow {} --materials {} --transparent {} --lights {} --shadows {} --ao {} --props {} --time {:.2}",
+        "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --shadow-style {} --glow {} --materials {} --transparent {} --lights {} --shadows {} --ao {} --light-floor {} --fill {} --props {} --time {:.2}",
         look.bloom.name(),
         onoff(look.recede_now()),
         onoff(look.textures),
@@ -104,6 +110,8 @@ pub fn look_args(look: &Look) -> String {
         look.lights.name(),
         onoff(look.shadows),
         onoff(look.ao),
+        look.light_floor,
+        onoff(look.fill),
         onoff(look.props),
         look.time
     )
@@ -334,6 +342,8 @@ fn parse_args() -> Args {
                 a.path = Some(screenshot::PathMove { forward, right, yaw: yaw as f32, frames: frames.clamp(0.0, 10_000.0) as u32 });
             }
             "--shadows" => a.look.shadows = onoff(it.next()),
+            "--light-floor" => a.look.light_floor = num::<f32>(it.next()).clamp(0.0, 1.0),
+            "--fill" => a.look.fill = onoff(it.next()),
             "--ao" => a.look.ao = onoff(it.next()),
             "--props" => a.look.props = onoff(it.next()),
             "--texset" => a.texset = it.next().as_deref().and_then(TexSet::parse).unwrap_or_else(|| usage()),

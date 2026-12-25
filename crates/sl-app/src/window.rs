@@ -397,6 +397,7 @@ impl App {
                     | KeyCode::KeyJ
                     | KeyCode::KeyU
                     | KeyCode::KeyY
+                    | KeyCode::KeyI
                     | KeyCode::KeyV
                     | KeyCode::KeyL => {
                         if let Some(g) = &mut self.gfx {
@@ -413,6 +414,7 @@ impl App {
                                 KeyCode::KeyJ => l.lights = l.lights.next(),
                                 KeyCode::KeyU => l.shadows = !l.shadows,
                                 KeyCode::KeyY => l.ao = !l.ao,
+                                KeyCode::KeyI => l.fill = !l.fill,
                                 KeyCode::KeyV => l.props = !l.props,
                                 _ => l.textures = !l.textures,
                             }

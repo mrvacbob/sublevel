@@ -33,8 +33,9 @@ const GI_PIXEL_MAX: u32 = 6u;
 // Least width of a band step (band units): keeps the faint ripples of a nearly flat light field
 // from drawing wandering contours, while lamp pools and shadows still step crisply.
 const GI_BAND_SOFT: f32 = 0.05;
-// Least light, as a share of the authored light at the same spot, and how far ambient
-// occlusion takes that down (`FLOOR`, `FLOOR_AO` in gi_gpu.rs).
+// The light floor (a share of the authored light, look6.w) that gives rooms no emitter reaches the
+// whole measured ambient; a lower one scales it down (`FLOOR` in gi_gpu.rs), and how far ambient
+// occlusion takes the floor down (`FLOOR_AO`).
 const GI_FLOOR: f32 = 0.85;
 const GI_FLOOR_AO: f32 = 0.45;
 // Ambient occlusion on the bounce light (`AO_IND` in gi_gpu.rs).
@@ -151,7 +152,7 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
     let d = textureSampleLevel(gi_d, gi_samp, uv, 0.0);
     let ind = textureSampleLevel(gi_i, gi_samp, uv, 0.0);
     let ex = textureSampleLevel(gi_x, gi_samp, uv, 0.0);
-    let amb = textureSampleLevel(gi_a, gi_samp, uv, 0.0).rgb;
+    let amb = textureSampleLevel(gi_a, gi_samp, uv, 0.0).rgb * min(g.look6.w / GI_FLOOR, 1.0);
     // Contrast curve: contact darkening reads, open surfaces stay at 1 (`ao_curve` in gi_gpu.rs).
     let ao1 = clamp((ex.r - 0.2) / 0.75, 0.0, 1.0);
     let ao = select(1.0, ao1 * ao1, gp.post.y > 0.5);

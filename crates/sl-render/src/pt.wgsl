@@ -411,7 +411,9 @@ fn expose(@builtin(local_invocation_index) li: u32) {
         let a = textureLoad(g_albedo, q, 0).rgb;
         let l = pt_lum(e * (0.5 * a + 0.09));
         // Look at the middle of the picture more than at its edges.
-        let w = 1.0 - 0.6 * length(f - 0.5);
+        // And at what is lit more than at the dark: adapting is for the lit parts, a dark room with
+        // one lamp stays dark around it.
+        let w = (1.0 - 0.6 * length(f - 0.5)) * (0.03 + l / (l + 0.02));
         sum += w * log2(clamp(l, 0.0008, 1.5));
         wsum += w;
     }
