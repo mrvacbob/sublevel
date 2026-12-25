@@ -310,6 +310,10 @@ pub struct Look {
     /// Camera fill light (`headlight`) in inferred and traced lights, for finding the way in the
     /// dark. Authored light always has it.
     pub fill: bool,
+    /// Traced lights: skies light the level (sky surfaces, sun, starlight).
+    pub sky_light: bool,
+    /// Traced lights: a faint light carried beside the eye (nearby surfaces only).
+    pub ego: bool,
     /// Work per pixel of traced lights.
     pub pt_quality: PtQuality,
 }
@@ -380,6 +384,8 @@ impl Default for Look {
             recede_traced: false,
             light_floor: 0.4,
             fill: false,
+            sky_light: true,
+            ego: true,
             pt_quality: PtQuality::Medium,
         }
     }
@@ -481,7 +487,8 @@ struct TonemapParams {
     bloom_mode: f32,
     bloom_strength: f32,
     headroom: f32,
-    _pad: [f32; 3],
+    roll_off: f32,
+    _pad: [f32; 2],
 }
 
 struct Targets {
@@ -1943,7 +1950,8 @@ impl Renderer {
                     textures: look.textures,
                     glow: look.glow,
                     glow_gain: look.glow_gain,
-                    sun: true,
+                    sky_light: look.sky_light,
+                    ego: look.ego,
                 },
             );
         }
@@ -2009,7 +2017,8 @@ impl Renderer {
             bloom_strength: if look.bloom == BloomMode::Banded { look.bloom_strength_banded } else { look.bloom_strength }
                 / mips as f32,
             headroom: if self.hdr_output() { look.hdr_headroom.max(1.0) } else { 1.0 },
-            _pad: [0.0; 3],
+            roll_off: on(traced),
+            _pad: [0.0; 2],
         };
         queue.write_buffer(&self.tonemap_buf, 0, bytemuck::bytes_of(&params));
         queue.write_buffer(&self.bloom.params, 0, bytemuck::cast_slice(&[look.bloom_threshold, 0.35, 0.0, 0.0]));

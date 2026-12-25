@@ -31,6 +31,10 @@ struct Pt {
     knobs: vec4<f32>,
     // x glow gain, y textures on, z glow on, w bounce saturation.
     knobs2: vec4<f32>,
+    // Starlight added to the sky's own radiance (before the gain); w 1 when skies light the level.
+    star: vec4<f32>,
+    // Light the player carries: position, strength (0: off).
+    ego: vec4<f32>,
 };
 
 @group(PTG) @binding(20) var<uniform> pt: Pt;
@@ -62,6 +66,11 @@ const CELL_OUTDOOR: u32 = 1u;
 const CELL_SUN: u32 = 2u;
 // How bright an invented lamp looks, as a share of the light it casts (it would clip to flat white).
 const LAMP_LOOK: f32 = 5.0;
+// Light of one source on a surface levels off toward this ("lit" units): a wall right behind a
+// lamp is about as bright as the lamp looks, not hundreds of times the room. (`LIGHT_CAP` in pt.rs)
+const LIGHT_CAP: f32 = 5.0;
+
+const BOUNCE_LIFT: f32 = 0.65;
 
 fn pt_lum(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -123,7 +132,7 @@ struct PtHit {
 fn pt_trace(o: vec3<f32>, d: vec3<f32>, tmax: f32, layer: u32) -> PtHit {
     var l = layer;
     var t0 = 0.0005;
-    for (var k = 0u; k < 32u; k++) {
+    for (var k = 0u; k < 128u; k++) {
         var rq: ray_query;
         rayQueryInitialize(&rq, pt_as, RayDesc(RAY_FLAG_FORCE_OPAQUE, 1u << l, t0, tmax, o, d));
         loop {
@@ -315,7 +324,9 @@ fn pt_direct(x: vec3<f32>, n: vec3<f32>, c: PtCell, ns: u32) -> PtDirect {
         }
         let eb = pt_cells[c.first + li] * 4u;
         let e2 = geo[eb + 2u];
-        let v = w * pt_unit(eb, x, n) * pt_anim(e2, geo[eb + 3u]) * pt_lum(e2.rgb);
+        let sky = (bitcast<u32>(geo[eb + 1u].w) & 15u) == 2u;
+        var v = pt_unit(eb, x, n) * pt_anim(e2, geo[eb + 3u]) * pt_lum(e2.rgb) * select(1.0, pt.star.w, sky);
+        v *= w / (1.0 + v / LIGHT_CAP);
         id[i] = eb;
         val[i] = v;
         total += v;
@@ -360,6 +371,11 @@ fn pt_sun(x: vec3<f32>, n: vec3<f32>, c: PtCell) -> vec3<f32> {
     let t = normalize(cross(sd, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(1e-5, 0.0, 0.0));
     let d = normalize(sd + (t * cos(a) + cross(sd, t) * sin(a)) * r);
     return pt.sun_col.rgb * (ndl * select(0.0, 1.0, pt_trace(x + n * 0.003, d, 1000.0, c.layer).sky));
+}
+
+// Sky light arriving along `d`: the panorama plus starlight, scaled to the level.
+fn pt_sky_light(d: vec3<f32>) -> vec3<f32> {
+    return (pt_sky_look(d, 4.0) + pt.star.rgb) * (pt.misc.x * pt.star.w);
 }
 
 fn pt_sky_look(d: vec3<f32>, lod: f32) -> vec3<f32> {
@@ -429,7 +445,10 @@ fn cache_hit(prim: u32, p: vec3<f32>) -> Cached {
 fn hit_diffuse(h: PtHit, p: vec3<f32>) -> vec3<f32> {
     let c = cache_hit(h.prim, p);
     let al = geo[h.prim].rgb;
-    let a = mix(vec3<f32>(pt_lum(al)), al, pt.knobs2.w);
+    let y = max(pt_lum(al), 1e-4);
+    // Old textures were painted dark for flat full-bright rooms; as reflectances they would swallow
+    // nearly all light at the first bounce. Bounced light sees them paler (0.1 -> 0.22, 0.5 -> 0.63).
+    let a = min(mix(vec3<f32>(y), al, pt.knobs2.w) * pow(y, BOUNCE_LIFT - 1.0), vec3<f32>(0.85));
     return a * (c.direct + c.indirect);
 }
 
@@ -464,6 +483,17 @@ fn lamp_look(cell: u32, p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(core * (LAMP_LOOK * pt_anim(e2, geo[eb + 3u])), 0.0);
 }
 
+// How much a glowing texel stops showing the light that falls on it.
+const GLOW_COVER: f32 = 0.7;
+
+// Glow of a masked texel. Paler parts glow more than in proportion, so a lamp panel keeps the shading
+// painted on it instead of filling up with white.
+fn glow_look(albedo: vec3<f32>, mask: f32) -> vec3<f32> {
+    let m = max(albedo.r, max(albedo.g, albedo.b));
+    // Squared: the mask's stepped rim fades into the lit surface.
+    return albedo * (pt.knobs2.x * 0.85 * mask * mask * (0.3 + 0.7 * m));
+}
+
 // What a mirror ray sees: textured albedo times cached light, plus anything glowing.
 fn hit_look(h: PtHit, p: vec3<f32>, d: vec3<f32>, lod: f32) -> vec3<f32> {
     if h.prim >= PT_BLOCKED {
@@ -490,5 +520,5 @@ fn hit_look(h: PtHit, p: vec3<f32>, d: vec3<f32>, lod: f32) -> vec3<f32> {
     }
     let c = cache_hit(h.prim, p);
     let lamp = lamp_look(bitcast<u32>(p1.w), p, p1.xyz);
-    return albedo * (c.direct + c.indirect) * lamp.w + emit + albedo * (pt.knobs2.x * glow) + lamp.rgb;
+    return albedo * (c.direct + c.indirect) * lamp.w * (1.0 - GLOW_COVER * glow * glow) + emit + glow_look(albedo, glow) + lamp.rgb;
 }

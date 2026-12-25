@@ -10,6 +10,7 @@
 //!                                     [--quality low|medium|high]
 //!                                     [--shadows on|off] [--ao on|off] [--props on|off]
 //!                                     [--light-floor 0..1] [--fill on|off]
+//!                                     [--ego on|off] [--sky-light on|off]
 //!                                     [--accumulate N] [--sdr] [--frames N]
 //!                                     [--capture-set dir] [--path forward,right,yaw,frames]
 //!
@@ -24,7 +25,7 @@
 //! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures, H bright
 //! bands, K shadow style, L glow masks, M materials, O transparent pass, X texture set, J light
 //! model: authored, inferred, traced, U shadow rays, Y ambient occlusion, V props,
-//! / camera fill); P prints
+//! / camera fill, . ego light, comma sky light); P prints
 //! the full argument list for the current view. `--time` sets the light-animation clock for
 //! screenshots. `--sdr` forces SDR output in the window (HDR is used when the surface offers
 //! extended-range output). `--frames N` closes the window after N frames.
@@ -42,6 +43,10 @@
 //! `--light-floor f`: least light inferred lights leave on a surface, as a share of its authored
 //! light (0 none: rooms no lamp reaches go black). `--fill on` (key /) adds a faint light at the
 //! camera in inferred and traced modes, for finding the way in the dark.
+//!
+//! Traced mode only, both on by default: `--ego` (key .) is a faint cool light carried beside the
+//! eye that reaches a few steps; `--sky-light` (key ,) lets every sky surface and the sun light the
+//! level, by the panorama's brightness and colour, down to starlight for star fields.
 //!
 //! `--path forward,right,yaw,frames` (with `--screenshot out.png`): after the picture, fly on by
 //! that many map units and radians, writing every frame as out.001.png, ... for judging motion.
@@ -102,7 +107,7 @@ pub fn look_args(look: &Look) -> String {
     let onoff = |b: bool| if b { "on" } else { "off" };
     let bands = if look.bands_now() == 0 { "off".to_string() } else { look.bands_now().to_string() };
     format!(
-        "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --shadow-style {} --glow {} --materials {} --transparent {} --lights {} --shadows {} --ao {} --light-floor {} --fill {} --props {} --time {:.2}",
+        "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --shadow-style {} --glow {} --materials {} --transparent {} --lights {} --shadows {} --ao {} --light-floor {} --fill {} --ego {} --sky-light {} --quality {} --props {} --time {:.2}",
         look.bloom.name(),
         onoff(look.recede_now()),
         onoff(look.textures),
@@ -116,6 +121,9 @@ pub fn look_args(look: &Look) -> String {
         onoff(look.ao),
         look.light_floor,
         onoff(look.fill),
+        onoff(look.ego),
+        onoff(look.sky_light),
+        look.pt_quality.name(),
         onoff(look.props),
         look.time
     )
@@ -266,7 +274,7 @@ fn usage() -> ! {
          \x20             [--transparent on|off] [--texset file|orig|enh|remake] [--time s] [--sdr] [--frames N]\n\
          \x20             [--lights authored|inferred|traced] [--quality low|medium|high] [--shadows on|off] [--ao on|off] [--accumulate N]\n\
          \x20             [--props on|off] [--capture-set dir] [--path forward,right,yaw,frames]\n\
-         \x20             [--light-floor 0..1] [--fill on|off]\n\
+         \x20             [--light-floor 0..1] [--fill on|off] [--ego on|off] [--sky-light on|off]\n\
          \x20             [--map off|on|full] [--map-reveal on|off] [--map-up heading|north] [--map-zoom f]"
     );
     std::process::exit(2)
@@ -350,6 +358,8 @@ fn parse_args() -> Args {
             "--shadows" => a.look.shadows = onoff(it.next()),
             "--light-floor" => a.look.light_floor = num::<f32>(it.next()).clamp(0.0, 1.0),
             "--fill" => a.look.fill = onoff(it.next()),
+            "--ego" => a.look.ego = onoff(it.next()),
+            "--sky-light" => a.look.sky_light = onoff(it.next()),
             "--ao" => a.look.ao = onoff(it.next()),
             "--props" => a.look.props = onoff(it.next()),
             "--texset" => a.texset = it.next().as_deref().and_then(TexSet::parse).unwrap_or_else(|| usage()),

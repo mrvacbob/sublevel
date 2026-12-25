@@ -14,7 +14,8 @@ struct Params {
     bloom_strength: f32,
     // Display headroom as a multiple of SDR white; 1.0 for SDR outputs.
     headroom: f32,
-    _pad0: f32,
+    // Traced lights: highlights roll off early and keep their hue.
+    roll_off: f32,
     _pad1: f32,
     _pad2: f32,
 };
@@ -59,6 +60,19 @@ fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+// Squeeze highlights above `KNEE` into the range the curve below still tells apart, all channels
+// together so lamps and lit walls keep colour and shading. Only most of the way: what is left lets
+// the curve turn the hottest reds and oranges toward yellow, as a warm lamp's glow should.
+const KNEE: f32 = 0.45;
+fn roll_off(x: vec3<f32>) -> vec3<f32> {
+    let m = max(x.r, max(x.g, x.b));
+    if m <= KNEE {
+        return x;
+    }
+    let y = KNEE + 0.95 * (1.0 - 1.0 / (1.0 + (m - KNEE) / 1.1));
+    return x * pow(y / m, 0.7);
+}
+
 // Bloom luminance snapped to three flat levels with ~1px smoothed edges: cel-style halos. The
 // outer ring starts at about 0.21 so there is no wide, faint grey skirt.
 fn bloom_bands(l: f32) -> f32 {
@@ -83,7 +97,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
         c += b;
     }
     let x = max(c * p.exposure, vec3<f32>(0.0));
-    var o = aces(x);
+    var o = aces(select(x, roll_off(x), p.roll_off > 0.5));
     if p.headroom > 1.0 {
         o += (p.headroom - 1.0) * (1.0 - exp(-max(x - 1.0, vec3<f32>(0.0)) / p.headroom));
     }

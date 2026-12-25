@@ -46,6 +46,8 @@ const LAMP_ENOUGH: f32 = 0.30;
 /// A cell with this much light has a lit place to look at; unlit stretches further than
 /// [`LAMP_SPACING`] (world units, along portals) from one get a waymark lamp.
 const LAMP_SEEN: f32 = 0.05;
+/// Less direct light than this is none.
+const UNLIT: f32 = 0.005;
 const LAMP_SPACING: f32 = 5.0;
 /// Lamp strength: light at the reference distance (about the room's height) per unit of authored
 /// brightness.
@@ -60,12 +62,22 @@ const LAMP_HALF_L: f32 = 0.9;
 
 /// Least radius fixtures light with (world units).
 const FIXTURE_BALL: f32 = 0.45;
+/// One light on a surface levels off toward this (`LIGHT_CAP` in pt_common.wgsl).
+const LIGHT_CAP: f32 = 5.0;
 
 /// Sun light on a surface facing it, and mean sky light, per unit of the outdoor cells' authored
 /// brightness (which is taken as at least [`SKY_MIN`]).
 const SUN_LIGHT: f32 = 2.0;
 const SKY_LIGHT: f32 = 0.42;
 const SKY_MIN: f32 = 0.4;
+/// Mean brightness (linear) of a panorama that counts as full day. Darker ones light the level less,
+/// by the square root (eyes and film would open up too), down to [`SKY_DARKEST`] of a day.
+const SKY_DAY: f32 = 0.10;
+const SKY_DARKEST: f32 = 0.2;
+const SUN_DARKEST: f32 = 0.25;
+/// Radiance every sky has besides its picture: a star field averages to nothing, but still gives a
+/// faint cool light. Also what tints near-black skies.
+pub const STARLIGHT: [f32; 3] = [0.0011, 0.0015, 0.0024];
 
 /// How far surfaces are moved toward the room in the acceleration structure (world units).
 const NUDGE: f32 = 0.0003;
@@ -256,6 +268,10 @@ pub struct PtStats {
     pub entries: usize,
     pub longest_list: usize,
     pub cut_lists: usize,
+    /// Indoor cells high enough to stand in that no light reaches directly, and how many of those
+    /// the level's author lit (above [`LAMP_MIN`]).
+    pub dark_cells: usize,
+    pub dark_but_authored: usize,
     pub layers: u32,
     pub layer_clashes: usize,
     pub gain: f32,
@@ -315,7 +331,15 @@ fn upper_bound(e: &AreaEmitter, lo: Vec3, hi: Vec3) -> f32 {
 
 /// Mean light at a cell's sample points, unshadowed.
 fn mean_light(e: &AreaEmitter, samples: &[(Vec3, Vec3)], weights: &[f32]) -> f32 {
-    samples.iter().zip(weights).map(|(&(x, n), w)| w * gi::unit_light(e, x, n)).sum::<f32>() * lum(e.radiance) * e.scale
+    let l = lum(e.radiance) * e.scale;
+    samples
+        .iter()
+        .zip(weights)
+        .map(|(&(x, n), w)| {
+            let v = gi::unit_light(e, x, n) * l;
+            w * v / (1.0 + v / LIGHT_CAP)
+        })
+        .sum()
 }
 
 /// Per-cell facts the light setup keeps asking for.
@@ -562,7 +586,42 @@ fn invent_lamps(level: &Level, flood: &Flood, cells: &Cells, outdoor: &[bool], g
         tried[c] = true;
         place(c, got, &mut lamps);
     }
+    // Rooms the author lit, if dimly for this level, that still get nothing: a lamp there, or in
+    // the nearest cell with a place for one (lifts, thin slivers and low cells have none).
+    let mut left: Vec<usize> = (0..n).filter(|&c| !outdoor[c] && cells.authored[c] >= LAMP_MIN && stands(level, c)).collect();
+    left.sort_by(|&a, &b| (cells.authored[b] * cells.area[b]).total_cmp(&(cells.authored[a] * cells.area[a])));
+    for c in left {
+        if lamps.len() >= MAX_LAMPS {
+            break;
+        }
+        if got[c] >= UNLIT {
+            continue;
+        }
+        let mut near = vec![c];
+        let mut k = 0;
+        while k < near.len() && near.len() < 24 {
+            for nb in level.cells[near[k]].edges.iter().filter_map(|e| e.neighbor).map(|x| x as usize) {
+                if nb < n && !near.contains(&nb) {
+                    near.push(nb);
+                }
+            }
+            k += 1;
+        }
+        // Up to three tries: a neighbour's lamp may not see around the corner.
+        for host in near.into_iter().filter(|&h| !tried[h] && strips[h].is_some()).take(3).collect::<Vec<_>>() {
+            tried[host] = true;
+            place(host, got, &mut lamps);
+            if got[c] >= UNLIT || lamps.len() >= MAX_LAMPS {
+                break;
+            }
+        }
+    }
     lamps
+}
+
+/// Whether the player fits under the ceiling.
+fn stands(level: &Level, c: usize) -> bool {
+    (level.cells[c].ceil_h - level.cells[c].floor_h) as f32 > 0.75 * U
 }
 
 impl PtScene {
@@ -604,7 +663,10 @@ impl PtScene {
             }
             None => sky_color.map(|x| x * 0.6),
         };
-        let sky_gain = SKY_LIGHT * outside / lum(sky_mean).max(0.01);
+        let day = (lum(sky_mean) / SKY_DAY).sqrt();
+        let sky_all: [f32; 3] = std::array::from_fn(|k| sky_mean[k] + STARLIGHT[k]);
+        let sky_gain = SKY_LIGHT * outside * day.clamp(SKY_DARKEST, 1.3) / lum(sky_all);
+        let sun_light = SUN_LIGHT * outside * day.clamp(SUN_DARKEST, 1.0);
         let sun = any_sky.then(|| match sky_img {
             Some(img) => lights::find_sun(img),
             None => Sun { dir: Vec3::new(0.5528, 0.6691, 0.4966), color: [1.0, 0.86, 0.66], from_sky: false, found_elevation: f32::NAN },
@@ -662,7 +724,7 @@ impl PtScene {
         for p in mesh.polys.iter().filter(|p| is_sky(p) && p.count >= 3 && p.normal.y < 0.5) {
             let verts: Vec<Vec3> = (p.first..p.first + p.count).map(|k| Vec3::from(mesh.vertices[k as usize].pos)).collect();
             for part in gi::split(&verts) {
-                let mut e = AreaEmitter::polygon(part, p.normal, sky_mean.map(|x| x * sky_gain), NO_LIGHT, p.cell, EmitterKind::Sky);
+                let mut e = AreaEmitter::polygon(part, p.normal, sky_all.map(|x| x * sky_gain), NO_LIGHT, p.cell, EmitterKind::Sky);
                 e.range = 1e6;
                 if e.area > 1e-4 {
                     lights_all.push(e);
@@ -724,6 +786,12 @@ impl PtScene {
                 );
             }
         }
+        for c in (0..n).filter(|&c| !outdoor[c] && stands(level, c)) {
+            if lists[c].iter().map(|l| l.0).sum::<f32>() < UNLIT {
+                stats.dark_cells += 1;
+                stats.dark_but_authored += (cl.authored[c] >= LAMP_MIN) as usize;
+            }
+        }
         let entries: usize = lists.iter().map(|l| l.len()).sum();
         let cap = if entries > MAX_ENTRIES { (MAX_ENTRIES / n.max(1)).clamp(8, MAX_LIST) } else { MAX_LIST };
         let lists: Vec<Vec<u32>> = lists
@@ -751,7 +819,7 @@ impl PtScene {
         stats.lights = lights_all.len();
         stats.layers = (0..8u8).filter(|l| layer.contains(l)).count() as u32;
         stats.millis = t0.elapsed().as_secs_f64() * 1000.0;
-        Some(PtScene { atlas, texels, lights: lights_all, lists, layer, flags, lamp, sun, sun_light: SUN_LIGHT * outside, sky_gain, sky_color, sky_layer: gt.sky_layer, any_sky, stats })
+        Some(PtScene { atlas, texels, lights: lights_all, lists, layer, flags, lamp, sun, sun_light, sky_gain, sky_color, sky_layer: gt.sky_layer, any_sky, stats })
     }
 
     /// Acceleration-structure geometry per layer: opaque and sky triangles of `mesh`, and portal

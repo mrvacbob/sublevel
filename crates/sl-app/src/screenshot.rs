@@ -128,8 +128,8 @@ pub fn run(
     }
     if let Some((s, bytes)) = renderer.pt_info() {
         eprintln!(
-            "traced lights: {} lights ({} fixtures, {} emissive x {:.2}, {} sky, {} invented lamps), {} list entries (longest {}, {} cut), {} ray layers ({} clashes), {} cache texels of {:.2}, set up in {:.0} ms, {:.0} MB",
-            s.lights, s.fixtures, s.emissive, s.gain, s.sky, s.lamps, s.entries, s.longest_list, s.cut_lists, s.layers, s.layer_clashes, s.texels, s.texel, s.millis, bytes as f64 / 1e6
+            "traced lights: {} lights ({} fixtures, {} emissive x {:.2}, {} sky, {} invented lamps), {} cells without direct light ({} of them authored bright), {} list entries (longest {}, {} cut), {} ray layers ({} clashes), {} cache texels of {:.2}, set up in {:.0} ms, {:.0} MB",
+            s.lights, s.fixtures, s.emissive, s.gain, s.sky, s.lamps, s.dark_cells, s.dark_but_authored, s.entries, s.longest_list, s.cut_lists, s.layers, s.layer_clashes, s.texels, s.texel, s.millis, bytes as f64 / 1e6
         );
     }
     if let Some(gs) = &renderer.light_info().gi {

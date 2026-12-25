@@ -56,7 +56,7 @@ fn bounce(o: vec3<f32>, d: vec3<f32>, c: PtCell) -> vec3<f32> {
     }
     if h.sky {
         if (c.flags & CELL_OUTDOOR) != 0u {
-            l = pt_sky_look(d, 4.0) * pt.misc.x;
+            l = pt_sky_light(d);
         }
     } else {
         l = hit_diffuse(h, o + d * h.t);
@@ -154,7 +154,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     if z <= 0.0 {
         return;
     }
-    let n = oct_dec(unpack2x16snorm(g.w));
+    var n = oct_dec(unpack2x16snorm(g.w));
     let pc = vec2<f32>(gid) + 0.5;
     let ray = pt.ray0.xyz + pt.rayx.xyz * pc.x + pt.rayy.xyz * pc.y;
     // Pull back a touch along the view ray: depth rounding must not put the point behind the wall.
@@ -163,8 +163,17 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     rng_seed = pt_hash(gid.x + gid.y * 8192u + 0x51633E2Du);
     rng_dim = 0u;
     rng_step = f32(pt.size.z / rate);
-    let dl = pt_direct(x, n, c, u32(pt.knobs.x));
-    let sun = pt_sun(x, n, c);
+    // Sprites have no real back: light from behind counts too (a little less), or one between the
+    // eye and a lamp would be a black cutout.
+    var k0 = 1.0;
+    if (g.x & DATA_PROP) != 0u {
+        let back = (pt_hash(rng_seed ^ (u32(rng_step) >> 1u)) + u32(rng_step)) & 1u;
+        k0 = select(1.2, 0.8, back == 1u);
+        n = select(n, -n * vec3<f32>(1.0, -1.0, 1.0), back == 1u);
+    }
+    var dl = pt_direct(x, n, c, u32(pt.knobs.x));
+    dl.rgb *= k0;
+    let sun = pt_sun(x, n, c) * k0;
     var ind = vec3<f32>(0.0);
     let nb = max(u32(pt.knobs.y), 1u);
     for (var k = 0u; k < nb; k++) {
@@ -386,20 +395,21 @@ fn atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
 // x exposure, y mean log2 brightness.
 @group(1) @binding(18) var<storage, read_write> expo: array<vec4<f32>>;
 struct ExposeParams {
-    // x blend toward this frame (1: jump), y key, z strength, w unused.
+    // x blend toward this frame when brightening (1: jump), y key, z strength, w when darkening.
     p: vec4<f32>,
-    // x least, y most.
+    // x least, y most, z brightest exposed highlight aimed for.
     range: vec4<f32>,
 };
 @group(1) @binding(19) var<uniform> ep: ExposeParams;
 
-var<workgroup> part: array<vec2<f32>, 64>;
+var<workgroup> part: array<vec3<f32>, 64>;
 
 @compute @workgroup_size(64)
 fn expose(@builtin(local_invocation_index) li: u32) {
     // 64 x 36 samples, a column each.
     var sum = 0.0;
     var wsum = 0.0;
+    var hot = 0.0;
     for (var j = 0u; j < 36u; j++) {
         let f = (vec2<f32>(f32(li), f32(j)) + 0.5) / vec2<f32>(64.0, 36.0);
         let q = vec2<i32>(f * vec2<f32>(pt.size.xy));
@@ -416,19 +426,23 @@ fn expose(@builtin(local_invocation_index) li: u32) {
         let w = (1.0 - 0.6 * length(f - 0.5)) * (0.03 + l / (l + 0.02));
         sum += w * log2(clamp(l, 0.0008, 1.5));
         wsum += w;
+        hot += pow(min(l, 8.0), 4.0);
     }
-    part[li] = vec2<f32>(sum, wsum);
+    part[li] = vec3<f32>(sum, wsum, hot);
     workgroupBarrier();
     if li != 0u {
         return;
     }
-    var all = vec2<f32>(0.0);
+    var all = vec3<f32>(0.0);
     for (var k = 0u; k < 64u; k++) {
         all += part[k];
     }
     let old = expo[0];
     let mean = select(old.y, all.x / max(all.y, 1e-3), all.y > 0.0);
-    let want = clamp(pow(ep.p.y / exp2(mean), ep.p.z), ep.range.x, ep.range.y);
-    let e = select(exp2(mix(log2(max(old.x, 1e-3)), log2(want), ep.p.x)), want, ep.p.x >= 1.0);
+    // The bright parts of the picture limit it: a dark surround must not push a lit wall over.
+    let peak = pow(all.z / 2304.0, 0.25);
+    let want = clamp(min(pow(ep.p.y / exp2(mean), ep.p.z), ep.range.z / max(peak, 1e-4)), ep.range.x, ep.range.y);
+    let rate = select(ep.p.w, ep.p.x, want > old.x);
+    let e = select(exp2(mix(log2(max(old.x, 1e-3)), log2(want), rate)), want, ep.p.x >= 1.0);
     expo[0] = vec4<f32>(select(e, 1.0, all.y <= 0.0 && ep.p.x >= 1.0), mean, 0.0, 0.0);
 }

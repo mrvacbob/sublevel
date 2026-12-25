@@ -39,9 +39,14 @@ const SETTLE: u32 = 24;
 /// dark places darker than bright ones.
 const EXPO_KEY: f32 = 0.10;
 const EXPO_POWER: f32 = 0.7;
-const EXPO_RANGE: [f32; 2] = [0.4, 7.0];
-/// Share of the way the exposure moves per frame.
-const EXPO_RATE: f32 = 0.05;
+const EXPO_RANGE: [f32; 2] = [0.35, 12.0];
+/// The brightest parts of the picture (fourth-power mean) are exposed to at most this.
+const EXPO_PEAK: f32 = 0.45;
+/// Eye adaptation, seconds to get 63% of the way: to the dark, to the light.
+const EXPO_TIME: [f32; 2] = [0.5, 0.2];
+/// Light the player carries: strength, and where it is (right, up and back of the eye, world units).
+const EGO_LIGHT: f32 = 0.10;
+const EGO_AT: [f32; 3] = [0.28, 0.12, 0.10];
 /// Sun's angular radius, radians.
 const SUN_RADIUS: f32 = 0.006;
 /// How coloured bounced light gets (1: the surface's full colour).
@@ -50,7 +55,7 @@ const BOUNCE_SAT: f32 = 0.9;
 /// Work per pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PtQuality {
-    /// One pixel in four per frame: a light sample and a bounce ray.
+    /// One pixel in four per frame: a light sample and a bounce ray; a single filter pass.
     Low,
     /// The same on every other pixel.
     Medium,
@@ -101,6 +106,8 @@ struct PtUniform {
     offs: [u32; 4],
     knobs: [f32; 4],
     knobs2: [f32; 4],
+    star: [f32; 4],
+    ego: [f32; 4],
 }
 
 /// Renderer resources the traced passes share.
@@ -129,7 +136,10 @@ pub(crate) struct PtFrame<'a> {
     pub textures: bool,
     pub glow: bool,
     pub glow_gain: f32,
-    pub sun: bool,
+    /// Skies (and the sun) light the level.
+    pub sky_light: bool,
+    /// The player carries a faint light.
+    pub ego: bool,
 }
 
 struct PtTargets {
@@ -143,8 +153,10 @@ struct PtTargets {
     temporal: [wgpu::BindGroup; 2],
     trace_alt: wgpu::BindGroup,
     atrous: [Vec<wgpu::BindGroup>; 2],
+    atrous_low: [wgpu::BindGroup; 2],
     expose: [wgpu::BindGroup; 2],
     composite: [wgpu::BindGroup; 2],
+    composite_low: [wgpu::BindGroup; 2],
     bytes: u64,
 }
 
@@ -199,6 +211,8 @@ pub(crate) struct PtGpu {
     /// Lights (authored ids) that animate some emitter.
     used_lights: Vec<bool>,
     prev_view_proj: glam::Mat4,
+    prev_time: f32,
+    prev_sky_light: bool,
 }
 
 struct Bgls {
@@ -212,6 +226,8 @@ struct Bgls {
 
 /// Near and far tap distances (pixels) of the spatial filter's passes.
 const ATROUS: [[f32; 2]; 2] = [[1.5, 4.0], [8.0, 16.0]];
+/// The only pass at low quality (each costs about 2 ms at 1080p).
+const ATROUS_LOW: [f32; 2] = [2.5, 8.0];
 
 fn buffer_entry(binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry { binding, visibility, ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None }
@@ -516,6 +532,8 @@ impl PtGpu {
             prev_lights: Vec::new(),
             used_lights,
             prev_view_proj: glam::Mat4::IDENTITY,
+            prev_time: 0.0,
+            prev_sky_light: true,
         })
     }
 
@@ -720,14 +738,26 @@ impl PtGpu {
                 .collect::<Vec<_>>()
         });
         let out = &tmp[(ATROUS.len() - 1) % 2];
+        let low = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pt filter step"),
+            contents: bytemuck::cast_slice(&[ATROUS_LOW[0].to_bits(), ATROUS_LOW[1].to_bits(), 1, 1]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let atrous_low = [0, 1].map(|k| {
+            let h = &hist[k];
+            group("pt filter", &self.bgls.atrous, &[(4, &data[k]), (7, &h[0]), (8, &h[1]), (9, &h[2]), (13, &out[0]), (14, &out[1]), (15, &out[2])], &[(16, &low)])
+        });
         let expose = [0, 1].map(|k| {
             group("pt exposure", &self.bgls.expose, &[(4, &data[k]), (7, &out[0]), (9, &out[2]), (17, &albedo)], &[(18, &self.expo_buf), (19, &self.expo_params)])
         });
-        let composite = [0, 1].map(|k| {
-            group("pt composite", &self.bgls.composite, &[(1, &albedo), (2, &emit), (3, &nrm), (4, &data[k]), (5, &out[0]), (6, &tmp[0][1]), (7, &out[2])], &[])
-        });
+        // The filtered light direction stays where the first pass wrote it.
+        let composite_for = |k: usize, dir| {
+            group("pt composite", &self.bgls.composite, &[(1, &albedo), (2, &emit), (3, &nrm), (4, &data[k]), (5, &out[0]), (6, dir), (7, &out[2])], &[])
+        };
+        let composite = [0, 1].map(|k| composite_for(k, &tmp[0][1]));
+        let composite_low = [0, 1].map(|k| composite_for(k, &out[1]));
         let (trace, trace_alt) = (trace_for(0), trace_for(1));
-        self.targets = Some(PtTargets { size: (w, h), albedo, emit, nrm, data, trace, trace_alt, temporal, atrous, expose, composite, bytes: bytes.get() });
+        self.targets = Some(PtTargets { size: (w, h), albedo, emit, nrm, data, trace, trace_alt, temporal, atrous, atrous_low, expose, composite, composite_low, bytes: bytes.get() });
         self.prev = None;
     }
 
@@ -757,6 +787,10 @@ impl PtGpu {
             .zip(&self.prev_lights)
             .zip(&self.used_lights)
             .any(|((a, b), &u)| u && (a[3] - b[3]).abs() > 1e-4);
+        if f.sky_light != self.prev_sky_light {
+            self.prev_sky_light = f.sky_light;
+            self.settle = SETTLE;
+        }
         let cap = if self.settle > 0 {
             self.settle -= 1;
             HISTORY_MOVE
@@ -788,7 +822,7 @@ impl PtGpu {
             prev_rayx: p.rayx,
             prev_rayy: p.rayy,
             size: [f.size.0, f.size.1, self.frame, cap],
-            sun_dir: s.sun.map_or([0.0, 1.0, 0.0, 0.0], |x| v4(x.dir, on(f.sun))),
+            sun_dir: s.sun.map_or([0.0, 1.0, 0.0, 0.0], |x| v4(x.dir, on(f.sky_light))),
             sun_col: s.sun.map_or([0.0; 4], |x| {
                 let l = gi::lum(x.color).max(1e-3);
                 let k = s.sun_light / l;
@@ -799,13 +833,19 @@ impl PtGpu {
             offs: [self.bases[0], self.bases[1], layers as u32, rate],
             knobs: [direct as f32, bounce as f32, sky_arr, f.time],
             knobs2: [f.glow_gain, on(f.textures), on(f.glow && f.textures), BOUNCE_SAT],
+            star: [crate::pt::STARLIGHT[0], crate::pt::STARLIGHT[1], crate::pt::STARLIGHT[2], on(f.sky_light)],
+            ego: v4(cam.pos + right * EGO_AT[0] + up * EGO_AT[1] - fwd * EGO_AT[2], if f.ego { EGO_LIGHT } else { 0.0 }),
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
+        // By the clock, so adapting takes as long at any frame rate (a still clock counts as 60 Hz).
         let first = self.prev.is_none();
+        let dt = Some(f.time - self.prev_time).filter(|d| *d > 0.0 && *d < 0.25).unwrap_or(1.0 / 60.0);
+        self.prev_time = f.time;
+        let rate = |t: f32| if first { 1.0 } else { 1.0 - (-dt / t).exp() };
         queue.write_buffer(
             &self.expo_params,
             0,
-            bytemuck::cast_slice(&[if first { 1.0 } else { EXPO_RATE }, EXPO_KEY, EXPO_POWER, 0.0, EXPO_RANGE[0], EXPO_RANGE[1], 0.0, 0.0]),
+            bytemuck::cast_slice(&[rate(EXPO_TIME[0]), EXPO_KEY, EXPO_POWER, rate(EXPO_TIME[1]), EXPO_RANGE[0], EXPO_RANGE[1], EXPO_PEAK, 0.0]),
         );
         self.prev = Some(u);
         self.prev_view_proj = cam.view_proj(w / h);
@@ -828,15 +868,16 @@ impl PtGpu {
             }
             let seen: Vec<u32> = seen.into_iter().collect();
             let mut pick = std::collections::BTreeSet::new();
-            let near = seen.len().min(FRAME_BLOCKS * 3 / 4);
+            let budget = if self.quality == PtQuality::Low { FRAME_BLOCKS / 4 } else { FRAME_BLOCKS };
+            let near = seen.len().min(budget * 3 / 4);
             for k in 0..near {
                 pick.insert(seen[(self.visible_cursor + k) % seen.len()]);
             }
             self.visible_cursor = if seen.is_empty() { 0 } else { (self.visible_cursor + near) % seen.len() };
-            for k in 0..(FRAME_BLOCKS - near).min(total) {
+            for k in 0..(budget - near).min(total) {
                 pick.insert(((self.cursor + k) % total) as u32);
             }
-            self.cursor = (self.cursor + FRAME_BLOCKS - near) % total;
+            self.cursor = (self.cursor + budget - near) % total;
             list.extend(pick);
             1
         } else {
@@ -884,7 +925,8 @@ impl PtGpu {
         };
         run("pt trace", &self.trace_pipe, if k == 0 { &t.trace } else { &t.trace_alt }, tx, ty);
         run("pt temporal", &self.temporal_pipe, &t.temporal[k], gx, gy);
-        for bg in &t.atrous[k] {
+        let filter = if self.quality == PtQuality::Low { std::slice::from_ref(&t.atrous_low[k]) } else { &t.atrous[k][..] };
+        for bg in filter {
             run("pt filter", &self.atrous_pipe, bg, gx, gy);
         }
         run("pt exposure", &self.expose_pipe, &t.expose[k], 1, 1);
@@ -892,7 +934,9 @@ impl PtGpu {
 
     /// Bind group 1 of the composite pass.
     pub fn composite_bg(&self) -> &wgpu::BindGroup {
-        &self.targets.as_ref().expect("made by begin").composite[self.side()]
+        let t = self.targets.as_ref().expect("made by begin");
+        let sides = if self.quality == PtQuality::Low { &t.composite_low } else { &t.composite };
+        &sides[self.side()]
     }
 
     /// The frame is recorded.

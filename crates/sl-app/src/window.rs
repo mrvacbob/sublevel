@@ -10,6 +10,8 @@
 //! T textures, H bright bands (stepped light above the normal range, into HDR headroom),
 //! K shadow style (quiet, cool shadow bands), L glow masks, M materials (normal maps and
 //! highlights), V props (billboard sprites), O transparent pass (liquids, blended glass, underwater tint), X texture set (original / enhanced / remake, for imported levels; reloads).
+//! Light keys: J authored / inferred / traced, U shadow rays, Y ambient occlusion, / camera fill
+//! (inferred, traced), . ego light and comma sky light (traced).
 //! Map keys: Z map off / overlay / full screen; while it is open, I heading-up or north-up,
 //! - and = zoom, 0 reveal everything (see `map.rs`).
 //! F12 writes a capture set (final frame plus albedo, emissive, normal, depth and cell-id
@@ -406,6 +408,8 @@ impl App {
                     | KeyCode::KeyU
                     | KeyCode::KeyY
                     | KeyCode::Slash
+                    | KeyCode::Period
+                    | KeyCode::Comma
                     | KeyCode::KeyV
                     | KeyCode::KeyL => {
                         if let Some(g) = &mut self.gfx {
@@ -423,6 +427,8 @@ impl App {
                                 KeyCode::KeyU => l.shadows = !l.shadows,
                                 KeyCode::KeyY => l.ao = !l.ao,
                                 KeyCode::Slash => l.fill = !l.fill,
+                                KeyCode::Period => l.ego = !l.ego,
+                                KeyCode::Comma => l.sky_light = !l.sky_light,
                                 KeyCode::KeyV => l.props = !l.props,
                                 _ => l.textures = !l.textures,
                             }

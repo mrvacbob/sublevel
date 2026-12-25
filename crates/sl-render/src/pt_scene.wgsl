@@ -133,11 +133,12 @@ fn fs_gbuffer(i: VsOut) -> GOut {
     let albedo = select(i.color, texel.rgb, has_tex);
     var emit = i.emissive * select(vec3<f32>(1.0), texel.rgb, has_tex);
     if has_tex && g.look3.z > 0.5 {
-        emit += albedo * (g.look3.w * glow_m);
+        emit += glow_look(albedo, glow_m);
     }
     let lamp = lamp_look(i.cell, i.world, n);
     let kind = select(0.0, f32((i.pbr >> 16u) & 15u) + 1.0, (i.pbr & 0x100000u) != 0u);
-    o.albedo = vec4<f32>(albedo * lamp.w, f32(i.pbr & 255u) / 255.0);
+    let cover = select(0.0, GLOW_COVER * glow_m * glow_m, has_tex && g.look3.z > 0.5);
+    o.albedo = vec4<f32>(albedo * lamp.w * (1.0 - cover), f32(i.pbr & 255u) / 255.0);
     o.emit = vec4<f32>(emit + lamp.rgb, kind + f32((i.pbr >> 8u) & 255u) / 256.0);
     o.nrm = oct_enc(nm);
     o.data = vec4<u32>(cell_bits(i.cell), bitcast<u32>(view_z(i.world)), lm_bits(i.lm), pack2x16snorm(oct_enc(n)));
@@ -161,7 +162,7 @@ fn fs_gprop(i: PropOut) -> GOut {
     let self_lit = (i.flags & PROP_SELF_LIT) != 0u && g.look3.z > 0.5;
     var o: GOut;
     o.albedo = vec4<f32>(texel.rgb, 1.0);
-    o.emit = vec4<f32>(texel.rgb * select(0.0, g.look3.w * (0.25 + 1.5 * mask) * clamp(lv.w * 3.0, 0.2, 1.0), self_lit), 0.0);
+    o.emit = vec4<f32>(texel.rgb * select(0.0, g.look3.w * (0.2 + 0.8 * mask) * clamp(lv.w * 3.0, 0.2, 1.0), self_lit), 0.0);
     o.nrm = oct_enc(n);
     o.data = vec4<u32>(cell_bits(i.cell) | 0x100000u, bitcast<u32>(view_z(i.world)), PT_NONE, pack2x16snorm(oct_enc(n)));
     if (i.flags & PROP_BACKDROP) != 0u {
@@ -181,6 +182,20 @@ fn fs_gprop(i: PropOut) -> GOut {
 @group(1) @binding(5) var c_d: texture_2d<f32>;
 @group(1) @binding(6) var c_dir: texture_2d<f32>;
 @group(1) @binding(7) var c_i: texture_2d<f32>;
+
+// The light the player carries, on albedo: near things only, from beside the eye so that they have
+// shape, fading smoothly to nothing. Not exposed: it stays faint however dark-adapted the eye is.
+const EGO_RANGE: f32 = 5.0;
+const EGO_COLOR: vec3<f32> = vec3<f32>(0.80, 0.92, 1.10);
+
+fn ego_light(x: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let dv = pt.ego.xyz - x;
+    let d2 = dot(dv, dv);
+    let f = clamp(1.0 - d2 / (EGO_RANGE * EGO_RANGE), 0.0, 1.0);
+    // Wrapped a little: no hard edge where a surface turns away.
+    let nl = max((dot(n, dv / max(sqrt(d2), 1e-4)) + 0.2) / 1.2, 0.0);
+    return EGO_COLOR * (pt.ego.w * f * f / (1.0 + 0.5 * d2) * nl);
+}
 
 // Distance haze and the background's recede, as in `shade`, on exposed colour.
 fn pt_grade(c0: vec3<f32>, dist: f32) -> vec3<f32> {
@@ -306,7 +321,7 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
     // Camera fill, on what is dark only.
     let dark = clamp(1.0 - 2.5 * max(e.r, max(e.g, e.b)) * ex, 0.0, 1.0);
     let head = g.look0.z * 0.3 * dark * pow(clamp(1.0 - dist / max(g.look0.w, 1e-3), 0.0, 1.0), g.look3.x) * (0.4 + 0.6 * max(dot(ns, -normalize(ray)), 0.0));
-    c = pt_grade(c * ex + albedo * head, dist);
+    c = pt_grade(c * ex + albedo * (head + ego_light(x, ns)), dist);
     c += emit * glow_ex;
     return vec4<f32>(c, 1.0);
 }
@@ -417,7 +432,7 @@ fn fs_liquid_pt(i: VsOut) -> @location(0) vec4<f32> {
     if below {
         opac = 0.1;
     }
-    let body = i.color * (0.9 * lit + 0.15 * prm.w);
+    let body = i.color * (0.9 * lit + 0.15 * prm.w + ego_light(i.world, n) / ex);
     // Over what is behind: the liquid's body, then the reflection on top.
     let a = 1.0 - (1.0 - opac) * (1.0 - fres);
     var c = body * opac * (1.0 - fres) + refl * fres;
@@ -448,7 +463,7 @@ fn fs_glass_pt(i: VsOut) -> @location(0) vec4<f32> {
     let albedo = select(i.color, texel.rgb, has_tex);
     let emit = i.emissive * select(vec3<f32>(1.0), texel.rgb, has_tex);
     if ((i.pbr >> 16u) & 15u) != KIND_GLASS {
-        return vec4<f32>(pt_grade(albedo * lit * ex, dist) + emit, texel.a);
+        return vec4<f32>(pt_grade(albedo * (lit * ex + ego_light(i.world, n)), dist) + emit, texel.a);
     }
     // A pane: thin tint, both faces mirror (twice the usual share).
     let fres = min(0.08 + 0.92 * pow(1.0 - max(dot(-dir, n), 0.0), 5.0), 1.0);
