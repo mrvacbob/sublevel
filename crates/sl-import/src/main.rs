@@ -1,7 +1,7 @@
 use sl_import::tex::{contact_sheet, glow_sheet, Rendered};
 use sl_import::{check, import_level, list_levels, svg, Options, Report, ShapesFile, TextureSource, WadFile};
-use sl_import::material::Usage;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use sl_import::material::Authored;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::process::ExitCode;
@@ -89,7 +89,7 @@ struct Written {
     props: usize,
     sprites: Vec<Rc<sl_import::scenery::SpriteImage>>,
     all: Vec<Rc<Rendered>>,
-    usage: HashMap<String, Usage>,
+    usage: Authored,
 }
 
 impl Written {
@@ -129,9 +129,7 @@ impl Written {
     }
 
     fn write(&mut self, dir: &Path, rep: &Report) -> Result<(), String> {
-        for (k, u) in &rep.usage {
-            self.usage.entry(k.clone()).or_default().add(u);
-        }
+        self.usage.add(&rep.usage);
         for t in &rep.textures {
             if self.paths.insert(dir.join(&t.path)) {
                 write_bytes(&dir.join(&t.path), &t.png)?;

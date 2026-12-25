@@ -11,7 +11,7 @@
 //! - `materials_sheet.png` the review sheet (texture, normal map, predicted kind).
 
 use crate::enhance::{self, Detail, Img, Mode};
-use crate::material::{self, Guess, Stats, Usage};
+use crate::material::{self, Authored, Guess, Stats, Usage};
 use crate::remake::{self, Plugin};
 use crate::scenery::SpriteImage;
 use crate::tex::{decode_png, encode_png_z, Orient, Rendered};
@@ -172,17 +172,19 @@ fn mode_of(t: &Rendered) -> Mode {
 }
 
 /// Classify, enhance and/or build the remake set for `textures` (every texture the levels in
-/// `levels` reference), patching the levels' materials when enhancing. `usage` is how the source
-/// maps use each texture, by base key.
-pub fn process(dir: &Path, levels: &mut [Level], textures: &[Rc<Rendered>], usage: &HashMap<String, Usage>, opts: &Options) -> Result<Summary, String> {
+/// `levels` reference), patching the levels' materials when enhancing. `authored` is how the
+/// source maps use them.
+pub fn process(dir: &Path, levels: &mut [Level], textures: &[Rc<Rendered>], authored: &Authored, opts: &Options) -> Result<Summary, String> {
     let mut sum = Summary::default();
     let t0 = std::time::Instant::now();
 
-    // One representative per base key (prefer the upright wall export) for statistics.
+    // One representative per base key for statistics: one the maps use themselves, not just a
+    // borrowed variant, and preferably the upright wall export.
     let mut reps: HashMap<String, Rc<Rendered>> = HashMap::new();
     for t in textures {
         let k = material::base_key(&t.path);
-        let better = reps.get(&k).is_none_or(|r| r.key.orient != Orient::WallPlain && t.key.orient == Orient::WallPlain);
+        let rank = |t: &Rendered| (authored.paths.contains(&t.path), t.key.orient == Orient::WallPlain);
+        let better = reps.get(&k).is_none_or(|r| rank(t) > rank(r));
         if better {
             reps.insert(k, t.clone());
         }
@@ -194,7 +196,7 @@ pub fn process(dir: &Path, levels: &mut [Level], textures: &[Rc<Rendered>], usag
         .map(|k| {
             let t = &reps[*k];
             let st = material::stats(t.width, t.height, &t.rgba, t.glow.as_ref());
-            ((*k).clone(), st, usage.get(*k).cloned().unwrap_or_default())
+            ((*k).clone(), st, authored.usage.get(*k).cloned().unwrap_or_default())
         })
         .collect();
     let guesses = material::classify(&items);

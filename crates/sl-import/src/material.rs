@@ -14,7 +14,7 @@
 //! The kind then sets roughness, metalness and how strong the derived normal map is.
 
 use sl_map::{Level, SurfaceMode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const KINDS: [&str; 9] = ["bare_metal", "painted_metal", "stone", "concrete", "organic", "glass", "liquid", "screen", "other"];
 
@@ -79,14 +79,34 @@ impl Usage {
     }
 }
 
-/// Usage per texture base key across `levels`.
-pub fn usage(levels: &[&Level]) -> HashMap<String, Usage> {
+/// The uses maps make of textures themselves, before any surface borrows one.
+#[derive(Debug, Clone, Default)]
+pub struct Authored {
+    /// Per base key.
+    pub usage: HashMap<String, Usage>,
+    /// Texture paths some surface refers to.
+    pub paths: HashSet<String>,
+}
+
+impl Authored {
+    pub fn add(&mut self, o: &Authored) {
+        for (k, u) in &o.usage {
+            self.usage.entry(k.clone()).or_default().add(u);
+        }
+        self.paths.extend(o.paths.iter().cloned());
+    }
+}
+
+/// How one level uses its textures.
+pub fn usage(level: &Level) -> Authored {
     let mut out: HashMap<String, Usage> = HashMap::new();
-    for level in levels {
+    let mut paths = HashSet::new();
+    {
         let key_of = |m: u32| level.materials.get(m as usize).and_then(|m| m.texture.as_deref()).map(base_key);
         let light_of = |s: &sl_map::Surface| s.light.and_then(|l| level.lights.get(l as usize)).map_or(1.0, |l| l.intensity);
         let mut add = |s: &sl_map::Surface, f: &dyn Fn(&mut Usage), platform: bool| {
             let Some(k) = key_of(s.material) else { return };
+            paths.extend(level.materials[s.material as usize].texture.clone());
             let u = out.entry(k).or_default();
             f(u);
             if platform {
@@ -125,7 +145,7 @@ pub fn usage(levels: &[&Level]) -> HashMap<String, Usage> {
             }
         }
     }
-    out
+    Authored { usage: out, paths }
 }
 
 /// Image statistics of a source texture (sRGB RGBA8), all roughly 0..1.
@@ -372,11 +392,12 @@ pub fn decide(sc: &[f32; 9], s: &Stats, u: &Usage) -> Guess {
 }
 
 /// Classify every texture: `items` are (base key, stats, usage). Scores are blended 80/20 with
-/// the mean scores of the other textures in the same collection.
+/// the mean scores of the other textures in the same collection, of those the maps use themselves.
 pub fn classify(items: &[(String, Stats, Usage)]) -> HashMap<String, Guess> {
     let raw: Vec<[f32; 9]> = items.iter().map(|(_, s, u)| scores(s, u)).collect();
     let mut by_coll: HashMap<Option<u32>, ([f32; 9], usize)> = HashMap::new();
-    for ((k, _, _), sc) in items.iter().zip(&raw) {
+    let used = |u: &Usage| u.total() + u.liquid > 0;
+    for ((k, _, _), sc) in items.iter().zip(&raw).filter(|((_, _, u), _)| used(u)) {
         let e = by_coll.entry(collection_of(k)).or_insert(([0.0; 9], 0));
         for i in 0..9 {
             e.0[i] += sc[i];
@@ -386,24 +407,26 @@ pub fn classify(items: &[(String, Stats, Usage)]) -> HashMap<String, Guess> {
     // Share of each collection that looks like stone or concrete on its own.
     let rock = |sc: &[f32; 9]| sc[2].max(sc[3]) >= sc.iter().copied().fold(f32::MIN, f32::max);
     let mut rocks: HashMap<Option<u32>, usize> = HashMap::new();
-    for ((k, _, _), sc) in items.iter().zip(&raw) {
+    for ((k, _, _), sc) in items.iter().zip(&raw).filter(|((_, _, u), _)| used(u)) {
         *rocks.entry(collection_of(k)).or_default() += rock(sc) as usize;
     }
     items
         .iter()
         .zip(&raw)
         .map(|((k, s, u), sc)| {
-            let (sum, n) = by_coll[&collection_of(k)];
+            let (sum, n) = by_coll.get(&collection_of(k)).copied().unwrap_or(([0.0; 9], 0));
+            // This texture's own share of the sums.
+            let own = used(u) as usize;
             let mut blended = *sc;
-            if n > 1 {
+            if n > own {
                 for i in 0..9 {
-                    let others = (sum[i] - sc[i]) / (n - 1) as f32;
+                    let others = (sum[i] - sc[i] * own as f32) / (n - own) as f32;
                     blended[i] = 0.8 * sc[i] + 0.2 * others;
                 }
             }
             // Columns and carved slabs in a masonry set have the straight lines of metal panels:
             // there, metal needs clearly better evidence, or marble gets a metallic sparkle.
-            if rocks[&collection_of(k)] * 2 >= n && n >= 8 {
+            if rocks.get(&collection_of(k)).copied().unwrap_or(0) * 2 >= n && n >= 8 {
                 blended[0] -= 0.5;
                 blended[1] -= 0.3;
             }

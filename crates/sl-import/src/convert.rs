@@ -42,7 +42,7 @@ pub struct Report {
     /// Sprite pictures the level's props refer to, one entry per file.
     pub sprites: Vec<Rc<SpriteImage>>,
     /// How the map itself uses each texture (borrowed surfaces not counted).
-    pub usage: HashMap<String, crate::material::Usage>,
+    pub usage: crate::material::Authored,
 }
 
 impl Report {
@@ -162,6 +162,13 @@ struct Ctx<'a> {
     /// Polygon (floor, ceiling) heights as the engine sees them while it sets platforms up in
     /// polygon order: earlier platforms already stand in their initial state.
     cur: Vec<(i32, i32)>,
+    /// What [`Ctx::solid`] found for walls the source leaves without a main picture, by cell and
+    /// edge ends. Put in place last, so it doesn't sway what counts surfaces before that.
+    layers: Vec<((usize, [u32; 2]), Surface)>,
+}
+
+fn unordered(a: u32, b: u32) -> [u32; 2] {
+    [a.min(b), a.max(b)]
 }
 
 impl Ctx<'_> {
@@ -257,9 +264,11 @@ impl Ctx<'_> {
 
     /// A solid wall. With nothing in its primary or secondary, the side's transparent layer is
     /// what the source draws there, and failing that the other face of the line may have one.
-    fn solid(&mut self, s: &RawSide, opposite: Option<RawSide>) -> Surface {
-        if !blank(s.primary.texture) {
-            return self.primary(s);
+    /// Such a find goes to `layers`.
+    fn solid(&mut self, s: &RawSide, opposite: Option<RawSide>, at: (usize, [u32; 2])) -> Surface {
+        let main = self.primary(s);
+        if !blank(s.primary.texture) || !blank(s.secondary.texture) {
+            return main;
         }
         for s in std::iter::once(*s).chain(opposite) {
             let parts = [
@@ -268,10 +277,12 @@ impl Ctx<'_> {
                 (s.transparent, s.transparent_light, s.transparent_xfer),
             ];
             if let Some((t, light, xfer)) = parts.into_iter().find(|p| !blank(p.0.texture)) {
-                return self.from_tex(t, light, xfer, false);
+                let found = self.from_tex(t, light, xfer, false);
+                self.layers.push((at, found));
+                break;
             }
         }
-        self.primary(s)
+        main
     }
 
     /// First textured part among the given sides, in order primary then secondary of each.
@@ -393,6 +404,7 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
         edge_len: 0.0,
         edge_mirrored: false,
         legacy_mirrored_walls: opts.legacy_mirrored_walls,
+        layers: Vec::new(),
         cur: raw.polys.iter().map(|p| (p.floor_h as i32, p.ceil_h as i32)).collect(),
     };
     let np = raw.polys.len();
@@ -562,7 +574,7 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
                         let idx = if line.ep == [p.ep[e], p.ep[(e + 1) % n]] { line.ccw_side } else { line.cw_side };
                         usize::try_from(idx).ok().and_then(|i| raw.sides.get(i)).copied()
                     });
-                    edge.wall = Some(cx.solid(&s, opposite));
+                    edge.wall = Some(cx.solid(&s, opposite, (cells.len(), unordered(verts[e], verts[(e + 1) % n]))));
                 }
                 (None, None) => edge.wall = Some(cx.none_surface()),
                 (Some(c), s) => {
@@ -752,7 +764,17 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
     level.materials = std::mem::take(&mut cx.mats.list);
     if cx.tex.is_some() {
         // Borrowed surfaces say nothing about what a texture is, so count uses before them.
-        cx.rep.usage = crate::material::usage(&[&level]);
+        cx.rep.usage = crate::material::usage(&level);
+        for ((c, ends), s) in std::mem::take(&mut cx.layers) {
+            let cell = &mut level.cells[c];
+            let n = cell.verts.len();
+            for k in 0..n {
+                let e = &mut cell.edges[k];
+                if e.neighbor.is_none() && ends == unordered(cell.verts[k], cell.verts[(k + 1) % n]) {
+                    e.wall = Some(s.clone());
+                }
+            }
+        }
         let mut poor: Vec<bool> = level.materials.iter().map(|m| m.glow.is_some()).collect();
         for t in cx.rep.textures.iter().filter(|t| t.see_through) {
             if let Some(&i) = cx.mats.by_key.get(&t.name) {
