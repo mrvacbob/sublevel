@@ -32,6 +32,10 @@ const DIVE: f64 = 2.4 * U;
 const DRAG: f64 = 8.;
 /// Fastest downward speed carried into liquid from a fall.
 const PLUNGE: f64 = 5. * U;
+/// Looking up or down less than `STEER_FROM` (radians) does not steer a swimmer vertically;
+/// from `STEER_FULL` on, swimming forward rises or dives at full speed.
+const STEER_FROM: f64 = 0.4;
+const STEER_FULL: f64 = 0.85;
 const CLIMB_SPEED: f64 = 2.8 * U;
 /// Seconds a climb may take before it is given up.
 const CLIMB_TIME: f64 = 1.5;
@@ -133,6 +137,9 @@ pub struct Input {
     /// Held to dive while swimming; ignored otherwise.
     pub down: bool,
     pub run: bool,
+    /// View pitch in radians, up positive. Together with `yaw` it lets a swimmer moving forward
+    /// follow a steep view up or down; `jump` and `down` win over it.
+    pub pitch: f64,
     /// The "use" key is down. Acts on the press, not while held.
     pub use_key: bool,
     /// Where the player looks, radians (0 = +X, toward +Y), for aiming "use" at a panel. `None`
@@ -707,10 +714,10 @@ impl Walker {
         let water = surface(l, &l.cells[self.cell as usize]);
         let depth = water.map_or(0., |s| s - self.feet);
         let floor_here = l.cells[self.cell as usize].floor_h as f64;
-        // A climb ends on the ledge, on letting go, or if it takes too long.
+        // A climb ends on the ledge, on letting go or diving, or if it takes too long.
         if let Some(climb) = &mut self.climb {
             climb.left -= DT;
-            if climb.left <= 0. || floor_here >= climb.top - 1. || direction.dot(climb.dir) <= 0.5 * climb.dir.length() {
+            if climb.left <= 0. || input.down || floor_here >= climb.top - 1. || direction.dot(climb.dir) <= 0.5 * climb.dir.length() {
                 self.climb = None;
                 self.vz = 0.;
             }
@@ -741,7 +748,12 @@ impl Walker {
             self.eye_offset = (self.eye_offset + self.feet - floor).max(-0.42 * U);
             self.feet = floor;
         }
-        if (swimming || self.climb.is_some()) && !input.down && let Some(water) = water {
+        // How hard the view steers up (1) or down (-1) while moving forward (reversed backward).
+        let steer = input.yaw.map_or(0., |y| direction.clamp_length_max(1.).dot(V::new(y.cos(), y.sin())))
+            * input.pitch.signum()
+            * ((input.pitch.abs() - STEER_FROM) / (STEER_FULL - STEER_FROM)).clamp(0., 1.);
+        let diving = input.down || (!input.jump && steer < -0.5);
+        if (swimming || self.climb.is_some()) && !diving && let Some(water) = water {
             // Only from the top of the liquid (or as high as the ceiling lets the swimmer get).
             let high = (water - FLOAT_DEPTH).min(roof(&l.cells[self.cell as usize]) - HEIGHT);
             if self.feet >= high - 0.25 * U
@@ -757,12 +769,13 @@ impl Walker {
         if let Some(climb) = &self.climb {
             self.vz = ((climb.top + 0.05 * U - self.feet) * 10.).clamp(0., CLIMB_SPEED);
         } else if let (true, Some(water)) = (swimming, water) {
+            let rise = ((water - FLOAT_DEPTH - self.feet) * 6.).clamp(-SINK, SWIM_UP);
             let target = if input.down {
                 -DIVE
             } else if input.jump {
-                ((water - FLOAT_DEPTH - self.feet) * 6.).clamp(-SINK, SWIM_UP)
+                rise
             } else {
-                -SINK
+                -SINK + (if steer > 0. { rise } else { -DIVE } + SINK) * steer.abs()
             };
             self.vz += (target - self.vz) * (1. - (-DRAG * DT).exp());
         } else {
@@ -883,6 +896,23 @@ mod tests {
         assert!(w.feet < -200., "but still in the water");
         run(&mut w, &mut l, 2.0, Input { down: true, ..Default::default() });
         assert!(w.grounded() && w.feet == -4096., "diving reaches the floor");
+    }
+
+    #[test]
+    fn steep_view_steers_a_swimmer_but_a_shallow_one_does_not() {
+        // Depth change over half a second of swimming forward from mid-water.
+        let dz = |pitch: f64, jump: bool, start: f64| {
+            let mut l = pool(-4096, -200, 0);
+            let mut w = Walker::new(&l, 1, [5000., 2048., start + EYE]);
+            run(&mut w, &mut l, 0.5, Input { direction: V::X, yaw: Some(0.), pitch, jump, ..Default::default() });
+            w.feet - start
+        };
+        assert_eq!(dz(-0.3, false, -2000.), dz(0., false, -2000.));
+        assert!(dz(-1., false, -2000.) < dz(0., false, -2000.) - 0.4 * U);
+        assert!(dz(1., false, -2000.) > 0.4 * U);
+        let float = -200. - FLOAT_DEPTH;
+        assert!(dz(-1., true, float).abs() < 1., "holding jump stays at the surface whatever the view");
+        assert!(dz(1., false, float).abs() < 0.05 * U, "looking up does not leave the water");
     }
 
     #[test]

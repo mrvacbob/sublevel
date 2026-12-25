@@ -11,6 +11,11 @@
 //!                                     [--accumulate N] [--sdr] [--frames N]
 //!                                     [--capture-set dir]
 //!
+//! Window controls: click captures the mouse, Esc releases it or quits. WASD move, Shift faster,
+//! F walk/fly, R platform rules, E use. Walking: Space jumps; in liquid hold Space to swim up
+//! and climb out, C or Q to dive, or swim forward looking steeply up or down. Flying: Space/E up,
+//! C/Q down.
+//!
 //! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures, H bright
 //! bands, K shadow style, L glow masks, M materials, O transparent pass, X texture set, J light
 //! model, U shadow rays, Y ambient occlusion, V props); P prints

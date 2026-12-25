@@ -1,5 +1,6 @@
 //! Interactive window. F toggles walk/fly. Space jumps in walk mode; in liquid, holding it swims
-//! up and C/Q dives.
+//! up (and out, when pushing against a bank), C/Q dives, and swimming forward while looking
+//! steeply up or down goes that way; without any of these the player slowly sinks.
 //!
 //! Click to capture the mouse. WASD move, Space/E up and C/Q down in fly mode, Shift faster, Esc releases the
 //! mouse (or quits if already released). Tab cycles portal / BFS / all-cells visibility (only
@@ -198,6 +199,7 @@ impl App {
                     run: fast > 1.0,
                     use_key: k(KeyCode::KeyE),
                     yaw: Some(self.pose.yaw as f64),
+                    pitch: self.pose.pitch as f64,
                 };
                 dirty |= self.walker.tick_input(&mut self.level, &input);
                 self.accumulator -= sl_sim::DT;
