@@ -78,7 +78,7 @@ pub fn lift(x: f32) -> f32 {
     LIFT + (1.0 - LIFT) * x
 }
 
-fn lum(c: [f32; 3]) -> f32 {
+pub(crate) fn lum(c: [f32; 3]) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
@@ -209,14 +209,19 @@ impl Atlas {
     /// `None` when even [`MAX_TEXEL`] texels exceed the budget (a level with so many polygons
     /// that their one-texel borders alone fill it): the renderer then keeps the old inferred path.
     pub fn build(mesh: &LevelMesh) -> Option<Atlas> {
-        let mut texel = TEXEL;
+        Atlas::build_with(mesh, TEXEL, MAX_TEXELS)
+    }
+
+    /// [`Atlas::build`] with a finest texel size and a texel budget of the caller's choice.
+    pub fn build_with(mesh: &LevelMesh, finest: f32, max_texels: usize) -> Option<Atlas> {
+        let mut texel = finest;
         loop {
             if texel > MAX_TEXEL {
                 return None;
             }
             let mut charts: Vec<Chart> = (0..mesh.polys.len()).filter(|&pi| lightmapped(mesh, pi)).filter_map(|pi| Chart::new(mesh, pi, texel)).collect();
             let total: usize = charts.iter().map(|c| (c.w * c.h) as usize).sum();
-            if total > MAX_TEXELS {
+            if total > max_texels {
                 texel *= 1.25;
                 continue;
             }
@@ -262,6 +267,11 @@ impl Atlas {
                 v.lm = chart.map_or([-1.0, -1.0], |c| c.lm(Vec3::from(v.pos), self.texel));
             }
         }
+    }
+
+    /// Chart of the polygon with this key, if it still faces the way the chart does.
+    pub fn chart_of(&self, key: u64, normal: Vec3) -> Option<u32> {
+        self.by_key.get(&key).copied().filter(|&k| self.charts[k as usize].n.dot(normal) > 0.99)
     }
 
     pub fn texels(&self) -> usize {
@@ -473,6 +483,10 @@ pub enum EmitterKind {
     Glow,
     /// Emissive liquid surface.
     Liquid,
+    /// Path-traced mode only: a lamp strip invented for a lampless room (see `pt.rs`).
+    Lamp,
+    /// Path-traced mode only: a sky surface seen as an area light.
+    Sky,
 }
 
 #[derive(Debug, Clone)]
@@ -501,7 +515,7 @@ pub struct AreaEmitter {
 }
 
 impl AreaEmitter {
-    fn polygon(verts: Vec<Vec3>, normal: Vec3, radiance: [f32; 3], light: u32, cell: u32, kind: EmitterKind) -> AreaEmitter {
+    pub(crate) fn polygon(verts: Vec<Vec3>, normal: Vec3, radiance: [f32; 3], light: u32, cell: u32, kind: EmitterKind) -> AreaEmitter {
         let center = verts.iter().copied().sum::<Vec3>() / verts.len() as f32;
         let area = (1..verts.len() - 1).map(|k| (verts[k] - verts[0]).cross(verts[k + 1] - verts[0]).length() * 0.5).sum();
         let radius = verts.iter().map(|v| (*v - center).length()).fold(0.0, f32::max);
@@ -558,7 +572,7 @@ pub fn form_factor(x: Vec3, n: Vec3, verts: &[Vec3]) -> f32 {
 }
 
 /// Unshadowed light (lit units, per unit radiance and gain) from `e` at `x`, normal `n`.
-fn unit_light(e: &AreaEmitter, x: Vec3, n: Vec3) -> f32 {
+pub(crate) fn unit_light(e: &AreaEmitter, x: Vec3, n: Vec3) -> f32 {
     let w = window(e, x);
     if w <= 0.0 {
         return 0.0;
@@ -674,7 +688,7 @@ fn mean_albedo(textures: &LevelTextures) -> Vec<[f32; 3]> {
 }
 
 /// Split a convex polygon into fans of at most [`MAX_VERTS`] vertices.
-fn split(verts: &[Vec3]) -> Vec<Vec<Vec3>> {
+pub(crate) fn split(verts: &[Vec3]) -> Vec<Vec<Vec3>> {
     if verts.len() <= MAX_VERTS {
         return vec![verts.to_vec()];
     }
@@ -711,6 +725,140 @@ fn tri_albedo(mesh: &LevelMesh, atlas: &Atlas, gt: &GiTex) -> Vec<([f32; 3], u32
     out
 }
 
+/// The level's own light sources as area emitters (gain 1): `fixtures`, emissive surfaces and
+/// liquids, glow-mask blobs. Counts them in `stats`.
+pub(crate) fn extract_emitters(level: &Level, mesh: &LevelMesh, gt: &GiTex, fixtures: &[Fixture], stats: &mut GiStats) -> Vec<AreaEmitter> {
+    let albedo_img = &gt.albedo;
+    let mut emitters: Vec<AreaEmitter> = Vec::new();
+    for f in fixtures {
+        let r = f.radius.max(0.02);
+        emitters.push(AreaEmitter {
+            verts: Vec::new(),
+            sphere: r,
+            center: f.pos,
+            normal: Vec3::Y,
+            radiance: f.color.map(|c| c * f.intensity / (r * r)),
+            scale: 1.0,
+            light: f.light.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT),
+            cell: f.cell,
+            area: std::f32::consts::PI * r * r,
+            radius: r,
+            range: 1.0,
+            kind: EmitterKind::Fixture,
+            inv_ref: 1.0,
+        });
+        stats.fixtures += 1;
+    }
+    let blobs = &gt.blobs;
+    for p in mesh.polys.iter() {
+        if emitters.len() >= MAX_EMITTERS {
+            break;
+        }
+        let v0 = &mesh.vertices[p.first as usize];
+        let mode = (v0.info >> INFO_MODE_SHIFT) & 3;
+        let kind = (p.key >> 24) & 0xff;
+        // Glass copies duplicate their opaque middles.
+        if mode == MODE_SKY || kind == 6 || p.count < 3 {
+            continue;
+        }
+        let verts: Vec<Vec3> = (p.first..p.first + p.count).map(|k| Vec3::from(mesh.vertices[k as usize].pos)).collect();
+        let light = if v0.light == crate::mesh::NO_LIGHT { NO_LIGHT } else { v0.light };
+        let cell = p.cell;
+        if mode == MODE_LIQUID {
+            // Up-facing surface of lava or an emissive medium.
+            if p.normal.y < 0.5 {
+                continue;
+            }
+            let Some(med) = level.cells.get(cell as usize).and_then(|c| c.medium).and_then(|m| level.media.get(m as usize)) else { continue };
+            let mat_em = med.material.and_then(|m| level.materials.get(m as usize)).map_or(0.0, |m| m.emissive[0].max(m.emissive[1]).max(m.emissive[2]));
+            if med.kind != "lava" && mat_em <= 0.01 {
+                continue;
+            }
+            let c = lights::norm_max(med.color);
+            let rad = lights::mix3(c, [1.0, 0.45, 0.12], 0.3).map(|x| x * 1.2);
+            for part in split(&verts) {
+                emitters.push(AreaEmitter::polygon(part, Vec3::Y, rad, light, cell, EmitterKind::Liquid));
+                stats.liquids += 1;
+            }
+            continue;
+        }
+        let layer = (v0.info & INFO_LAYER_MASK != NO_LAYER).then_some(v0.info & INFO_LAYER_MASK).filter(|&l| (l as usize) < gt.albedo.len());
+        let Some(mat) = level.materials.get(v0.material as usize) else { continue };
+        let em = mat.emissive;
+        if em[0].max(em[1]).max(em[2]) > 0.25 {
+            // Emissive surface: its polygon is the light.
+            let tex = layer.map_or([1.0; 3], |l| albedo_img[l as usize]);
+            let rad: [f32; 3] = std::array::from_fn(|k| em[k] * tex[k]);
+            if lum(rad) > 0.02 {
+                for part in split(&verts) {
+                    emitters.push(AreaEmitter::polygon(part, p.normal, rad, light, cell, EmitterKind::Surface));
+                    stats.surfaces += 1;
+                }
+                continue;
+            }
+        }
+        // Glow-mask blobs: a small quad per texture repeat that lands on the polygon.
+        let Some(l) = layer.filter(|&l| !blobs[l as usize].is_empty()) else { continue };
+        let uvs: Vec<Vec2> = (p.first..p.first + p.count).map(|k| Vec2::from(mesh.vertices[k as usize].uv)).collect();
+        // Affine uv -> world from the best-conditioned corner.
+        let (du1, du2, dp1, dp2) = (uvs[1] - uvs[0], uvs[2] - uvs[0], verts[1] - verts[0], verts[2] - verts[0]);
+        let det = du1.perp_dot(du2);
+        if det.abs() < 1e-6 {
+            continue;
+        }
+        // p = p0 + a * dpdu + b * dpdv with [du1; du2] [dpdu; dpdv] = [dp1; dp2].
+        let dpdu = (dp1 * du2.y - dp2 * du1.y) / det;
+        let dpdv = (dp2 * du1.x - dp1 * du2.x) / det;
+        let to_world = |uv: Vec2| verts[0] + dpdu * (uv.x - uvs[0].x) + dpdv * (uv.y - uvs[0].y);
+        let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+        for q in &uvs {
+            lo = lo.min(*q);
+            hi = hi.max(*q);
+        }
+        if (hi - lo).x * (hi - lo).y > 4096.0 {
+            continue;
+        }
+        let area_uv: f32 = (0..uvs.len()).map(|i| uvs[i].perp_dot(uvs[(i + 1) % uvs.len()])).sum();
+        let sign = area_uv.signum();
+        for b in &blobs[l as usize] {
+            let mut found = Vec::new();
+            for iv in lo.y.floor() as i32..=hi.y.ceil() as i32 {
+                for iu in lo.x.floor() as i32..=hi.x.ceil() as i32 {
+                    let q = Vec2::new(iu as f32 + b.uv.x, iv as f32 + b.uv.y);
+                    if inside2(&uvs, sign, q, 0.0) {
+                        found.push(q);
+                    }
+                }
+            }
+            let total = found.len();
+            if total == 0 {
+                continue;
+            }
+            let keep = total.min(MAX_GLOW_PER_POLY);
+            let share = total as f32 / keep as f32;
+            // Mean albedo under the mask (the blob colour is normalised).
+            let l0 = lum(b.color).max(1e-3);
+            let rad = b.color.map(|c| c * b.luma / l0 * GLOW_GAIN * share);
+            let half = 0.5 * b.area.max(0.0004).sqrt();
+            let (au, av) = (dpdu * half, dpdv * half);
+            for k in 0..keep {
+                let q = found[(k * total + total / 2) / keep];
+                let c = to_world(q);
+                let mut quad = vec![c - au - av, c + au - av, c + au + av, c - au + av];
+                // Wind counter-clockwise seen from the front.
+                if (quad[1] - quad[0]).cross(quad[2] - quad[0]).dot(p.normal) < 0.0 {
+                    quad.reverse();
+                }
+                if emitters.len() < MAX_EMITTERS {
+                    emitters.push(AreaEmitter::polygon(quad, p.normal, rad, light, cell, EmitterKind::Glow));
+                    stats.glows += 1;
+                }
+            }
+        }
+    }
+    emitters
+}
+
 impl GiScene {
     /// Geometry moved: per-triangle albedo and charts for the rebuilt `mesh`.
     pub fn set_mesh(&mut self, mesh: &LevelMesh, gt: &GiTex) {
@@ -725,139 +873,11 @@ impl GiScene {
         let mut stats = GiStats { atlas: (atlas.width, atlas.height), texel: atlas.texel, charts: atlas.charts.len(), ..Default::default() };
         let texels = texels(mesh, &atlas);
         stats.texels = texels.len();
-        let albedo_img = &gt.albedo;
         let lref = |l: u32| level.lights.get(l as usize).map_or(1.0, |l| 1.0 / lights::light_ref(l).max(1e-3));
 
         let tri_albedo = tri_albedo(mesh, &atlas, gt);
 
-        // ---- Emitters --------------------------------------------------------------------
-        let mut emitters: Vec<AreaEmitter> = Vec::new();
-        for f in fixtures {
-            let r = f.radius.max(0.02);
-            emitters.push(AreaEmitter {
-                verts: Vec::new(),
-                sphere: r,
-                center: f.pos,
-                normal: Vec3::Y,
-                radiance: f.color.map(|c| c * f.intensity / (r * r)),
-                scale: 1.0,
-                light: f.light.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT),
-                cell: f.cell,
-                area: std::f32::consts::PI * r * r,
-                radius: r,
-                range: 1.0,
-                kind: EmitterKind::Fixture,
-                inv_ref: 1.0,
-            });
-            stats.fixtures += 1;
-        }
-        let blobs = &gt.blobs;
-        for p in mesh.polys.iter() {
-            if emitters.len() >= MAX_EMITTERS {
-                break;
-            }
-            let v0 = &mesh.vertices[p.first as usize];
-            let mode = (v0.info >> INFO_MODE_SHIFT) & 3;
-            let kind = (p.key >> 24) & 0xff;
-            // Glass copies duplicate their opaque middles.
-            if mode == MODE_SKY || kind == 6 || p.count < 3 {
-                continue;
-            }
-            let verts: Vec<Vec3> = (p.first..p.first + p.count).map(|k| Vec3::from(mesh.vertices[k as usize].pos)).collect();
-            let light = if v0.light == crate::mesh::NO_LIGHT { NO_LIGHT } else { v0.light };
-            let cell = p.cell;
-            if mode == MODE_LIQUID {
-                // Up-facing surface of lava or an emissive medium.
-                if p.normal.y < 0.5 {
-                    continue;
-                }
-                let Some(med) = level.cells.get(cell as usize).and_then(|c| c.medium).and_then(|m| level.media.get(m as usize)) else { continue };
-                let mat_em = med.material.and_then(|m| level.materials.get(m as usize)).map_or(0.0, |m| m.emissive[0].max(m.emissive[1]).max(m.emissive[2]));
-                if med.kind != "lava" && mat_em <= 0.01 {
-                    continue;
-                }
-                let c = lights::norm_max(med.color);
-                let rad = lights::mix3(c, [1.0, 0.45, 0.12], 0.3).map(|x| x * 1.2);
-                for part in split(&verts) {
-                    emitters.push(AreaEmitter::polygon(part, Vec3::Y, rad, light, cell, EmitterKind::Liquid));
-                    stats.liquids += 1;
-                }
-                continue;
-            }
-            let layer = (v0.info & INFO_LAYER_MASK != NO_LAYER).then_some(v0.info & INFO_LAYER_MASK).filter(|&l| (l as usize) < gt.albedo.len());
-            let Some(mat) = level.materials.get(v0.material as usize) else { continue };
-            let em = mat.emissive;
-            if em[0].max(em[1]).max(em[2]) > 0.25 {
-                // Emissive surface: its polygon is the light.
-                let tex = layer.map_or([1.0; 3], |l| albedo_img[l as usize]);
-                let rad: [f32; 3] = std::array::from_fn(|k| em[k] * tex[k]);
-                if lum(rad) > 0.02 {
-                    for part in split(&verts) {
-                        emitters.push(AreaEmitter::polygon(part, p.normal, rad, light, cell, EmitterKind::Surface));
-                        stats.surfaces += 1;
-                    }
-                    continue;
-                }
-            }
-            // Glow-mask blobs: a small quad per texture repeat that lands on the polygon.
-            let Some(l) = layer.filter(|&l| !blobs[l as usize].is_empty()) else { continue };
-            let uvs: Vec<Vec2> = (p.first..p.first + p.count).map(|k| Vec2::from(mesh.vertices[k as usize].uv)).collect();
-            // Affine uv -> world from the best-conditioned corner.
-            let (du1, du2, dp1, dp2) = (uvs[1] - uvs[0], uvs[2] - uvs[0], verts[1] - verts[0], verts[2] - verts[0]);
-            let det = du1.perp_dot(du2);
-            if det.abs() < 1e-6 {
-                continue;
-            }
-            // p = p0 + a * dpdu + b * dpdv with [du1; du2] [dpdu; dpdv] = [dp1; dp2].
-            let dpdu = (dp1 * du2.y - dp2 * du1.y) / det;
-            let dpdv = (dp2 * du1.x - dp1 * du2.x) / det;
-            let to_world = |uv: Vec2| verts[0] + dpdu * (uv.x - uvs[0].x) + dpdv * (uv.y - uvs[0].y);
-            let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
-            for q in &uvs {
-                lo = lo.min(*q);
-                hi = hi.max(*q);
-            }
-            if (hi - lo).x * (hi - lo).y > 4096.0 {
-                continue;
-            }
-            let area_uv: f32 = (0..uvs.len()).map(|i| uvs[i].perp_dot(uvs[(i + 1) % uvs.len()])).sum();
-            let sign = area_uv.signum();
-            for b in &blobs[l as usize] {
-                let mut found = Vec::new();
-                for iv in lo.y.floor() as i32..=hi.y.ceil() as i32 {
-                    for iu in lo.x.floor() as i32..=hi.x.ceil() as i32 {
-                        let q = Vec2::new(iu as f32 + b.uv.x, iv as f32 + b.uv.y);
-                        if inside2(&uvs, sign, q, 0.0) {
-                            found.push(q);
-                        }
-                    }
-                }
-                let total = found.len();
-                if total == 0 {
-                    continue;
-                }
-                let keep = total.min(MAX_GLOW_PER_POLY);
-                let share = total as f32 / keep as f32;
-                // Mean albedo under the mask (the blob colour is normalised).
-                let l0 = lum(b.color).max(1e-3);
-                let rad = b.color.map(|c| c * b.luma / l0 * GLOW_GAIN * share);
-                let half = 0.5 * b.area.max(0.0004).sqrt();
-                let (au, av) = (dpdu * half, dpdv * half);
-                for k in 0..keep {
-                    let q = found[(k * total + total / 2) / keep];
-                    let c = to_world(q);
-                    let mut quad = vec![c - au - av, c + au - av, c + au + av, c - au + av];
-                    // Wind counter-clockwise seen from the front.
-                    if (quad[1] - quad[0]).cross(quad[2] - quad[0]).dot(p.normal) < 0.0 {
-                        quad.reverse();
-                    }
-                    if emitters.len() < MAX_EMITTERS {
-                        emitters.push(AreaEmitter::polygon(quad, p.normal, rad, light, cell, EmitterKind::Glow));
-                        stats.glows += 1;
-                    }
-                }
-            }
-        }
+        let mut emitters = extract_emitters(level, mesh, gt, fixtures, &mut stats);
 
         // ---- Sky and sun -----------------------------------------------------------------
         let sky_cell: Vec<bool> = level.cells.iter().map(|c| c.ceiling.mode == SurfaceMode::Sky).collect();

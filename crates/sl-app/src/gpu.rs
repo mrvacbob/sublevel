@@ -38,6 +38,10 @@ pub async fn init(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>)
         ..wgpu::Limits::downlevel_webgl2_defaults().using_resolution(al.clone())
     };
     if rq {
+        // Path-traced lighting: a four-target G-buffer and compute passes writing textures.
+        limits.max_storage_textures_per_shader_stage = al.max_storage_textures_per_shader_stage.min(4);
+        limits.max_color_attachment_bytes_per_sample = al.max_color_attachment_bytes_per_sample.min(64);
+        limits.max_color_attachments = al.max_color_attachments.min(8);
         limits.max_blas_primitive_count = al.max_blas_primitive_count;
         limits.max_blas_geometry_count = al.max_blas_geometry_count;
         limits.max_tlas_instance_count = al.max_tlas_instance_count;

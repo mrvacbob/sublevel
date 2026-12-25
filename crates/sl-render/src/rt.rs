@@ -18,6 +18,22 @@ use wgpu::util::DeviceExt;
 /// area and their floor..ceiling ranges overlap.
 pub fn overlap_layers(level: &Level) -> (Vec<u8>, Vec<u8>) {
     let n = level.cells.len();
+    let overlaps = overlaps(level, &|c| (level.cells[c].floor_h, level.cells[c].ceil_h));
+    let mut layer = vec![0u8; n];
+    for i in 0..n {
+        if overlaps[i].is_empty() {
+            continue;
+        }
+        let used: u8 = overlaps[i].iter().filter(|&&j| j < i).fold(0, |m, &j| m | (1 << layer[j]));
+        layer[i] = (1..8).find(|&l| used & (1 << l) == 0).unwrap_or(7);
+    }
+    let mask = (0..n).map(|i| overlaps[i].iter().fold(0xffu8, |m, &j| m & !(1 << layer[j])) | (1 << layer[i])).collect();
+    (layer, mask)
+}
+
+/// For every cell, the cells it shares space with; `heights` gives a cell's floor and ceiling.
+pub(crate) fn overlaps(level: &Level, heights: &dyn Fn(usize) -> (i32, i32)) -> Vec<Vec<usize>> {
+    let n = level.cells.len();
     let polys: Vec<Vec<Vec2>> = level
         .cells
         .iter()
@@ -59,8 +75,8 @@ pub fn overlap_layers(level: &Level) -> (Vec<u8>, Vec<u8>) {
             if bbox[j].0.y >= bbox[i].1.y || bbox[i].0.y >= bbox[j].1.y {
                 continue;
             }
-            let (ci, cj) = (&level.cells[i], &level.cells[j]);
-            if ci.floor_h.max(cj.floor_h) >= ci.ceil_h.min(cj.ceil_h) {
+            let (ci, cj) = (heights(i), heights(j));
+            if ci.0.max(cj.0) >= ci.1.min(cj.1) {
                 continue;
             }
             if !separated(&polys[i], &polys[j]) {
@@ -69,16 +85,7 @@ pub fn overlap_layers(level: &Level) -> (Vec<u8>, Vec<u8>) {
             }
         }
     }
-    let mut layer = vec![0u8; n];
-    for i in 0..n {
-        if overlaps[i].is_empty() {
-            continue;
-        }
-        let used: u8 = overlaps[i].iter().filter(|&&j| j < i).fold(0, |m, &j| m | (1 << layer[j]));
-        layer[i] = (1..8).find(|&l| used & (1 << l) == 0).unwrap_or(7);
-    }
-    let mask = (0..n).map(|i| overlaps[i].iter().fold(0xffu8, |m, &j| m & !(1 << layer[j])) | (1 << layer[i])).collect();
-    (layer, mask)
+    overlaps
 }
 
 pub struct RayScene {
@@ -130,6 +137,18 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, mesh: &LevelMesh, layer
     if !device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
         return None;
     }
+    let parts = (0..8u8).map(|layer| (layer, shadow_geometry(mesh, layers, layer))).collect();
+    build_parts(device, queue, parts)
+}
+
+/// Positions, indices and mesh triangles of one layer (see [`shadow_geometry`]).
+pub(crate) type LayerGeometry = (Vec<[f32; 3]>, Vec<u32>, Vec<u32>);
+
+/// Acceleration structures from per-layer geometry (layer number is the instance's mask bit).
+pub(crate) fn build_parts(device: &wgpu::Device, queue: &wgpu::Queue, geometry: Vec<(u8, LayerGeometry)>) -> Option<RayScene> {
+    if !device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+        return None;
+    }
     let t0 = std::time::Instant::now();
     let limits = device.limits();
     struct Part {
@@ -143,8 +162,7 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, mesh: &LevelMesh, layer
     let mut parts = Vec::new();
     let mut triangles = 0u32;
     let mut prim_tris = Vec::new();
-    for layer in 0..8u8 {
-        let (pos, idx, tris) = shadow_geometry(mesh, layers, layer);
+    for (layer, (pos, idx, tris)) in geometry {
         if idx.is_empty() {
             continue;
         }

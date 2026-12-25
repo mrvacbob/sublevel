@@ -21,6 +21,8 @@ pub mod gi_gpu;
 pub mod lights;
 pub mod mesh;
 pub mod props;
+pub mod pt;
+mod pt_gpu;
 pub mod rt;
 pub mod textures;
 
@@ -32,6 +34,7 @@ use sl_map::{CellId, Level, Light, LightAnimKind, UNITS};
 use wgpu::util::DeviceExt;
 
 pub use mesh::{LevelMesh, Vertex, map_to_world, world_to_map};
+pub use pt_gpu::PtQuality;
 pub use textures::LevelTextures;
 
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -191,6 +194,9 @@ pub enum LightMode {
     Authored,
     /// Emitters inferred at load (see [`lights`]), normalised to the authored light.
     Inferred,
+    /// Every pixel lit only by traced light: the level's emitters, sun and sky, and lamps invented
+    /// for lampless bright rooms (see [`pt`]). Needs ray queries; authored light without them.
+    Traced,
 }
 
 impl LightMode {
@@ -198,6 +204,7 @@ impl LightMode {
         match self {
             LightMode::Authored => "authored",
             LightMode::Inferred => "inferred",
+            LightMode::Traced => "traced",
         }
     }
 
@@ -205,6 +212,7 @@ impl LightMode {
         match s {
             "authored" => Some(LightMode::Authored),
             "inferred" => Some(LightMode::Inferred),
+            "traced" => Some(LightMode::Traced),
             _ => None,
         }
     }
@@ -212,7 +220,8 @@ impl LightMode {
     pub fn next(self) -> LightMode {
         match self {
             LightMode::Authored => LightMode::Inferred,
-            LightMode::Inferred => LightMode::Authored,
+            LightMode::Inferred => LightMode::Traced,
+            LightMode::Traced => LightMode::Authored,
         }
     }
 }
@@ -291,6 +300,37 @@ pub struct Look {
     pub ao: bool,
     /// Draw `Level::props` as billboards.
     pub props: bool,
+    /// Traced lights have their own band count and recede switch (defaults chosen for them), so
+    /// changing one mode's look leaves the others alone.
+    pub bands_traced: u32,
+    pub recede_traced: bool,
+    /// Inferred lights: least light on a surface, as a share of its authored light. 0 lets rooms
+    /// no lamp reaches go black; about 0.85 keeps every room as bright as authored.
+    pub light_floor: f32,
+    /// Camera fill light (`headlight`) in inferred and traced lights, for finding the way in the
+    /// dark. Authored light always has it.
+    pub fill: bool,
+    /// Work per pixel of traced lights.
+    pub pt_quality: PtQuality,
+}
+
+impl Look {
+    /// Light bands of the current light mode.
+    pub fn bands_now(&self) -> u32 {
+        if self.lights == LightMode::Traced { self.bands_traced } else { self.bands }
+    }
+
+    pub fn recede_now(&self) -> bool {
+        if self.lights == LightMode::Traced { self.recede_traced } else { self.recede }
+    }
+
+    pub fn bands_mut(&mut self) -> &mut u32 {
+        if self.lights == LightMode::Traced { &mut self.bands_traced } else { &mut self.bands }
+    }
+
+    pub fn recede_mut(&mut self) -> &mut bool {
+        if self.lights == LightMode::Traced { &mut self.recede_traced } else { &mut self.recede }
+    }
 }
 
 /// Number of steps above `Look::bright_threshold` when bright bands are on. Must match the
@@ -336,6 +376,11 @@ impl Default for Look {
             shadows: true,
             ao: true,
             props: true,
+            bands_traced: 0,
+            recede_traced: false,
+            light_floor: 0.4,
+            fill: false,
+            pt_quality: PtQuality::Medium,
         }
     }
 }
@@ -597,6 +642,12 @@ pub struct Renderer {
     /// Geometry moved since the acceleration structure was built (rebuilt on the next inferred
     /// frame).
     geo_pending: Option<LevelMesh>,
+    /// Path-traced lighting (with ray queries), built on first use.
+    pt: Option<Box<pt_gpu::PtGpu>>,
+    pt_ext: Option<pt_gpu::PtExternal>,
+    /// It did not fit (or there are no ray queries): traced lights fall back to authored ones.
+    pt_failed: bool,
+    pt_pending: bool,
     scene_gi_pipeline: Option<wgpu::RenderPipeline>,
     glass_gi_pipeline: Option<wgpu::RenderPipeline>,
     /// Fills pixels no cell covered with the level's sky (when it has a textured one).
@@ -627,6 +678,15 @@ pub struct Renderer {
     props: Option<props::Props>,
     debug_output: DebugOutput,
     pub look: Look,
+}
+
+/// Vertex attributes of [`Vertex`].
+pub(crate) fn scene_attrs() -> [wgpu::VertexAttribute; 12] {
+    wgpu::vertex_attr_array![
+        0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x3,
+        4 => Float32x3, 5 => Uint32, 6 => Uint32, 7 => Uint32,
+        8 => Float32x4, 9 => Uint32, 10 => Uint32, 11 => Float32x2
+    ]
 }
 
 fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
@@ -870,6 +930,7 @@ impl Renderer {
             if self.ray_scene.is_some() {
                 self.geo_pending = Some(mesh);
             }
+            self.pt_pending = self.pt.is_some();
         }
     }
 
@@ -1098,11 +1159,7 @@ impl Renderer {
             immediate_size: 0,
         });
 
-        let attrs = wgpu::vertex_attr_array![
-            0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x3,
-            4 => Float32x3, 5 => Uint32, 6 => Uint32, 7 => Uint32,
-            8 => Float32x4, 9 => Uint32, 10 => Uint32, 11 => Float32x2
-        ];
+        let attrs = scene_attrs();
         let scene_pipeline_for = |fs: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("scene"),
             layout: Some(&scene_layout),
@@ -1271,6 +1328,19 @@ impl Renderer {
         let (vbuf, ibuf) = Self::geometry_buffers(device, &mesh);
         let props = props::Props::new(device, queue, level, &textures.props, [&globals_bgl, &clip_bgl, &light_bgl], &scene_shader);
 
+        let pt_ext = rq.then(|| pt_gpu::PtExternal {
+            globals_bgl: globals_bgl.clone(),
+            clip_bgl: clip_bgl.clone(),
+            depth_bgl: depth_bgl.clone(),
+            sprite_bgl: props.as_ref().map(|p| p.sprite_bgl.clone()),
+            lights_buf: lights_buf.clone(),
+            tex: tex_view.clone(),
+            glow: glow_view.clone(),
+            sky: sky_view.clone(),
+            sampler: material_sampler.clone(),
+            first_sky,
+        });
+
         Renderer {
             output_format,
             scene_pipeline,
@@ -1293,6 +1363,10 @@ impl Renderer {
             gi_dummy,
             gi_failed: false,
             geo_pending: None,
+            pt: None,
+            pt_ext,
+            pt_failed: false,
+            pt_pending: false,
             scene_gi_pipeline,
             glass_gi_pipeline,
             backdrop_pipeline,
@@ -1521,6 +1595,37 @@ impl Renderer {
         }
         let ray = self.ray_scene.as_ref();
         self.light_bg = Self::light_bind_group(device, &self.light_bgl, &self.light_bufs, ray, self.gi.as_ref(), self.gi_dummy.as_ref());
+    }
+
+    /// Build the path-traced lighting on first use; `false` when it cannot run here (said once).
+    pub fn ensure_pt(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if self.pt.is_none() && !self.pt_failed {
+            self.pt = match (&self.gi_src, &self.pt_ext) {
+                (Some(src), Some(ext)) => {
+                    let mesh = LevelMesh::build_with(&src.level, &self.material_layer, &self.translucent_layer);
+                    pt_gpu::PtGpu::new(device, queue, &src.level, mesh, &src.tex, &src.fixtures, ext.clone()).map(Box::new)
+                }
+                _ => {
+                    eprintln!("traced lights need ray queries, which this device lacks: showing authored light");
+                    None
+                }
+            };
+            self.pt_failed = self.pt.is_none();
+            self.pt_pending = false;
+        }
+        self.pt.is_some()
+    }
+
+    /// Path-traced lighting stats, once it runs: what was set up, and GPU bytes used.
+    pub fn pt_info(&self) -> Option<(&pt::PtStats, u64)> {
+        self.pt.as_ref().map(|p| (p.stats(), p.memory()))
+    }
+
+    /// Start the traced picture's average over (as after a cut).
+    pub fn pt_reset(&mut self) {
+        if let Some(p) = &mut self.pt {
+            p.reset_history();
+        }
     }
 
     /// What inferred-light setup derived at load.
@@ -1816,6 +1921,32 @@ impl Renderer {
             }
         }
         let use_gi = inferred && self.gi.is_some();
+        let traced = look.lights == LightMode::Traced && self.debug_output == DebugOutput::Shaded && self.ensure_pt(device, queue);
+        if traced {
+            let pt = self.pt.as_mut().expect("checked");
+            if std::mem::take(&mut self.pt_pending) {
+                let src = self.gi_src.as_ref().expect("traced lights are built from it");
+                let mesh = LevelMesh::build_with(&src.level, &self.material_layer, &self.translucent_layer);
+                pt.set_geometry(device, queue, &src.level, mesh, &src.tex);
+            }
+            pt.quality = look.pt_quality;
+            pt.begin(
+                device,
+                queue,
+                encoder,
+                &pt_gpu::PtFrame {
+                    camera,
+                    size: target_size,
+                    time: look.time,
+                    lights: &self.light_data,
+                    cells: &draw_cells,
+                    textures: look.textures,
+                    glow: look.glow,
+                    glow_gain: look.glow_gain,
+                    sun: true,
+                },
+            );
+        }
         if let Some(g) = &mut self.gi {
             g.set_ao(queue, look.ao);
         }
@@ -1836,19 +1967,32 @@ impl Renderer {
 
         let on = |b: bool| if b { 1.0 } else { 0.0 };
         let vp = camera.view_proj(aspect);
+        // Share of the authored look's black-lifting terms (ambient floor, camera fill, haze) that
+        // stays: inferred light scales them with its floor, traced light has none.
+        let lift = match look.lights {
+            _ if traced => 0.0,
+            _ if inferred => (look.light_floor / gi_gpu::FLOOR).clamp(0.0, 1.0),
+            _ => 1.0,
+        };
+        let fill = if look.fill { 1.0 } else { lift };
+        let haze_k = if traced { 1.0 } else { lift };
         let globals = Globals {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
             cam_pos: [camera.pos.x, camera.pos.y, camera.pos.z, look.time],
-            haze: [look.haze_color[0], look.haze_color[1], look.haze_color[2], look.haze_density],
-            look0: [look.bands as f32, look.ambient, look.headlight, look.headlight_range],
-            look1: [look.recede_distance, on(look.recede), on(look.textures), self.lights.len() as f32],
+            haze: [look.haze_color[0] * haze_k, look.haze_color[1] * haze_k, look.haze_color[2] * haze_k, look.haze_density],
+            look0: [if traced { look.bands_traced } else { look.bands } as f32, look.ambient * lift, look.headlight * fill, look.headlight_range],
+            look1: [look.recede_distance, on(if traced { look.recede_traced } else { look.recede }), on(look.textures), self.lights.len() as f32],
             warm: [look.warm_key[0], look.warm_key[1], look.warm_key[2], look.warm_strength],
             look2: [on(look.bright_bands), look.bright_threshold, BRIGHT_STEPS as f32, look.bright_top],
             look3: [look.headlight_falloff, on(look.shadow_style), on(look.glow && look.textures), look.glow_gain],
             look4: [look.desat_amount, look.desat_start, look.dim_floor, on(inferred && look.shadows && self.light_info.ray_query)],
-            look5: [on(look.materials && look.textures), self.debug_output as u32 as f32, on(transparent), on(inferred)],
-            look6: underwater.map_or([0.0; 4], |m| [m.color[0], m.color[1], m.color[2], 0.0]),
+            look5: [on(look.materials && look.textures), self.debug_output as u32 as f32, on(transparent), on(inferred || traced)],
+            look6: underwater.map_or([0.0, 0.0, 0.0, look.light_floor], |m| {
+                // Inferred: the liquid darkens with everything else (lava lights itself).
+                let k = if traced || m.kind == 1 { 1.0 } else { lift };
+                [m.color[0] * k, m.color[1] * k, m.color[2] * k, look.light_floor]
+            }),
             look7: underwater.map_or([0.0, -1.0, 0.0, self.first_sky as f32], |m| [m.height, m.kind as f32, 1.0, self.first_sky as f32]),
             bright_tint: [look.bright_tint[0], look.bright_tint[1], look.bright_tint[2], self.sky_layer.map_or(-1.0, |l| l as f32)],
         };
@@ -1870,7 +2014,72 @@ impl Renderer {
         queue.write_buffer(&self.tonemap_buf, 0, bytemuck::bytes_of(&params));
         queue.write_buffer(&self.bloom.params, 0, bytemuck::cast_slice(&[look.bloom_threshold, 0.35, 0.0, 0.0]));
 
-        {
+        let store_depth = if any_trans || underwater.is_some() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
+        if traced {
+            let pt = self.pt.as_ref().expect("checked");
+            {
+                let clear = |view| {
+                    Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })
+                };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("pt g-buffer"),
+                    color_attachments: &pt.attachments().map(clear),
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &t.depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: store_depth }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&pt.gbuffer_pipe);
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(3, &pt.raster_bg, &[]);
+                pass.set_vertex_buffer(0, pt.vbuf.slice(..));
+                pass.set_index_buffer(pt.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                for (r, offset, [x, y, w, h]) in draws.iter().filter(|d| !d.0.opaque.is_empty()) {
+                    pass.set_bind_group(1, &self.clip_bg, &[*offset]);
+                    pass.set_scissor_rect(*x, *y, *w, *h);
+                    pass.draw_indexed(r.opaque.clone(), 0, 0..1);
+                }
+                if let (Some(p), Some(pipe)) = (self.props.as_ref().filter(|_| !prop_draws.is_empty()), &pt.prop_pipe) {
+                    pass.set_pipeline(pipe);
+                    pass.set_vertex_buffer(0, p.vbuf.slice(..));
+                    for &(sprite, draw, first) in &prop_draws {
+                        let (_, offset, [x, y, w, h]) = &draws[draw];
+                        pass.set_bind_group(1, &self.clip_bg, &[*offset]);
+                        pass.set_bind_group(2, &p.bind_groups[sprite as usize], &[]);
+                        pass.set_scissor_rect(*x, *y, *w, *h);
+                        pass.draw(first..first + 6, 0..1);
+                    }
+                }
+            }
+            pt.light(encoder);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pt composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.hdr_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pt.composite_pipe);
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(1, pt.composite_bg(), &[]);
+            pass.set_bind_group(3, &pt.raster_bg, &[]);
+            pass.draw(0..3, 0..1);
+        } else {
             let [r, g, b] = look.clear;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
@@ -1893,7 +2102,7 @@ impl Renderer {
                     view: &t.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: if any_trans || underwater.is_some() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                        store: store_depth,
                     }),
                     stencil_ops: None,
                 }),
@@ -1965,13 +2174,24 @@ impl Renderer {
             pass.set_bind_group(3, &self.light_bg, &[]);
             if underwater.is_some() {
                 // Fog first, up to the surface; surfaces drawn after fog themselves.
-                pass.set_pipeline(&self.underwater_pipeline);
+                match self.pt.as_ref().filter(|_| traced) {
+                    Some(p) => {
+                        pass.set_bind_group(3, &p.raster_bg, &[]);
+                        pass.set_pipeline(&p.underwater_pipe);
+                    }
+                    None => pass.set_pipeline(&self.underwater_pipeline),
+                }
                 pass.set_bind_group(1, &self.clip_bg, &[0]);
                 pass.set_scissor_rect(0, 0, t.size.0, t.size.1);
                 pass.draw(0..3, 0..1);
             }
-            pass.set_vertex_buffer(0, self.vbuf.slice(..));
-            pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            let pt = self.pt.as_ref().filter(|_| traced);
+            let (vbuf, ibuf) = pt.map_or((&self.vbuf, &self.ibuf), |p| (&p.vbuf, &p.ibuf));
+            if let Some(p) = pt {
+                pass.set_bind_group(3, &p.raster_bg, &[]);
+            }
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
             // Back to front: portal traversal order reversed. Within a cell, glass sits on its
             // exit edges, behind anything inside the cell such as its liquid.
             let mut current = None;
@@ -1991,7 +2211,12 @@ impl Renderer {
                             (true, _) => &self.glass_inferred_pipeline,
                             (false, _) => &self.glass_pipeline,
                         };
-                        pass.set_pipeline(if liquid { &self.liquid_pipeline } else { glass });
+                        pass.set_pipeline(match (pt, liquid) {
+                            (Some(p), true) => &p.liquid_pipe,
+                            (Some(p), false) => &p.glass_pipe,
+                            (None, true) => &self.liquid_pipeline,
+                            (None, false) => glass,
+                        });
                         current = Some(liquid);
                     }
                     pass.draw_indexed(range.clone(), 0, 0..1);
@@ -2048,6 +2273,9 @@ impl Renderer {
             pass.set_pipeline(&self.tonemap_pipeline);
             pass.set_bind_group(0, &t.tonemap_bg, &[]);
             pass.draw(0..3, 0..1);
+        }
+        if traced {
+            self.pt.as_mut().expect("checked").end();
         }
     }
 }

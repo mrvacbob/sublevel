@@ -16,9 +16,10 @@ pub const SLOTS: u32 = 64;
 const SLOT_STRIDE: u64 = 256;
 /// Cells measured below this share of their (lifted) authored light get the rest as ambient.
 const AMB_SHARE: f32 = 0.95;
-/// Least light, as a share of the authored light (`GI_FLOOR` in scene_gi.wgsl), and how far
+/// Least light, as a share of the authored light, that the exposure is fitted with (`GI_FLOOR` in
+/// scene_gi.wgsl); the renderer draws with `Look::light_floor`, usually much lower, and how far
 /// ambient occlusion takes it down (`GI_FLOOR_AO`).
-const FLOOR: f32 = 0.85;
+pub const FLOOR: f32 = 0.85;
 const FLOOR_AO: f32 = 0.45;
 /// Ambient occlusion on the bounce light (`GI_AO_IND` in scene_gi.wgsl).
 const AO_IND: f32 = 0.85;
@@ -801,7 +802,7 @@ impl GiGpu {
                     hi = mid;
                 }
             }
-            (lo * hi).sqrt().clamp(0.6, 1.5)
+            (lo * hi).sqrt().clamp(0.35, 1.25)
         };
         if std::env::var_os("SL_GI_DEBUG").is_some() {
             let pct = |mut v: Vec<f32>| -> [f32; 5] {

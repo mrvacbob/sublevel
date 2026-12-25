@@ -192,6 +192,12 @@ struct Placed {
     y: f32,
 }
 
+pub(crate) const VERTEX_STRIDE: u64 = std::mem::size_of::<PropVertex>() as u64;
+
+pub(crate) fn vertex_attrs() -> [wgpu::VertexAttribute; 6] {
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint32, 4 => Uint32, 5 => Uint32]
+}
+
 /// The quads to draw this frame: (sprite, draw-list index, first vertex).
 pub(crate) type PropDraw = (u32, usize, u32);
 
@@ -202,6 +208,7 @@ pub(crate) struct Props {
     pub(crate) pipeline: wgpu::RenderPipeline,
     pub(crate) pipeline_inferred: wgpu::RenderPipeline,
     pub(crate) bind_groups: Vec<wgpu::BindGroup>,
+    pub(crate) sprite_bgl: wgpu::BindGroupLayout,
     pub(crate) vbuf: wgpu::Buffer,
     verts: Vec<PropVertex>,
 }
@@ -318,7 +325,7 @@ impl Props {
             bind_group_layouts: &[Some(globals), Some(clip), Some(&sprite_bgl), Some(light)],
             immediate_size: 0,
         });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint32, 4 => Uint32, 5 => Uint32];
+        let attrs = vertex_attrs();
         let pipeline_for = |fs: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("props"),
@@ -328,7 +335,7 @@ impl Props {
                     entry_point: Some("vs_prop"),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<PropVertex>() as u64,
+                        array_stride: VERTEX_STRIDE,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &attrs,
                     })],
@@ -361,6 +368,7 @@ impl Props {
             pipeline,
             pipeline_inferred,
             bind_groups,
+            sprite_bgl,
             verts: Vec::new(),
         };
         props.set_heights(level);

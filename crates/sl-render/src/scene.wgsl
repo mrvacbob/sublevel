@@ -38,7 +38,8 @@ struct Globals {
     // x materials on (0/1), y debug output (0 shaded, 1 albedo, 2 emissive, 3 normal,
     // 4 depth, 5 cell id), z transparent pass on (0/1), w inferred lights on (0/1).
     look5: vec4<f32>,
-    // Underwater: rgb colour of the liquid the camera is in.
+    // Underwater: rgb colour of the liquid the camera is in. w: least inferred light, as a share
+    // of the authored light (`Look::light_floor`).
     look6: vec4<f32>,
     // Underwater: x surface height (world units), y liquid kind (-1: not submerged), z on (0/1).
     // w: first texture layer that lives in `sky_tex`.
@@ -559,10 +560,10 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
             let kd = select(KEY_DIR, r.key, r.key_i > 0.0);
             let relief = 1.0 + clamp(0.9 * (dot(nm, kd) - dot(n, kd)) * 0.5, -0.16, 0.12);
             gi_ind = r.indirect * relief;
-            // Floor: never much darker than the level's own light here (a room with no emitter
-            // the lightmap could find still reads), made up in the authored light's colour.
+            // Floor: a share of the level's own light here stays (a room with no emitter the
+            // lightmap could find still reads), made up in the authored light's colour.
             let have = max(r.direct.r, max(r.direct.g, r.direct.b)) + max(gi_ind.r, max(gi_ind.g, gi_ind.b));
-            gi_ind += lv.rgb * max(GI_FLOOR * r.floor_k * max(authored, head) - have, 0.0);
+            gi_ind += lv.rgb * max(g.look6.w * r.floor_k * max(authored, head) - have, 0.0);
             if r.band_sum {
                 inf_rgb += gi_ind;
                 gi_ind = vec3<f32>(0.0);
