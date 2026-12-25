@@ -1987,7 +1987,11 @@ impl Renderer {
             look3: [look.headlight_falloff, on(look.shadow_style), on(look.glow && look.textures), look.glow_gain],
             look4: [look.desat_amount, look.desat_start, look.dim_floor, on(inferred && look.shadows && self.light_info.ray_query)],
             look5: [on(look.materials && look.textures), self.debug_output as u32 as f32, on(transparent), on(inferred || traced)],
-            look6: underwater.map_or([0.0, 0.0, 0.0, look.light_floor], |m| [m.color[0], m.color[1], m.color[2], look.light_floor]),
+            look6: underwater.map_or([0.0, 0.0, 0.0, look.light_floor], |m| {
+                // Inferred: the liquid darkens with everything else (lava lights itself).
+                let k = if traced || m.kind == 1 { 1.0 } else { lift };
+                [m.color[0] * k, m.color[1] * k, m.color[2] * k, look.light_floor]
+            }),
             look7: underwater.map_or([0.0, -1.0, 0.0, self.first_sky as f32], |m| [m.height, m.kind as f32, 1.0, self.first_sky as f32]),
             bright_tint: [look.bright_tint[0], look.bright_tint[1], look.bright_tint[2], self.sky_layer.map_or(-1.0, |l| l as f32)],
         };
@@ -2169,7 +2173,13 @@ impl Renderer {
             pass.set_bind_group(3, &self.light_bg, &[]);
             if underwater.is_some() {
                 // Fog first, up to the surface; surfaces drawn after fog themselves.
-                pass.set_pipeline(&self.underwater_pipeline);
+                match self.pt.as_ref().filter(|_| traced) {
+                    Some(p) => {
+                        pass.set_bind_group(3, &p.raster_bg, &[]);
+                        pass.set_pipeline(&p.underwater_pipe);
+                    }
+                    None => pass.set_pipeline(&self.underwater_pipeline),
+                }
                 pass.set_bind_group(1, &self.clip_bg, &[0]);
                 pass.set_scissor_rect(0, 0, t.size.0, t.size.1);
                 pass.draw(0..3, 0..1);

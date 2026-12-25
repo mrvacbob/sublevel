@@ -180,6 +180,7 @@ pub(crate) struct PtGpu {
     pub composite_pipe: wgpu::RenderPipeline,
     pub liquid_pipe: wgpu::RenderPipeline,
     pub glass_pipe: wgpu::RenderPipeline,
+    pub underwater_pipe: wgpu::RenderPipeline,
     targets: Option<PtTargets>,
     bases: [u32; 2],
     /// First texel of each cell.
@@ -430,7 +431,8 @@ impl PtGpu {
                 depth_stencil: depth.map(|write| wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(write),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    // Full-screen passes (no vertices) cover everything.
+                    depth_compare: Some(if buffers.is_empty() { wgpu::CompareFunction::Always } else { wgpu::CompareFunction::Less }),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -448,6 +450,7 @@ impl PtGpu {
         let prop_pipe = ext.sprite_bgl.as_ref().map(|s| rpipe("pt props", &layout("pt props", [g, c, Some(s), r]), "vs_prop", &prop_vb, "fs_gprop", &gtargets, false, Some(true)));
         let composite_pipe = rpipe("pt composite", &layout("pt composite", [g, Some(&bgls.composite), None, r]), "vs_backdrop", &[], "fs_composite", &[t(HDR_FORMAT, None)], false, None);
         let liquid_pipe = rpipe("pt liquid", &trans, "vs_main", &level_vb, "fs_liquid_pt", &[t(HDR_FORMAT, blend)], true, Some(false));
+        let underwater_pipe = rpipe("pt underwater", &trans, "vs_backdrop", &[], "fs_underwater_pt", &[t(HDR_FORMAT, blend)], false, Some(false));
         let glass_pipe = rpipe("pt glass", &trans, "vs_main", &level_vb, "fs_glass_pt", &[t(HDR_FORMAT, blend)], true, Some(false));
 
         let bg = |label, layout: &wgpu::BindGroupLayout, bufs: &[(u32, &wgpu::Buffer)]| {
@@ -498,6 +501,7 @@ impl PtGpu {
             composite_pipe,
             liquid_pipe,
             glass_pipe,
+            underwater_pipe,
             targets: None,
             bases,
             cell_texels,

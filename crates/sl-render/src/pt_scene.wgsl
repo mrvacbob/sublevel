@@ -277,7 +277,7 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
     // Stepped bands, on the filtered light only.
     if g.look0.x > 0.5 {
         let v = max(e.r, max(e.g, e.b)) * ex;
-        let w = clamp(fwidth(sqrt(v)) * g.look0.x, 0.05, 0.5);
+        let w = clamp(fwidth(sqrt(v)) * g.look0.x, 0.2, 0.5);
         e *= band(v, g.look0.x, w) / max(v, 1e-5);
     }
     var c = albedo * e;
@@ -309,6 +309,31 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
     c = pt_grade(c * ex + albedo * head, dist);
     c += emit * glow_ex;
     return vec4<f32>(c, 1.0);
+}
+
+// Inside a liquid: it is only as bright as the light on the bottom under the eye (lava glows).
+@fragment
+fn fs_underwater_pt(i: BackOut) -> @location(0) vec4<f32> {
+    let d = textureLoad(depth_tex, vec2<i32>(i.clip.xy), 0);
+    let v = world_at(i.clip.xy, d) - g.cam_pos.xyz;
+    let dir = normalize(v);
+    var wd = select(length(v), 1e4, d >= SKY_TEST);
+    if dir.y > 1e-4 {
+        wd = min(wd, (g.look7.x - g.cam_pos.y) / dir.y);
+    }
+    let kind = u32(max(g.look7.y, 0.0));
+    let fog = underwater_fog(wd, 0.5);
+    if kind == 1u {
+        return fog;
+    }
+    let layer = pt_cell(bitcast<u32>(pt.ray0.w)).layer;
+    let h = pt_trace(pt.cam.xyz, vec3<f32>(0.0, -1.0, 0.0), 100.0, layer);
+    var lit = 0.0;
+    if h.prim < PT_BLOCKED && !h.sky {
+        let c = cache_hit(h.prim, pt.cam.xyz - vec3<f32>(0.0, h.t, 0.0));
+        lit = pt_lum(c.direct + c.indirect);
+    }
+    return vec4<f32>(fog.rgb * min(lit * pt_expo[0].x * 5.0, 1.2), fog.a);
 }
 
 // ---- Liquids and glass: mirror rays --------------------------------------------------------------------

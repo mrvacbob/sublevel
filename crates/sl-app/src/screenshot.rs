@@ -188,7 +188,7 @@ pub fn run(
         save(&g.device, &readback, (w, h), row, out)
     };
     shoot(&mut renderer, &pose, &cells, out)?;
-    if let Some(p) = path {
+    if let Some(p) = path.filter(|_| bench == 0) {
         // Fly on from the pose, one picture per frame, with everything carried from frame to frame.
         let stem = out.strip_suffix(".png").unwrap_or(out);
         let mut at = pose;
