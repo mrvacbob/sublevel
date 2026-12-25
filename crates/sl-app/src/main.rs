@@ -16,6 +16,8 @@
 //! and climb out, C or Q to dive, or swim forward looking steeply up or down. Flying: Space/E up,
 //! C/Q down.
 //!
+//! Map mode (Z in the window, `--map` for screenshots): see `map.rs` for its keys and flags.
+//!
 //! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures, H bright
 //! bands, K shadow style, L glow masks, M materials, O transparent pass, X texture set, J light
 //! model, U shadow rays, Y ambient occlusion, V props); P prints
@@ -37,6 +39,7 @@
 
 mod capture;
 mod gpu;
+mod map;
 mod nav;
 mod screenshot;
 mod window;
@@ -242,7 +245,8 @@ fn usage() -> ! {
          \x20             [--bright-bands on|off] [--shadow-style on|off] [--glow on|off] [--materials on|off]\n\
          \x20             [--transparent on|off] [--texset file|orig|enh|remake] [--time s] [--sdr] [--frames N]\n\
          \x20             [--lights authored|inferred] [--shadows on|off] [--ao on|off] [--accumulate N]\n\
-         \x20             [--props on|off] [--capture-set dir]"
+         \x20             [--props on|off] [--capture-set dir]\n\
+         \x20             [--map off|on|full] [--map-reveal on|off] [--map-up heading|north] [--map-zoom f]"
     );
     std::process::exit(2)
 }
@@ -314,6 +318,11 @@ fn parse_args() -> Args {
             "--ao" => a.look.ao = onoff(it.next()),
             "--props" => a.look.props = onoff(it.next()),
             "--texset" => a.texset = it.next().as_deref().and_then(TexSet::parse).unwrap_or_else(|| usage()),
+            s if s.starts_with("--map") => {
+                if !map::flag(s, it.next()) {
+                    usage()
+                }
+            }
             "--capture-set" => a.capture_set = Some(it.next().unwrap_or_else(|| usage())),
             "--accumulate" => a.accumulate = num(it.next()),
             "--time" => a.look.time = num(it.next()),

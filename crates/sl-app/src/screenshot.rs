@@ -69,6 +69,7 @@ pub fn run(
     });
 
     let accumulate = if look.lights == sl_render::LightMode::Inferred && renderer.gi_active() { accumulate } else { 0 };
+    let mut map = crate::map::MapState::headless(level, &pose, (w, h));
     if bench > 0 {
         // One untimed frame first: ray-traced lighting warms up and fits its exposure on first use.
         let mut t0 = std::time::Instant::now();
@@ -79,6 +80,7 @@ pub fn run(
             let cells = draw_list(level, vis, &pose, (w, h));
             let mut enc = g.device.create_command_encoder(&Default::default());
             renderer.render(&g.device, &g.queue, &mut enc, &view, (w, h), &pose.camera(), &cells);
+            map.draw(&g.device, &g.queue, &mut enc, &view, (w, h), FORMAT, level, &pose);
             g.queue.submit([enc.finish()]);
             g.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("poll: {e}"))?;
         }
@@ -141,6 +143,7 @@ pub fn run(
     let vis_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut enc = g.device.create_command_encoder(&Default::default());
     renderer.render(&g.device, &g.queue, &mut enc, &view, (w, h), &pose.camera(), &cells);
+    map.draw(&g.device, &g.queue, &mut enc, &view, (w, h), FORMAT, level, &pose);
     enc.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture: &target,

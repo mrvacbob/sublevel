@@ -15,6 +15,7 @@
 //!
 //! Nothing here blocks: no `poll(Wait)`, no buffer mapping. Readback lives with the caller.
 
+pub mod automap;
 pub mod gi;
 pub mod gi_gpu;
 pub mod lights;

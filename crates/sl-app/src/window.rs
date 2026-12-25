@@ -68,6 +68,7 @@ struct App {
     headroom_timer: f64,
     pose: Pose,
     vis: VisMode,
+    map: crate::map::MapState,
     last_bfs: u32,
     initial_size: (u32, u32),
     display: OwnedDisplayHandle,
@@ -86,7 +87,9 @@ pub fn run(level: Level, textures: LevelTextures, opts: Options, pose: Pose, vis
         VisMode::Bfs(d) => d,
         _ => 8,
     };
+    let map = crate::map::MapState::new(&level);
     let mut app = App {
+        map,
         walker: sl_sim::Walker::new(&level, pose.cell, pose.pos),
         walking: true,
         accumulator: 0.0,
@@ -296,6 +299,9 @@ impl App {
             &self.pose.camera(),
             &cells,
         );
+        self.map.observe(self.walking, self.vis, &self.pose, &cells);
+        let format = g.renderer.output_format();
+        self.map.draw(&g.gpu.device, &g.gpu.queue, &mut enc, &view, (g.config.width, g.config.height), format, &self.level, &self.pose);
         g.gpu.queue.submit([enc.finish()]);
         g.window.pre_present_notify();
         g.gpu.queue.present(frame);
@@ -419,6 +425,7 @@ impl App {
                             self.opts.look = Look { time: self.opts.look.time, ..*l };
                         }
                     }
+                    KeyCode::KeyZ | KeyCode::KeyI | KeyCode::Minus | KeyCode::Equal | KeyCode::Digit0 => self.map.key(code),
                     _ => {}
                 }
             }
