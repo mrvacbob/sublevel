@@ -1,6 +1,7 @@
 //! Map mode: a top-down drawing of the known cells, over the finished frame.
 //!
-//! Geometry is built once from the level (rest heights). Per frame only a uniform block changes,
+//! Geometry is built once from the level; its lines are redone when a lift comes to rest at a
+//! new height. Per frame only a uniform block changes,
 //! and when exploration or the player's cell changes, one state byte per cell.
 //!
 //! **Layers** (where cells share floor area): flood out from the player's cell through passable
@@ -12,7 +13,8 @@
 //!
 //! **Tidying** (drawing only): no line between cells whose floors are within [`SAME_FLOOR`] and
 //! hold the same medium; slivers and tiny cells get no step lines and cannot push a larger cell
-//! off the player's layer.
+//! off the player's layer. Low steps that are not part of a flight of stairs (rough ground,
+//! kerbs) are drawn much fainter than stairs and real ledges.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -27,6 +29,8 @@ const VISITED: u8 = 2;
 /// Added by [`layer_states`].
 pub const CURRENT: u8 = 4;
 pub const ABOVE: u8 = 8;
+/// Two bits on other layers' cells: height from the player in steps of 4 world units, 0 to 3.
+const AWAY_SHIFT: u32 = 4;
 
 /// Cells whose floor areas overlap by less than this (map units) only touch.
 const TOUCH: f64 = 8.0;
@@ -37,6 +41,10 @@ const TINY_AREA: f64 = 0.2;
 const TINY_WIDTH: f64 = 0.16;
 /// Walking-distance cost of a height change, per unit of height.
 const CLIMB_COST: f64 = 3.0;
+/// The same for getting on or off a platform.
+const LIFT_COST: f64 = 4.0 * UNITS as f64;
+/// How much nearer (walking distance) a cell must be to take floor area from one shown before.
+const STICKY: u64 = 8 * UNITS as u64;
 /// Most overlap partners remembered per cell (degenerate levels stack everything).
 const MAX_OVERLAPS: usize = 256;
 const STATE_WIDTH: u32 = 1024;
@@ -54,6 +62,10 @@ const PASSABLE: u32 = 0x100;
 /// A step low enough to take in stride: drawn fainter, so stairs and rough ground stay quiet.
 const LOW: u32 = 0x200;
 const LOW_STEP: i64 = UNITS as i64 * 3 / 8;
+/// A low step that is not a stair.
+const QUIET: u32 = 0x400;
+/// Deepest stair tread (map units).
+const TREAD: f64 = UNITS as f64 * 1.25;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -215,7 +227,10 @@ impl Plan {
                         let id = e.neighbor? as usize;
                         let n = level.cells.get(id)?;
                         let d = (centres[i][0] - centres[id][0]).hypot(centres[i][1] - centres[id][1]);
-                        let cost = d + CLIMB_COST * (c.floor_h as f64 - n.floor_h as f64).abs();
+                        // A lift's rest height says little about where the player rides it.
+                        let lift = c.platform.is_some() || n.platform.is_some();
+                        let climb = if lift { LIFT_COST } else { CLIMB_COST * (c.floor_h as f64 - n.floor_h as f64).abs() };
+                        let cost = d + climb;
                         Some((id as u32, cost.min(u32::MAX as f64) as u32, !e.blocks && room(c, n)))
                     })
                     .collect()
@@ -228,18 +243,36 @@ impl Plan {
 /// `known` with [`CURRENT`] set on the known cells of the player's layer and [`ABOVE`] on the
 /// other layers' cells that are higher than the player's.
 pub fn layer_states(level: &Level, plan: &Plan, known: &[u8], start: CellId) -> Vec<u8> {
+    layers_after(level, plan, known, start, &[])
+}
+
+/// The layers as shown over time: cells already on the player's layer give way only to ones
+/// nearer by a [`STICKY`] margin, so pacing over a threshold does not swap storeys to and fro.
+#[derive(Debug, Clone, Default)]
+pub struct LayerMemo(Vec<u8>);
+
+impl LayerMemo {
+    pub fn update(&mut self, level: &Level, plan: &Plan, known: &[u8], start: CellId) -> &[u8] {
+        self.0 = layers_after(level, plan, known, start, &self.0);
+        &self.0
+    }
+}
+
+fn layers_after(level: &Level, plan: &Plan, known: &[u8], start: CellId, before: &[u8]) -> Vec<u8> {
+    let was_current = |c: usize| before.get(c).is_some_and(|s| s & CURRENT != 0);
     let n = level.cells.len();
     let mut state: Vec<u8> = (0..n).map(|i| known.get(i).copied().unwrap_or(0) & (SEEN | VISITED)).collect();
     let base = level.cells.get(start as usize).map_or(0, |c| c.floor_h);
     let mut done = vec![false; n];
-    // Least first: (0 = reached on foot, 1 = otherwise), distance, cell.
+    // Least first: (0 = reached on foot, 1 = otherwise), distance, cell, whether the distance
+    // already includes the margin.
     let mut queue = BinaryHeap::new();
     if (start as usize) < n {
-        queue.push(Reverse((0u8, 0u64, start)));
+        queue.push(Reverse((0u8, 0u64, start, false)));
     }
     let mut next_root = 0;
     loop {
-        let Some(Reverse((stage, dist, c))) = queue.pop() else {
+        let Some(Reverse((stage, dist, c, late))) = queue.pop() else {
             // Parts not connected to the player by portals (teleporter destinations).
             while next_root < n && done[next_root] {
                 next_root += 1;
@@ -247,11 +280,16 @@ pub fn layer_states(level: &Level, plan: &Plan, known: &[u8], start: CellId) -> 
             if next_root == n {
                 break;
             }
-            queue.push(Reverse((1, 0, next_root as u32)));
+            queue.push(Reverse((1, 0, next_root as u32, false)));
             continue;
         };
         let c = c as usize;
         if done[c] {
+            continue;
+        }
+        // Never makes the player's own cell wait.
+        if !late && dist > 0 && state[c] != 0 && !was_current(c) && plan.overlaps[c].iter().any(|&p| was_current(p as usize) && !done[p as usize]) {
+            queue.push(Reverse((stage, dist + STICKY, c as u32, true)));
             continue;
         }
         done[c] = true;
@@ -264,19 +302,46 @@ pub fn layer_states(level: &Level, plan: &Plan, known: &[u8], start: CellId) -> 
                 state[c] |= CURRENT;
             } else {
                 rejected = true;
-                if level.cells[c].floor_h > base {
+                let rise = level.cells[c].floor_h as i64 - base as i64;
+                if rise > 0 {
                     state[c] |= ABOVE;
                 }
+                state[c] |= ((rise.unsigned_abs() / (4 * UNITS as u64)).min(3) as u8) << AWAY_SHIFT;
             }
         }
         for &(nb, cost, passable) in &plan.ways[c] {
             if !done[nb as usize] {
                 let on_foot = stage == 0 && passable && !rejected;
-                queue.push(Reverse((!on_foot as u8, dist + cost as u64, nb)));
+                queue.push(Reverse((!on_foot as u8, dist + cost as u64, nb, late)));
             }
         }
     }
     state
+}
+
+/// Whether a cell is one tread of a flight of stairs: a low step up and a low step down on
+/// opposite, parallel edges not far apart. Rough ground rarely lines up like that.
+fn is_tread(level: &Level, c: &Cell, poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    let steps: Vec<(i64, [f64; 2], [f64; 2])> = c
+        .edges
+        .iter()
+        .enumerate()
+        .take(n)
+        .filter_map(|(i, e)| {
+            let rise = level.cells.get(e.neighbor? as usize)?.floor_h as i64 - c.floor_h as i64;
+            let (a, b) = (poly[i], poly[(i + 1) % n]);
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let step = rise.abs() > SAME_FLOOR as i64 && rise.abs() <= LOW_STEP && len > 1.0;
+            step.then(|| (rise, a, [(b[0] - a[0]) / len, (b[1] - a[1]) / len]))
+        })
+        .collect();
+    steps.iter().filter(|s| s.0 > 0).any(|(_, a, d)| {
+        steps.iter().filter(|s| s.0 < 0).any(|(_, b, e)| {
+            let apart = (b[0] - a[0]) * d[1] - (b[1] - a[1]) * d[0];
+            d[0] * e[0] + d[1] * e[1] < -0.98 && apart.abs() < TREAD
+        })
+    })
 }
 
 /// Static geometry: floor triangles and edge/marker instances, relative to `origin`.
@@ -288,6 +353,14 @@ fn geometry(level: &Level, plan: &Plan, origin: [f64; 2]) -> (Vec<FillVertex>, V
     // No space at all and nothing that could open it: a solid block, drawn only as the walls
     // around it.
     let solid = |c: &Cell| c.platform.is_none() && c.ceiling.mode != SurfaceMode::Sky && c.ceil_h as i64 - c.floor_h as i64 <= 32;
+    let treads: Vec<bool> = level
+        .cells
+        .iter()
+        .map(|c| {
+            let poly = polygon(level, &c.verts);
+            poly.len() >= 3 && poly.len() == c.verts.len() && is_tread(level, c, &poly)
+        })
+        .collect();
     for (ci, c) in level.cells.iter().enumerate() {
         let poly = polygon(level, &c.verts);
         let n = poly.len();
@@ -338,7 +411,11 @@ fn geometry(level: &Level, plan: &Plan, origin: [f64; 2]) -> (Vec<FillVertex>, V
                     } else if plan.tiny[ci] || plan.tiny[id as usize] {
                         OPEN | passable
                     } else {
-                        let low = if (c.floor_h as i64 - nc.floor_h as i64).abs() <= LOW_STEP { LOW } else { 0 };
+                        let low = if (c.floor_h as i64 - nc.floor_h as i64).abs() <= LOW_STEP {
+                            if treads[ci] || treads[id as usize] { LOW } else { LOW | QUIET }
+                        } else {
+                            0
+                        };
                         STEP | passable | low
                     };
                     (id, kind)
@@ -373,6 +450,10 @@ fn geometry(level: &Level, plan: &Plan, origin: [f64; 2]) -> (Vec<FillVertex>, V
     (fills, lines)
 }
 
+fn floors(level: &Level, cells: &[CellId]) -> Vec<i32> {
+    cells.iter().map(|&c| level.cells[c as usize].floor_h).collect()
+}
+
 pub struct Automap {
     back: wgpu::RenderPipeline,
     fill: wgpu::RenderPipeline,
@@ -389,7 +470,12 @@ pub struct Automap {
     origin: [f64; 2],
     boxes: Vec<[f64; 4]>,
     plan: Plan,
+    /// Lift cells, their floors when the lines were made, and their floors last frame.
+    lifts: Vec<CellId>,
+    lifts_drawn: Vec<i32>,
+    lifts_last: Vec<i32>,
     states: Vec<u8>,
+    layers: LayerMemo,
     /// (version, player cell) the states were computed for.
     key: Option<(u64, CellId)>,
 }
@@ -402,10 +488,13 @@ impl Automap {
         let origin = if all[0] <= all[2] { [(all[0] + all[2]) * 0.5, (all[1] + all[3]) * 0.5] } else { [0.0; 2] };
         let plan = Plan::new(level);
         let (fills, lines) = geometry(level, &plan, origin);
+        let lifts: Vec<CellId> =
+            (0..level.cells.len()).filter(|&i| level.cells[i].platform.as_ref().is_some_and(|p| !p.is_door)).map(|i| i as CellId).collect();
+        let lifts_drawn = floors(level, &lifts);
         let buffer = |label, data: &[u8]| {
             // wgpu rejects empty buffers.
             let data = if data.is_empty() { &[0u8; 64][..] } else { data };
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage: wgpu::BufferUsages::VERTEX })
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST })
         };
         let fill_buf = buffer("map floors", bytemuck::cast_slice(&fills));
         let line_buf = buffer("map lines", bytemuck::cast_slice(&lines));
@@ -509,7 +598,11 @@ impl Automap {
             origin,
             plan,
             boxes,
+            lifts,
+            lifts_last: lifts_drawn.clone(),
+            lifts_drawn,
             states: Vec::new(),
+            layers: LayerMemo::default(),
             key: None,
         }
     }
@@ -569,12 +662,26 @@ impl Automap {
         level: &Level,
         view: &MapView,
     ) {
+        if !self.lifts.is_empty() {
+            let now = floors(level, &self.lifts);
+            if now == self.lifts_last && now != self.lifts_drawn {
+                let (_, lines) = geometry(level, &self.plan, self.origin);
+                // Moving a lift never adds or removes a line.
+                if lines.len() as u32 == self.line_count {
+                    queue.write_buffer(&self.line_buf, 0, bytemuck::cast_slice(&lines));
+                }
+                self.lifts_drawn.clone_from(&now);
+                // Which layers are above or below may have changed too.
+                self.key = None;
+            }
+            self.lifts_last = now;
+        }
         if self.key != Some((view.version, view.cell)) {
             self.key = Some((view.version, view.cell));
-            let states = layer_states(level, &self.plan, view.known, view.cell);
+            let states = self.layers.update(level, &self.plan, view.known, view.cell);
             if states != self.states {
                 let rows = self.state_tex.height();
-                let mut texels = states.clone();
+                let mut texels = states.to_vec();
                 texels.resize((STATE_WIDTH * rows) as usize, 0);
                 queue.write_texture(
                     self.state_tex.as_image_copy(),
@@ -582,7 +689,7 @@ impl Automap {
                     wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(STATE_WIDTH), rows_per_image: Some(rows) },
                     self.state_tex.size(),
                 );
-                self.states = states;
+                self.states = states.to_vec();
             }
         }
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&self.uniforms_for(view, size)));

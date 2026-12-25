@@ -157,6 +157,7 @@ fn vs_line(
     var kind = kind_in & 0xffu;
     var low = (kind_in & 0x200u) != 0u;
     let passable = (kind_in & 0x100u) != 0u;
+    let quiet = (kind_in & 0x400u) != 0u;
     if (nb != NONE) {
         let n = state(nb);
         if ((n & SEEN) != 0u) {
@@ -191,7 +192,7 @@ fn vs_line(
         case TELEPORT: { width = 11.0; color = vec4f(WARM, 0.9); }
         default: {}
     }
-    if (kind == STEP && low) { color.a = 0.45; }
+    if (kind == STEP && low) { color.a = select(0.45, 0.16, quiet); }
     var offset = vec2f(0.0);
     if (!main) {
         // Another storey: thin, dim and shifted, so it shows even where the rooms have the
@@ -204,6 +205,8 @@ fn vs_line(
             color = vec4f(0.05, 0.30, 0.34, 0.75);
             offset = vec2f(-4.0, 4.0) * u.ui;
         }
+        // Further storeys recede.
+        color.a *= 1.0 - 0.25 * f32((s >> 4u) & 3u);
     }
     let half = width * u.ui * 0.5;
     let p0 = to_px(a) + offset;

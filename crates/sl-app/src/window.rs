@@ -10,6 +10,8 @@
 //! T textures, H bright bands (stepped light above the normal range, into HDR headroom),
 //! K shadow style (quiet, cool shadow bands), L glow masks, M materials (normal maps and
 //! highlights), V props (billboard sprites), O transparent pass (liquids, blended glass, underwater tint), X texture set (original / enhanced / remake, for imported levels; reloads).
+//! Map keys: Z map off / overlay / full screen; while it is open, I heading-up or north-up,
+//! - and = zoom, 0 reveal everything (see `map.rs`).
 //! F12 writes a capture set (final frame plus albedo, emissive, normal, depth and cell-id
 //! images and meta.json) to `captures/shot_<unix time>/`.
 //!

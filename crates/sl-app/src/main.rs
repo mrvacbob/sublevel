@@ -16,7 +16,8 @@
 //! and climb out, C or Q to dive, or swim forward looking steeply up or down. Flying: Space/E up,
 //! C/Q down.
 //!
-//! Map mode (Z in the window, `--map` for screenshots): see `map.rs` for its keys and flags.
+//! Map mode: Z cycles off / overlay / full screen, I swaps heading-up and north-up, - and = zoom,
+//! 0 reveals everything. `--map` and friends do the same for screenshots; see `map.rs`.
 //!
 //! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures, H bright
 //! bands, K shadow style, L glow masks, M materials, O transparent pass, X texture set, J light
