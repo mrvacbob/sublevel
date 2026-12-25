@@ -68,6 +68,15 @@ pub fn run(
         mapped_at_creation: false,
     });
 
+    // One frame at `pose`, not read back (traced lights carry their history over).
+    let frame = |renderer: &mut Renderer, pose: &Pose| {
+        let cells = draw_list(level, vis, pose, (w, h));
+        let mut enc = g.device.create_command_encoder(&Default::default());
+        renderer.render(&g.device, &g.queue, &mut enc, &view, (w, h), &pose.camera(), &cells);
+        g.queue.submit([enc.finish()]);
+        let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+    };
+    let traced_frames = accumulate.saturating_sub(1);
     let accumulate = if look.lights == sl_render::LightMode::Inferred && renderer.gi_active() { accumulate } else { 0 };
     if bench > 0 {
         // One untimed frame first: ray-traced lighting warms up and fits its exposure on first use.
@@ -92,6 +101,19 @@ pub fn run(
         renderer.gi_accumulate(&g.device, &g.queue, accumulate);
         g.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("poll: {e}"))?;
         eprintln!("accumulate: {accumulate} sweeps x {} updates in {:.0} ms, emitter gain {:.2}", renderer.gi_sweep(), t0.elapsed().as_secs_f64() * 1000.0, renderer.gi_exposure().unwrap_or(1.0));
+    }
+    if look.lights == sl_render::LightMode::Traced {
+        // Still picture: this many frames averaged (seeded, so always the same).
+        renderer.pt_reset();
+        for _ in 0..traced_frames {
+            frame(&mut renderer, &pose);
+        }
+    }
+    if let Some((s, bytes)) = renderer.pt_info() {
+        eprintln!(
+            "traced lights: {} lights ({} fixtures, {} emissive x {:.2}, {} sky, {} invented lamps), {} list entries (longest {}, {} cut), {} ray layers ({} clashes), {} cache texels of {:.2}, set up in {:.0} ms, {:.0} MB",
+            s.lights, s.fixtures, s.emissive, s.gain, s.sky, s.lamps, s.entries, s.longest_list, s.cut_lists, s.layers, s.layer_clashes, s.texels, s.texel, s.millis, bytes as f64 / 1e6
+        );
     }
     if let Some(gs) = &renderer.light_info().gi {
         eprintln!(

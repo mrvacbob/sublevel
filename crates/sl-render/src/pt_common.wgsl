@@ -1,0 +1,484 @@
+// Path-traced lighting: data and functions shared by the compute passes (pt.wgsl) and the raster
+// passes (pt_scene.wgsl). `PTG` is replaced by the bind group number. See pt.rs and pt_gpu.rs.
+
+struct Pt {
+    prev_view_proj: mat4x4<f32>,
+    // World position of a pixel at view depth z: cam + (ray0 + x * rayx + y * rayy) * z, with x, y
+    // the pixel centre in pixels.
+    cam: vec4<f32>,
+    ray0: vec4<f32>,
+    rayx: vec4<f32>,
+    rayy: vec4<f32>,
+    // Last frame's camera (w: 1 when history is usable).
+    prev_cam: vec4<f32>,
+    prev_ray0: vec4<f32>,
+    prev_rayx: vec4<f32>,
+    prev_rayy: vec4<f32>,
+    // Width, height, frame number, history cap (frames).
+    size: vec4<u32>,
+    // Toward the sun; w 1 when there is one.
+    sun_dir: vec4<f32>,
+    // Sun light on a surface facing it; w the sun's angular radius.
+    sun_col: vec4<f32>,
+    // Untextured sky colour; w panorama layer (>= 0), -1 untextured, -2 no sky.
+    sky: vec4<f32>,
+    // x sky radiance gain, y authored light count, zw cache atlas size.
+    misc: vec4<f32>,
+    // x primitive base, y chart base (vec4 offsets into `geo`), z 1 when portals switch layers,
+    // w indirect rate (1: every pixel every frame, 4: one pixel in four).
+    offs: vec4<u32>,
+    // x direct samples, y bounce samples, z sky panorama is in `tex` (0) or `sky_tex` (1), w time.
+    knobs: vec4<f32>,
+    // x glow gain, y textures on, z glow on, w bounce saturation.
+    knobs2: vec4<f32>,
+};
+
+@group(PTG) @binding(20) var<uniform> pt: Pt;
+@group(PTG) @binding(21) var pt_as: acceleration_structure;
+// Lights (4 vec4), light vertices, primitives (5 vec4), charts (3 vec4).
+//   light: (centre, shadow radius) (normal, kind | vertex count << 4 | first vertex << 8)
+//          (radiance, authored light) (1 / reference intensity (negative: animated), area, bounding radius, ball radius);
+//          kind 0 polygon, 1 ball, 2 sky polygon
+//   primitive: (mean albedo, chart) (normal, cell) (du/dp, u at the origin) (dv/dp, v at the
+//          origin) (emissive, vertex info bits or portal bit 31 | target layer << 28)
+//   chart: (u axis / texel, offset) (v axis / texel, offset) (texel centre bounds)
+@group(PTG) @binding(22) var<storage, read> geo: array<vec4<f32>>;
+// Per cell (first entry, count, layer | flags << 8, lamp light), then light list entries.
+@group(PTG) @binding(23) var<storage, read> pt_cells: array<u32>;
+// Radiance cache: irradiance per texel, (direct, indirect) as two rgba16f each.
+@group(PTG) @binding(24) var<storage, read> cache: array<vec4<u32>>;
+@group(PTG) @binding(25) var<uniform> pt_lights: array<vec4<f32>, 1024>;
+@group(PTG) @binding(26) var pt_tex: texture_2d_array<f32>;
+@group(PTG) @binding(27) var pt_glow: texture_2d_array<f32>;
+@group(PTG) @binding(28) var pt_sky: texture_2d_array<f32>;
+@group(PTG) @binding(29) var pt_samp: sampler;
+
+const PT_PI: f32 = 3.14159265;
+const PT_NONE: u32 = 0xffffffffu;
+const PT_BLOCKED: u32 = 0xfffffffeu;
+const PT_SKY_REPEATS: f32 = 4.0;
+const PT_SKY_SPAN: f32 = 1.85;
+const CELL_OUTDOOR: u32 = 1u;
+const CELL_SUN: u32 = 2u;
+// How bright an invented lamp looks, as a share of the light it casts (it would clip to flat white).
+const LAMP_LOOK: f32 = 5.0;
+
+fn pt_lum(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+struct PtCell {
+    first: u32,
+    count: u32,
+    layer: u32,
+    flags: u32,
+    lamp: u32,
+};
+
+fn pt_cell(c: u32) -> PtCell {
+    let n = pt_cells[0] / 4u;
+    let b = min(c, max(n, 1u) - 1u) * 4u;
+    let lf = pt_cells[b + 2u];
+    return PtCell(pt_cells[b], pt_cells[b + 1u], lf & 255u, lf >> 8u, pt_cells[b + 3u]);
+}
+
+// ---- Random numbers: hash per pixel and dimension, golden-ratio steps over frames ------------
+var<private> rng_seed: u32;
+var<private> rng_dim: u32;
+var<private> rng_step: f32;
+
+fn pt_hash(x: u32) -> u32 {
+    var v = x * 747796405u + 2891336453u;
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return (v >> 22u) ^ v;
+}
+
+fn rnd() -> f32 {
+    rng_dim += 1u;
+    let off = f32(pt_hash(rng_seed ^ (rng_dim * 0x9E3779B9u)) >> 8u) / 16777216.0;
+    let alpha = fract(f32(rng_dim) * 0.7548776662 + 0.5698402910 * f32(rng_dim * rng_dim));
+    return fract(off + rng_step * (0.6180339887 + alpha));
+}
+
+// ---- Rays --------------------------------------------------------------------------------------
+
+struct PtHit {
+    // Primitive record (index into `geo`), PT_NONE: nothing within reach, PT_BLOCKED: nothing to see.
+    prim: u32,
+    t: f32,
+    sky: bool,
+};
+
+// Nearest surface along the ray from a point in `layer`, following portals into other layers.
+fn pt_trace(o: vec3<f32>, d: vec3<f32>, tmax: f32, layer: u32) -> PtHit {
+    var l = layer;
+    var t0 = 0.0005;
+    for (var k = 0u; k < 32u; k++) {
+        var rq: ray_query;
+        rayQueryInitialize(&rq, pt_as, RayDesc(RAY_FLAG_FORCE_OPAQUE, 1u << l, t0, tmax, o, d));
+        loop {
+            if !rayQueryProceed(&rq) {
+                break;
+            }
+        }
+        let h = rayQueryGetCommittedIntersection(&rq);
+        if h.kind == RAY_QUERY_INTERSECTION_NONE {
+            return PtHit(PT_NONE, tmax, false);
+        }
+        let pr = pt.offs.x + (h.instance_custom_data + h.primitive_index) * 5u;
+        let info = bitcast<u32>(geo[pr + 4u].w);
+        let front = dot(geo[pr + 1u].xyz, d) < 0.0;
+        if (info & 0x80000000u) == 0u {
+            // The back of a surface: the ray slipped out through a crack. Nothing there, but it blocks.
+            return PtHit(select(PT_BLOCKED, pr, front), h.t, front && ((info >> 16u) & 3u) == 1u);
+        }
+        if front {
+            // A portal: carry on in the layer behind it.
+            l = (info >> 28u) & 7u;
+            t0 = h.t;
+        } else {
+            // Its twin over there, seen from behind.
+            t0 = h.t + 2e-5;
+        }
+    }
+    return PtHit(PT_BLOCKED, tmax, false);
+}
+
+// 1 when the way is free.
+fn pt_visible(o: vec3<f32>, d: vec3<f32>, tmax: f32, layer: u32) -> f32 {
+    if tmax <= 0.002 {
+        return 1.0;
+    }
+    if pt.offs.z == 0u {
+        // One layer: any hit will do.
+        var rq: ray_query;
+        rayQueryInitialize(&rq, pt_as, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, 1u << layer, 0.0005, tmax, o, d));
+        loop {
+            if !rayQueryProceed(&rq) {
+                break;
+            }
+        }
+        return select(0.0, 1.0, rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE);
+    }
+    return select(0.0, 1.0, pt_trace(o, d, tmax, layer).prim == PT_NONE);
+}
+
+// ---- Lights ------------------------------------------------------------------------------------
+
+fn pt_anim(e2: vec4<f32>, e3: vec4<f32>) -> f32 {
+    let lid = bitcast<u32>(e2.w);
+    if lid >= u32(pt.misc.y) {
+        return 1.0;
+    }
+    let a = min(pt_lights[min(lid, 1023u)].w * abs(e3.x), 4.0);
+    return select(a, 0.3 + 0.7 * a, e3.x < 0.0);
+}
+
+// Unshadowed light at `x` (normal `n`) per unit radiance of light `eb`: exact for polygons
+// (Lambert's formula, clipped to the horizon). Mirrors gi::unit_light.
+fn pt_unit(eb: u32, x: vec3<f32>, n: vec3<f32>) -> f32 {
+    let e0 = geo[eb];
+    let e1 = geo[eb + 1u];
+    let bits = bitcast<u32>(e1.w);
+    if (bits & 15u) == 1u {
+        let d = e0.xyz - x;
+        let r = geo[eb + 3u].w;
+        return r * r / max(dot(d, d), r * r) * max(dot(n, normalize(d)), 0.0);
+    }
+    if dot(x - e0.xyz, e1.xyz) <= 1e-4 {
+        return 0.0;
+    }
+    let e3 = geo[eb + 3u];
+    let dv = e0.xyz - x;
+    let d2 = dot(dv, dv);
+    if dot(dv, n) < -e3.z {
+        return 0.0;
+    }
+    if d2 > 40.0 * e3.z * e3.z {
+        // Far away: a point with the light's area.
+        let dl = dv / sqrt(d2);
+        return e3.y / (PT_PI * d2) * max(dot(n, dl), 0.0) * max(-dot(e1.xyz, dl), 0.0);
+    }
+    let cnt = min((bits >> 4u) & 15u, 8u);
+    let fv = bits >> 8u;
+    var qv: array<vec3<f32>, 10>;
+    var m = 0u;
+    var a = geo[fv + cnt - 1u].xyz - x;
+    var da = dot(a, n);
+    for (var i = 0u; i < cnt; i++) {
+        let b = geo[fv + i].xyz - x;
+        let db = dot(b, n);
+        if (da >= 1e-4) != (db >= 1e-4) {
+            qv[min(m, 9u)] = a + (b - a) * ((1e-4 - da) / (db - da));
+            m++;
+        }
+        if db >= 1e-4 {
+            qv[min(m, 9u)] = b;
+            m++;
+        }
+        a = b;
+        da = db;
+    }
+    m = min(m, 10u);
+    if m < 3u {
+        return 0.0;
+    }
+    var s = 0.0;
+    var pa = normalize(qv[0]);
+    let first = pa;
+    for (var i = 0u; i < m; i++) {
+        var pb = first;
+        if i + 1u < m {
+            pb = normalize(qv[i + 1u]);
+        }
+        let c = cross(pa, pb);
+        let l = length(c);
+        if l > 1e-7 {
+            s += atan2(l, dot(pa, pb)) * dot(c, n) / l;
+        }
+        pa = pb;
+    }
+    return abs(s) / (2.0 * PT_PI);
+}
+
+// A random point on light `eb` as seen from `x`.
+fn pt_point(eb: u32, x: vec3<f32>) -> vec3<f32> {
+    let e0 = geo[eb];
+    let e1 = geo[eb + 1u];
+    let bits = bitcast<u32>(e1.w);
+    let r1 = rnd();
+    let r2 = rnd();
+    if (bits & 15u) == 1u {
+        let w = normalize(x - e0.xyz);
+        let t = normalize(select(cross(w, vec3<f32>(0.0, 1.0, 0.0)), cross(w, vec3<f32>(1.0, 0.0, 0.0)), abs(w.y) > 0.9));
+        let r = e0.w * sqrt(r1);
+        let ph = 2.0 * PT_PI * r2;
+        return e0.xyz + (t * cos(ph) + cross(w, t) * sin(ph)) * r;
+    }
+    let cnt = min((bits >> 4u) & 15u, 8u);
+    let fv = bits >> 8u;
+    let v0 = geo[fv].xyz;
+    var pick = rnd() * geo[eb + 3u].y;
+    var k = 1u;
+    for (; k + 2u < cnt; k++) {
+        let ar = 0.5 * length(cross(geo[fv + k].xyz - v0, geo[fv + k + 1u].xyz - v0));
+        if pick < ar {
+            break;
+        }
+        pick -= ar;
+    }
+    let su = sqrt(r1);
+    let b1 = 1.0 - su;
+    let b2 = r2 * su;
+    return v0 * (1.0 - b1 - b2) + geo[fv + k].xyz * b1 + geo[fv + k + 1u].xyz * b2;
+}
+
+struct PtDirect {
+    rgb: vec3<f32>,
+    // Mean direction toward the light, weighted by its luminance.
+    dir: vec3<f32>,
+};
+
+// The strongest lights of a cell's list are weighed every time, the rest in turns.
+const HEAD: u32 = 10u;
+const TAIL: u32 = 6u;
+
+// Light from the cell's light list at `x`: `ns` lights picked in proportion to their unshadowed
+// light, one shadow ray each. The unshadowed amount is exact, so only shadow edges are noisy.
+fn pt_direct(x: vec3<f32>, n: vec3<f32>, c: PtCell, ns: u32) -> PtDirect {
+    var out = PtDirect(vec3<f32>(0.0), vec3<f32>(0.0));
+    var id: array<u32, 16>;
+    var val: array<f32, 16>;
+    var total = 0.0;
+    let head = min(c.count, HEAD);
+    let tail = c.count - head;
+    let tn = min(tail, TAIL);
+    let m = head + tn;
+    let stride = f32(tail) / f32(max(tn, 1u));
+    let jit = rnd();
+    for (var i = 0u; i < m; i++) {
+        var li = i;
+        var w = 1.0;
+        if i >= head {
+            li = head + min(u32((f32(i - head) + jit) * stride), tail - 1u);
+            w = stride;
+        }
+        let eb = pt_cells[c.first + li] * 4u;
+        let e2 = geo[eb + 2u];
+        let v = w * pt_unit(eb, x, n) * pt_anim(e2, geo[eb + 3u]) * pt_lum(e2.rgb);
+        id[i] = eb;
+        val[i] = v;
+        total += v;
+    }
+    if total <= 1e-6 {
+        return out;
+    }
+    let o = x + n * 0.003;
+    let u0 = rnd();
+    for (var s = 0u; s < ns; s++) {
+        var r = (f32(s) + u0) / f32(ns) * total;
+        var i = 0u;
+        for (; i + 1u < m; i++) {
+            if r < val[i] {
+                break;
+            }
+            r -= val[i];
+        }
+        let eb = id[i];
+        let dv = pt_point(eb, x) - o;
+        let dist = length(dv);
+        let d = dv / max(dist, 1e-6);
+        if val[i] <= 0.0 || pt_visible(o, d, dist - 0.004, c.layer) == 0.0 {
+            continue;
+        }
+        let e2 = geo[eb + 2u];
+        out.rgb += e2.rgb * (total / (f32(ns) * max(pt_lum(e2.rgb), 1e-6)));
+        out.dir += d * (total / f32(ns));
+    }
+    return out;
+}
+
+// Sun light at `x` (one shadow ray): it arrives when the ray reaches a sky surface first.
+fn pt_sun(x: vec3<f32>, n: vec3<f32>, c: PtCell) -> vec3<f32> {
+    let ndl = dot(n, pt.sun_dir.xyz);
+    if pt.sun_dir.w < 0.5 || (c.flags & CELL_SUN) == 0u || ndl <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let a = rnd() * 2.0 * PT_PI;
+    let r = sqrt(rnd()) * pt.sun_col.w;
+    let sd = pt.sun_dir.xyz;
+    let t = normalize(cross(sd, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(1e-5, 0.0, 0.0));
+    let d = normalize(sd + (t * cos(a) + cross(sd, t) * sin(a)) * r);
+    return pt.sun_col.rgb * (ndl * select(0.0, 1.0, pt_trace(x + n * 0.003, d, 1000.0, c.layer).sky));
+}
+
+fn pt_sky_look(d: vec3<f32>, lod: f32) -> vec3<f32> {
+    if pt.sky.w < -1.5 {
+        return vec3<f32>(0.0);
+    }
+    if pt.sky.w < -0.5 || pt.knobs2.y < 0.5 {
+        let c = pt.sky.rgb;
+        return mix(c, c * 0.35 + vec3<f32>(0.01, 0.015, 0.04), pow(max(d.y, 0.0), 0.6)) * select(0.7, 1.0, d.y >= 0.0);
+    }
+    let uv = vec2<f32>(atan2(d.x, -d.z) / (2.0 * PT_PI) * PT_SKY_REPEATS, clamp(0.5 - asin(clamp(d.y, -1.0, 1.0)) / PT_SKY_SPAN, 0.004, 0.996));
+    if pt.knobs.z > 0.5 {
+        return textureSampleLevel(pt_sky, pt_samp, uv, i32(pt.sky.w), lod).rgb;
+    }
+    return textureSampleLevel(pt_tex, pt_samp, uv, i32(pt.sky.w), lod).rgb;
+}
+
+// ---- Radiance cache ----------------------------------------------------------------------------
+
+fn unpack4(a: u32, b: u32) -> vec4<f32> {
+    return vec4<f32>(unpack2x16float(a), unpack2x16float(b));
+}
+
+fn pack4(c: vec4<f32>) -> vec2<u32> {
+    let x = clamp(c, vec4<f32>(-65000.0), vec4<f32>(65000.0));
+    return vec2<u32>(pack2x16float(x.xy), pack2x16float(x.zw));
+}
+
+struct Cached {
+    direct: vec3<f32>,
+    indirect: vec3<f32>,
+};
+
+// Bilinear cache lookup at atlas texel coordinates (texel centres at .5, already kept inside
+// their chart).
+fn cache_at(t: vec2<f32>) -> Cached {
+    let p = t - 0.5;
+    let b = floor(p);
+    let f = p - b;
+    let w = u32(pt.misc.z);
+    let h = u32(pt.misc.w);
+    var d = vec3<f32>(0.0);
+    var i = vec3<f32>(0.0);
+    for (var k = 0u; k < 4u; k++) {
+        let q = vec2<u32>(u32(b.x) + (k & 1u), u32(b.y) + (k >> 1u));
+        let wt = mix(1.0 - f.x, f.x, f32(k & 1u)) * mix(1.0 - f.y, f.y, f32(k >> 1u));
+        let v = cache[min(min(q.y, h - 1u) * w + min(q.x, w - 1u), arrayLength(&cache) - 1u)];
+        d += unpack4(v.x, v.y).rgb * wt;
+        i += unpack4(v.z, v.w).rgb * wt;
+    }
+    return Cached(d, i);
+}
+
+fn cache_hit(prim: u32, p: vec3<f32>) -> Cached {
+    let ch = bitcast<u32>(geo[prim].w);
+    if ch == PT_NONE {
+        return Cached(vec3<f32>(0.0), vec3<f32>(0.0));
+    }
+    let cb = pt.offs.y + ch * 3u;
+    let cu = geo[cb];
+    let cv = geo[cb + 1u];
+    let r = geo[cb + 2u];
+    return cache_at(clamp(vec2<f32>(dot(cu.xyz, p) + cu.w, dot(cv.xyz, p) + cv.w), r.xy, r.zw));
+}
+
+// Diffuse light leaving the surface hit (its mean colour).
+fn hit_diffuse(h: PtHit, p: vec3<f32>) -> vec3<f32> {
+    let c = cache_hit(h.prim, p);
+    let al = geo[h.prim].rgb;
+    let a = mix(vec3<f32>(pt_lum(al)), al, pt.knobs2.w);
+    return a * (c.direct + c.indirect);
+}
+
+// Light of the invented lamp on cell `cell`'s surface at `p`: (colour, frame darkening). The lamp
+// is drawn onto the wall or ceiling it sits on: a glowing strip in a thin dark frame.
+fn lamp_look(cell: u32, p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+    let c = pt_cell(cell);
+    if c.lamp == PT_NONE {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let eb = c.lamp * 4u;
+    let e1 = geo[eb + 1u];
+    let e2 = geo[eb + 2u];
+    if dot(n, e1.xyz) < 0.99 || abs(dot(p - geo[eb].xyz, n)) > 0.03 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let fv = bitcast<u32>(e1.w) >> 8u;
+    let u = geo[fv + 1u].xyz - geo[fv].xyz;
+    let v = geo[fv + 3u].xyz - geo[fv].xyz;
+    let q = p - geo[eb].xyz;
+    let hu = 0.5 * length(u);
+    let hv = 0.5 * length(v);
+    let e = max(abs(dot(q, u) / (2.0 * hu)) - hu, abs(dot(q, v) / (2.0 * hv)) - hv);
+    if e > 0.035 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    if e > 0.0 {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.25);
+    }
+    let m = max(e2.r, max(e2.g, e2.b));
+    let core = mix(e2.rgb / max(m, 1e-4), vec3<f32>(1.0), 0.35);
+    return vec4<f32>(core * (LAMP_LOOK * pt_anim(e2, geo[eb + 3u])), 0.0);
+}
+
+// What a mirror ray sees: textured albedo times cached light, plus anything glowing.
+fn hit_look(h: PtHit, p: vec3<f32>, d: vec3<f32>, lod: f32) -> vec3<f32> {
+    if h.prim >= PT_BLOCKED {
+        return vec3<f32>(0.0);
+    }
+    if h.sky {
+        return pt_sky_look(d, lod);
+    }
+    let p0 = geo[h.prim];
+    let p1 = geo[h.prim + 1u];
+    let p2 = geo[h.prim + 2u];
+    let p3 = geo[h.prim + 3u];
+    let p4 = geo[h.prim + 4u];
+    let info = bitcast<u32>(p4.w);
+    let layer = info & 0xffffu;
+    var albedo = p0.rgb;
+    var glow = 0.0;
+    var emit = p4.rgb;
+    if layer != 0xffffu && pt.knobs2.y > 0.5 {
+        let uv = vec2<f32>(dot(p2.xyz, p) + p2.w, dot(p3.xyz, p) + p3.w);
+        albedo = textureSampleLevel(pt_tex, pt_samp, uv, i32(min(layer, textureNumLayers(pt_tex) - 1u)), lod).rgb;
+        glow = textureSampleLevel(pt_glow, pt_samp, uv, i32(min(layer, textureNumLayers(pt_glow) - 1u)), lod).r * pt.knobs2.z;
+        emit *= albedo;
+    }
+    let c = cache_hit(h.prim, p);
+    let lamp = lamp_look(bitcast<u32>(p1.w), p, p1.xyz);
+    return albedo * (c.direct + c.indirect) * lamp.w + emit + albedo * (pt.knobs2.x * glow) + lamp.rgb;
+}
