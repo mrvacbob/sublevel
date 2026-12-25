@@ -81,6 +81,8 @@ pub struct Rendered {
     pub rgba: Vec<u8>,
     /// Auto-extracted glow mask (lamps, screens), if the texture has a non-trivial one.
     pub glow: Option<Glow>,
+    /// Has holes (transparent, or blacked out on a solid surface).
+    pub see_through: bool,
     /// What it was rendered from.
     pub key: TexKey,
     /// Bitmap index within the collection (what replacement-texture packs are keyed by).
@@ -193,6 +195,7 @@ impl TextureSource {
             if cut { rgba[i * 4..i * 4 + 4].fill(0) } else { keys[i] = true }
         }
         clean_keys(w, h, &mut rgba, &keys);
+        let see_through = (0..w * h).filter(|&i| holes[i] || rgba[i * 4 + 3] < 128).count() * 50 > w * h;
         let (mut sum, mut n) = ([0f64; 3], 0f64);
         for p in rgba.chunks_exact(4).filter(|p| p[3] == 255) {
             for k in 0..3 {
@@ -215,6 +218,7 @@ impl TextureSource {
             average,
             width: w,
             height: h,
+            see_through,
             rgba,
             glow,
             key,

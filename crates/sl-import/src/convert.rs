@@ -41,6 +41,8 @@ pub struct Report {
     pub scenery_used: BTreeMap<i16, (usize, usize)>,
     /// Sprite pictures the level's props refer to, one entry per file.
     pub sprites: Vec<Rc<SpriteImage>>,
+    /// How the map itself uses each texture (borrowed surfaces not counted).
+    pub usage: HashMap<String, crate::material::Usage>,
 }
 
 impl Report {
@@ -729,14 +731,6 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
     }
 
     resolve_operation(&mut cells, &mut cx.rep);
-    if cx.tex.is_some() {
-        let (filled, removed) = crate::fill::fill(&vertices, &mut cells, &cx.mats.list, !cx.legacy_mirrored_walls);
-        for (key, n) in [("untextured_surfaces_borrowed", filled), ("untextured_middles_removed", removed)] {
-            if n > 0 {
-                cx.rep.counts.insert(key, n);
-            }
-        }
-    }
 
     // Spawn.
     let mut level = Level {
@@ -756,6 +750,22 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
     }
     place_scenery(&mut cx, &mut level, &polys);
     level.materials = std::mem::take(&mut cx.mats.list);
+    if cx.tex.is_some() {
+        // Borrowed surfaces say nothing about what a texture is, so count uses before them.
+        cx.rep.usage = crate::material::usage(&[&level]);
+        let mut poor: Vec<bool> = level.materials.iter().map(|m| m.glow.is_some()).collect();
+        for t in cx.rep.textures.iter().filter(|t| t.see_through) {
+            if let Some(&i) = cx.mats.by_key.get(&t.name) {
+                poor[i as usize] = true;
+            }
+        }
+        let (filled, removed) = crate::fill::fill(&level.vertices, &mut level.cells, &level.materials, &poor, !cx.legacy_mirrored_walls);
+        for (key, n) in [("untextured_surfaces_borrowed", filled), ("untextured_middles_removed", removed)] {
+            if n > 0 {
+                cx.rep.counts.insert(key, n);
+            }
+        }
+    }
 
     (level, cx.rep)
 }

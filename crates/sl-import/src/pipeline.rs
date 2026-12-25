@@ -155,12 +155,11 @@ fn mode_of(t: &Rendered) -> Mode {
 }
 
 /// Classify, enhance and/or build the remake set for `textures` (every texture the levels in
-/// `levels` reference), patching the levels' materials when enhancing.
-pub fn process(dir: &Path, levels: &mut [Level], textures: &[Rc<Rendered>], opts: &Options) -> Result<Summary, String> {
+/// `levels` reference), patching the levels' materials when enhancing. `usage` is how the source
+/// maps use each texture, by base key.
+pub fn process(dir: &Path, levels: &mut [Level], textures: &[Rc<Rendered>], usage: &HashMap<String, Usage>, opts: &Options) -> Result<Summary, String> {
     let mut sum = Summary::default();
     let t0 = std::time::Instant::now();
-    let refs: Vec<&Level> = levels.iter().collect();
-    let usage = material::usage(&refs);
 
     // One representative per base key (prefer the upright wall export) for statistics.
     let mut reps: HashMap<String, Rc<Rendered>> = HashMap::new();

@@ -1,6 +1,7 @@
 use sl_import::tex::{contact_sheet, glow_sheet, Rendered};
 use sl_import::{check, import_level, list_levels, svg, Options, Report, ShapesFile, TextureSource, WadFile};
-use std::collections::{BTreeMap, HashSet};
+use sl_import::material::Usage;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::process::ExitCode;
@@ -86,6 +87,7 @@ struct Written {
     fixtures: BTreeMap<String, usize>,
     props: usize,
     all: Vec<Rc<Rendered>>,
+    usage: HashMap<String, Usage>,
 }
 
 impl Written {
@@ -124,6 +126,9 @@ impl Written {
     }
 
     fn write(&mut self, dir: &Path, rep: &Report) -> Result<(), String> {
+        for (k, u) in &rep.usage {
+            self.usage.entry(k.clone()).or_default().add(u);
+        }
         for t in &rep.textures {
             if self.paths.insert(dir.join(&t.path)) {
                 write_bytes(&dir.join(&t.path), &t.png)?;
@@ -230,7 +235,7 @@ fn run() -> Result<bool, String> {
     }
     if post.enhance || post.remake.is_some() {
         let mut levels: Vec<sl_map::Level> = pending.iter().map(|(_, l)| l.clone()).collect();
-        let s = sl_import::pipeline::process(&out_dir, &mut levels, &written.all, &post)?;
+        let s = sl_import::pipeline::process(&out_dir, &mut levels, &written.all, &written.usage, &post)?;
         for l in &s.lines {
             println!("{l}");
         }

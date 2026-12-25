@@ -57,6 +57,19 @@ pub struct Usage {
 }
 
 impl Usage {
+    pub fn add(&mut self, o: &Usage) {
+        self.floor += o.floor;
+        self.ceiling += o.ceiling;
+        self.wall += o.wall;
+        self.middle += o.middle;
+        self.liquid += o.liquid;
+        self.platform += o.platform;
+        self.sky += o.sky;
+        self.animated += o.animated;
+        self.light_sum += o.light_sum;
+        self.light_n += o.light_n;
+    }
+
     pub fn total(&self) -> u32 {
         self.floor + self.ceiling + self.wall + self.middle
     }
