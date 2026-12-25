@@ -107,6 +107,11 @@ enum Place {
 
 const WORLD: i32 = 1024;
 
+/// A descriptor that names no picture: unset, or the "no bitmap" index within a collection.
+fn blank(desc: u16) -> bool {
+    desc & 0xff == 0xff
+}
+
 /// Stable muted colour from a name (FNV-1a hash -> HSV).
 pub fn name_color(name: &str) -> [f32; 3] {
     let mut h: u32 = 0x811c9dc5;
@@ -248,12 +253,23 @@ impl Ctx<'_> {
         }
     }
 
-    fn secondary(&mut self, s: &RawSide) -> Surface {
-        if s.secondary.texture == UNONE {
-            self.primary(s)
-        } else {
-            self.from_tex(s.secondary, s.secondary_light, s.secondary_xfer, false)
+    /// A solid wall. With nothing in its primary or secondary, the side's transparent layer is
+    /// what the source draws there, and failing that the other face of the line may have one.
+    fn solid(&mut self, s: &RawSide, opposite: Option<RawSide>) -> Surface {
+        if !blank(s.primary.texture) {
+            return self.primary(s);
         }
+        for s in std::iter::once(*s).chain(opposite) {
+            let parts = [
+                (s.primary, s.primary_light, s.primary_xfer),
+                (s.secondary, s.secondary_light, s.secondary_xfer),
+                (s.transparent, s.transparent_light, s.transparent_xfer),
+            ];
+            if let Some((t, light, xfer)) = parts.into_iter().find(|p| !blank(p.0.texture)) {
+                return self.from_tex(t, light, xfer, false);
+            }
+        }
+        self.primary(s)
     }
 
     /// First textured part among the given sides, in order primary then secondary of each.
@@ -538,7 +554,14 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
             }
             let mut edge = Edge::default();
             match (nb, side) {
-                (None, Some(s)) => edge.wall = Some(cx.primary(&s)),
+                (None, Some(s)) => {
+                    let opposite = edge_line[pi][e].and_then(|li| {
+                        let line = &raw.lines[li];
+                        let idx = if line.ep == [p.ep[e], p.ep[(e + 1) % n]] { line.ccw_side } else { line.cw_side };
+                        usize::try_from(idx).ok().and_then(|i| raw.sides.get(i)).copied()
+                    });
+                    edge.wall = Some(cx.solid(&s, opposite));
+                }
                 (None, None) => edge.wall = Some(cx.none_surface()),
                 (Some(c), s) => {
                     edge.neighbor = Some(c);
@@ -706,6 +729,14 @@ pub fn convert(raw: &RawLevel, opts: &Options) -> (Level, Report) {
     }
 
     resolve_operation(&mut cells, &mut cx.rep);
+    if cx.tex.is_some() {
+        let (filled, removed) = crate::fill::fill(&vertices, &mut cells, &cx.mats.list, !cx.legacy_mirrored_walls);
+        for (key, n) in [("untextured_surfaces_borrowed", filled), ("untextured_middles_removed", removed)] {
+            if n > 0 {
+                cx.rep.counts.insert(key, n);
+            }
+        }
+    }
 
     // Spawn.
     let mut level = Level {
