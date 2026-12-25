@@ -76,3 +76,10 @@ levels cannot be finished.
 
 Almost all of the code was written by AI coding agents (Claude, Codex, Gemini) working from a
 person's direction and review by eye. `AGENTS.md` holds the instructions they work to.
+
+## Licence
+
+MIT (see `LICENSE`), except the importer, `crates/sl-import`, which is GPL-3.0-or-later (see
+`crates/sl-import/LICENSE`). The importer's knowledge of the Marathon file formats came from
+reading the source of [Aleph One](https://alephone.lhowon.org/), which is under that licence.
+No other crate depends on the importer.
