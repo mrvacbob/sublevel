@@ -862,13 +862,17 @@ pub fn enhance_sprite(src: &Img) -> Img {
         let to = (y + PAD) * w + PAD;
         s.px[to..to + src.w].copy_from_slice(&src.px[y * src.w..(y + 1) * src.w]);
     }
+    // The outline is traced from the alpha alone: the colours next to it would pull it about.
+    let mask = Img { w, h, px: s.px.iter().map(|p| [p[3]; 4]).collect() };
+    let mask = upscale_smooth(&mask, f, true);
     bleed(&mut s, true);
     let up = upscale_colour(&dedither(&s, 0.5, true), f, &Detail { grain: 0.5, ..Default::default() });
     let (ow, oh) = (src.w * f, src.h * f);
     let px = (0..ow * oh)
         .map(|i| {
-            let p = up.px[(i / ow + PAD * f) * up.w + i % ow + PAD * f];
-            [p[0], p[1], p[2], if p[3] >= 0.5 { 1.0 } else { 0.0 }]
+            let at = (i / ow + PAD * f) * up.w + i % ow + PAD * f;
+            let p = up.px[at];
+            [p[0], p[1], p[2], if mask.px[at][3] >= 0.5 { 1.0 } else { 0.0 }]
         })
         .collect();
     Img { w: ow, h: oh, px }
