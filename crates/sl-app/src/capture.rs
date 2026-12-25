@@ -221,7 +221,34 @@ pub fn run_headless(
         renderer.set_gi_quality(sl_render::gi_gpu::GiQuality::STILL);
         renderer.gi_accumulate(&g.device, &g.queue, accumulate);
     }
+    if look.lights == sl_render::LightMode::Traced {
+        converge_traced(&g.device, &g.queue, &mut renderer, level, pose, vis, size, accumulate);
+    }
     write_set(&g.device, &g.queue, &mut renderer, level, level_path, pose, vis, size, dir)?;
     eprintln!("wrote capture set {}", dir.display());
     Ok(())
+}
+
+/// Average `frames` traced frames at `pose` (output thrown away), so the next one is smooth.
+#[allow(clippy::too_many_arguments)]
+fn converge_traced(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, level: &Level, pose: Pose, vis: VisMode, (w, h): (u32, u32), frames: u32) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("converge"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: renderer.output_format(),
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = tex.create_view(&Default::default());
+    let cells = draw_list(level, vis, &pose, (w, h));
+    for _ in 1..frames {
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.render(device, queue, &mut enc, &view, (w, h), &pose.camera(), &cells);
+        queue.submit([enc.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    }
 }

@@ -264,9 +264,9 @@ impl App {
                 self.pose.pos[0],
                 self.pose.pos[1],
                 self.pose.pos[2],
-                l.bands,
+                l.bands_now(),
                 l.bloom.name(),
-                l.recede,
+                l.recede_now(),
                 l.textures,
                 self.opts.texset.name(),
                 l.shadow_style,
@@ -402,9 +402,9 @@ impl App {
                         if let Some(g) = &mut self.gfx {
                             let l = &mut g.renderer.look;
                             match code {
-                                KeyCode::KeyB => l.bands = next_bands(l.bands),
+                                KeyCode::KeyB => *l.bands_mut() = next_bands(l.bands_now()),
                                 KeyCode::KeyN => l.bloom = l.bloom.next(),
-                                KeyCode::KeyG => l.recede = !l.recede,
+                                KeyCode::KeyG => *l.recede_mut() = !l.recede_now(),
                                 KeyCode::KeyH => l.bright_bands = !l.bright_bands,
                                 KeyCode::KeyK => l.shadow_style = !l.shadow_style,
                                 KeyCode::KeyL => l.glow = !l.glow,

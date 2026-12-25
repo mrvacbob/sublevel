@@ -7,9 +7,11 @@ struct GOut {
     @location(0) albedo: vec4<f32>,
     // Light of its own (emissive, glow, sky).
     @location(1) emit: vec4<f32>,
-    // Octahedral shading normal, geometric normal.
-    @location(2) nrm: vec4<f32>,
-    // Cell | flags, view depth bits (0: no lighting), cache texel (16.16 / 16), pbr bits.
+    // Octahedral shading normal.
+    @location(2) nrm: vec2<f32>,
+    // Cell | flags | ray layer << 24, view depth bits (0: no lighting), cache texel (16.16 / 16),
+    // octahedral geometric normal. Albedo's alpha holds the roughness, emission's the metalness
+    // plus the material kind + 1 (0: no material data).
     @location(3) data: vec4<u32>,
 };
 
@@ -17,7 +19,7 @@ struct GOut {
 @group(3) @binding(30) var<storage, read> pt_expo: array<vec4<f32>>;
 
 // Ambient light of last resort (cool), so nothing is ever exactly black.
-const PT_AMBIENT: vec3<f32> = vec3<f32>(0.0022, 0.0028, 0.0040);
+const PT_AMBIENT: vec3<f32> = vec3<f32>(0.0045, 0.0058, 0.0085);
 // The sky is drawn this much brighter than its image, to sit right next to sunlit surfaces.
 const PT_SKY_LOOK: f32 = 1.2;
 
@@ -41,6 +43,10 @@ fn view_z(x: vec3<f32>) -> f32 {
     // Rays are scaled to unit view depth, so depth is the projection on the central one.
     let fwd = pt.ray0.xyz + pt.rayx.xyz * (f32(pt.size.x) * 0.5) + pt.rayy.xyz * (f32(pt.size.y) * 0.5);
     return dot(x - pt.cam.xyz, fwd);
+}
+
+fn cell_bits(c: u32) -> u32 {
+    return (c & 0xfffffu) | (pt_cell(c).layer << 24u);
 }
 
 fn lm_bits(lm: vec2<f32>) -> u32 {
@@ -111,7 +117,7 @@ fn fs_gbuffer(i: VsOut) -> GOut {
         }
         o.albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         o.emit = vec4<f32>(select(grad, sky, has_tex) * PT_SKY_LOOK + i.emissive, 1.0);
-        o.nrm = vec4<f32>(oct_enc(-dir), oct_enc(-dir));
+        o.nrm = oct_enc(-dir);
         // Bit 21: sky (for the composite's haze).
         o.data = vec4<u32>(i.cell | 0x200000u, 0u, PT_NONE, 0u);
         return o;
@@ -129,10 +135,11 @@ fn fs_gbuffer(i: VsOut) -> GOut {
         emit += albedo * (g.look3.w * glow_m);
     }
     let lamp = lamp_look(i.cell, i.world, n);
-    o.albedo = vec4<f32>(albedo * lamp.w, 1.0);
-    o.emit = vec4<f32>(emit + lamp.rgb, 1.0);
-    o.nrm = vec4<f32>(oct_enc(nm), oct_enc(n));
-    o.data = vec4<u32>(i.cell & 0xfffffu, bitcast<u32>(view_z(i.world)), lm_bits(i.lm), i.pbr);
+    let kind = select(0.0, f32((i.pbr >> 16u) & 15u) + 1.0, (i.pbr & 0x100000u) != 0u);
+    o.albedo = vec4<f32>(albedo * lamp.w, f32(i.pbr & 255u) / 255.0);
+    o.emit = vec4<f32>(emit + lamp.rgb, kind + f32((i.pbr >> 8u) & 255u) / 256.0);
+    o.nrm = oct_enc(nm);
+    o.data = vec4<u32>(cell_bits(i.cell), bitcast<u32>(view_z(i.world)), lm_bits(i.lm), pack2x16snorm(oct_enc(n)));
     return o;
 }
 
@@ -153,9 +160,9 @@ fn fs_gprop(i: PropOut) -> GOut {
     let self_lit = (i.flags & PROP_SELF_LIT) != 0u && g.look3.z > 0.5;
     var o: GOut;
     o.albedo = vec4<f32>(texel.rgb, 1.0);
-    o.emit = vec4<f32>(texel.rgb * select(0.0, g.look3.w * (0.25 + 1.5 * mask) * clamp(lv.w * 3.0, 0.2, 1.0), self_lit), 1.0);
-    o.nrm = vec4<f32>(oct_enc(n), oct_enc(n));
-    o.data = vec4<u32>((i.cell & 0xfffffu) | 0x100000u, bitcast<u32>(view_z(i.world)), PT_NONE, 0u);
+    o.emit = vec4<f32>(texel.rgb * select(0.0, g.look3.w * (0.25 + 1.5 * mask) * clamp(lv.w * 3.0, 0.2, 1.0), self_lit), 0.0);
+    o.nrm = oct_enc(n);
+    o.data = vec4<u32>(cell_bits(i.cell) | 0x100000u, bitcast<u32>(view_z(i.world)), PT_NONE, pack2x16snorm(oct_enc(n)));
     if (i.flags & PROP_BACKDROP) != 0u {
         // Planets and the like are part of the sky.
         o.emit = vec4<f32>(texel.rgb * PT_SKY_LOOK, 1.0);
@@ -183,8 +190,12 @@ fn pt_grade(c0: vec3<f32>, dist: f32) -> vec3<f32> {
 }
 
 // SL_PT_SHOW: 1 direct light, 2 bounced light, 3 radiance cache, 4 ray check (a ray from the eye
-// must meet the pixel's own surface: green it does, red blocked, blue nothing, yellow elsewhere).
+// must meet the pixel's own surface: green it does, red blocked, blue nothing, yellow elsewhere), 5 exposure.
 fn pt_debug(mode: u32, d: vec3<f32>, ind: vec3<f32>, x: vec3<f32>, z: f32, ray: vec3<f32>) -> vec3<f32> {
+    if mode == 5u {
+        // Exposure / 8 and the mean brightness behind it.
+        return vec3<f32>(pt_expo[0].x / 8.0, exp2(pt_expo[0].y), 0.0);
+    }
     if mode == 1u {
         return d;
     }
@@ -221,8 +232,11 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
             }
         }
     }
-    let emit = textureLoad(c_emit, px, 0).rgb;
+    let emit4 = textureLoad(c_emit, px, 0);
+    let emit = emit4.rgb;
     let ex = pt_expo[0].x;
+    // Lamps and sky keep their looks when the eye adapts to a dark room, up to a point.
+    let glow_ex = clamp(mix(1.0, ex, 0.5), 0.6, 1.25);
     let dbg = u32(g.look5.y);
     let z = bitcast<f32>(gd.y);
     let ray = pt.ray0.xyz + pt.rayx.xyz * i.clip.x + pt.rayy.xyz * i.clip.y;
@@ -232,14 +246,14 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
             if g.bright_tint.w < 0.0 || pt.sky.w < -1.5 {
                 return vec4<f32>(emit, 1.0);
             }
-            return vec4<f32>(pt_sky_look(normalize(ray), 0.0) * PT_SKY_LOOK * ex, 1.0);
+            return vec4<f32>(pt_sky_look(normalize(ray), 0.0) * PT_SKY_LOOK * glow_ex, 1.0);
         }
-        return vec4<f32>(emit * ex, 1.0);
+        return vec4<f32>(emit * glow_ex, 1.0);
     }
-    let albedo = textureLoad(c_albedo, px, 0).rgb;
-    let nn = textureLoad(c_nrm, px, 0);
-    let ns = oct_dec2(nn.xy);
-    let ng = oct_dec2(nn.zw);
+    let al4 = textureLoad(c_albedo, px, 0);
+    let albedo = al4.rgb;
+    let ns = oct_dec2(textureLoad(c_nrm, px, 0).xy);
+    let ng = oct_dec2(unpack2x16snorm(gd.w));
     let x = pt.cam.xyz + ray * z;
     let dist = length(ray) * z;
     var d = textureLoad(c_d, px, 0).rgb;
@@ -264,13 +278,12 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
         e *= band(v, g.look0.x, w) / max(v, 1e-5);
     }
     var c = albedo * e;
-    let pbr = gd.w;
-    if (pbr & 0x100000u) != 0u && g.look5.x > 0.5 && dl > 0.0 {
-        let kind = (pbr >> 16u) & 15u;
-        let metal = f32((pbr >> 8u) & 255u) / 255.0;
-        var rough = clamp(f32(pbr & 255u) / 255.0, 0.12, 1.0);
+    if emit4.a >= 1.0 && g.look5.x > 0.5 && dl > 0.0 {
+        let kind = u32(emit4.a) - 1u;
+        let metal = fract(emit4.a);
+        let rough = clamp(al4.a, 0.12, 1.0);
         c *= 1.0 - 0.35 * metal;
-        if kind != 5u {
+        if kind != 5u /* organic */ {
             // Highlight of the mean light direction (GGX).
             let v = -normalize(ray);
             let h = normalize(ldir + v);
@@ -288,8 +301,7 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
         return vec4<f32>(albedo, 1.0);
     }
     c = pt_grade(c * ex, dist);
-    // Lamps keep their brightness when the eye adapts to a dark room, up to a point.
-    c += emit * mix(1.0, ex, 0.5);
+    c += emit * glow_ex;
     return vec4<f32>(c, 1.0);
 }
 

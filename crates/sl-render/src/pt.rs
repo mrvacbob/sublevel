@@ -58,9 +58,12 @@ const LAMP_COLOR: [f32; 3] = [1.0, 0.80, 0.55];
 const LAMP_HALF_W: f32 = 0.07;
 const LAMP_HALF_L: f32 = 0.9;
 
+/// Least radius fixtures light with (world units).
+const FIXTURE_BALL: f32 = 0.45;
+
 /// Sun light on a surface facing it, and mean sky light, per unit of the outdoor cells' authored
 /// brightness (which is taken as at least [`SKY_MIN`]).
-const SUN_LIGHT: f32 = 2.4;
+const SUN_LIGHT: f32 = 2.0;
 const SKY_LIGHT: f32 = 0.42;
 const SKY_MIN: f32 = 0.4;
 
@@ -612,6 +615,13 @@ impl PtScene {
         let mut gs = GiStats::default();
         let mut own = gi::extract_emitters(level, mesh, gt, fixtures, &mut gs);
         for e in own.iter_mut() {
+            // Lamps hang close to walls: a bigger ball (same light further off) keeps the wall
+            // behind from burning out.
+            if e.sphere > 0.0 && e.sphere < FIXTURE_BALL {
+                let k = (e.sphere / FIXTURE_BALL).powi(2);
+                e.radiance = e.radiance.map(|x| x * k);
+                (e.sphere, e.radius) = (FIXTURE_BALL, FIXTURE_BALL);
+            }
             // No range window: lists are cut by visibility and strength instead.
             e.range = 1e6;
             e.inv_ref = inv_ref(level, e.light);
@@ -728,6 +738,13 @@ impl PtScene {
                 l.into_iter().map(|(_, i)| i).collect()
             })
             .collect();
+        // Debug: SL_PT_BRUTE lists every light in every cell (sky ones only indoors), to check that
+        // the lists above miss nothing.
+        let lists = if std::env::var_os("SL_PT_BRUTE").is_some() && lights_all.len() * n < MAX_ENTRIES {
+            (0..n).map(|c| (0..lights_all.len() as u32).filter(|&i| !(outdoor[c] && lights_all[i as usize].kind == EmitterKind::Sky)).collect()).collect()
+        } else {
+            lists
+        };
         stats.entries = lists.iter().map(|l| l.len()).sum();
         stats.fixtures = gs.fixtures;
         stats.emissive = gs.surfaces + gs.glows + gs.liquids;

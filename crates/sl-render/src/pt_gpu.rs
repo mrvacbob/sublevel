@@ -21,24 +21,25 @@ use crate::rt::{self, RayScene};
 use crate::{Camera, DEPTH_FORMAT, HDR_FORMAT};
 
 const ALBEDO: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const NORMAL: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 const DATA: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;
 /// Cache texels per compute workgroup.
 const BLOCK: u32 = 64;
 /// Cache blocks updated per frame (about 65k texels).
 const FRAME_BLOCKS: usize = 1024;
 /// Full cache sweeps before the first frame.
-const WARMUP: u32 = 24;
+const WARMUP: u32 = 64;
 /// Longest average, in frames: with nothing moving, with animated lights in view, and while
 /// geometry moves (and for [`SETTLE`] frames after).
-const HISTORY: u32 = 1024;
+const HISTORY: u32 = 512;
 const HISTORY_ANIM: u32 = 24;
 const HISTORY_MOVE: u32 = 12;
 const SETTLE: u32 = 24;
 /// Exposure: middle brightness aimed for, how far toward it, and its limits. The exponent keeps
 /// dark places darker than bright ones.
-const EXPO_KEY: f32 = 0.085;
-const EXPO_POWER: f32 = 0.55;
-const EXPO_RANGE: [f32; 2] = [0.4, 5.0];
+const EXPO_KEY: f32 = 0.11;
+const EXPO_POWER: f32 = 0.78;
+const EXPO_RANGE: [f32; 2] = [0.4, 8.0];
 /// Share of the way the exposure moves per frame.
 const EXPO_RATE: f32 = 0.05;
 /// Sun's angular radius, radians.
@@ -49,11 +50,11 @@ const BOUNCE_SAT: f32 = 0.9;
 /// Work per pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PtQuality {
-    /// One light sample; a bounce ray on every other pixel.
+    /// One pixel in four per frame: a light sample and a bounce ray.
     Low,
-    /// One light sample and one bounce ray per pixel.
+    /// The same on every other pixel.
     Medium,
-    /// Three light samples, two bounce rays.
+    /// Every pixel, two light samples.
     High,
 }
 
@@ -70,12 +71,12 @@ impl PtQuality {
         [PtQuality::Low, PtQuality::Medium, PtQuality::High].into_iter().find(|q| q.name() == s)
     }
 
-    /// (light samples, bounce rays, one pixel in this many bounces per frame).
+    /// (light samples, bounce rays, one pixel in this many per frame).
     fn samples(self) -> (u32, u32, u32) {
         match self {
-            PtQuality::Low => (1, 1, 2),
-            PtQuality::Medium => (1, 1, 1),
-            PtQuality::High => (3, 2, 1),
+            PtQuality::Low => (1, 1, 4),
+            PtQuality::Medium => (1, 1, 2),
+            PtQuality::High => (2, 1, 1),
         }
     }
 }
@@ -135,7 +136,7 @@ struct PtTargets {
     size: (u32, u32),
     albedo: wgpu::TextureView,
     emit: wgpu::TextureView,
-    nrm: [wgpu::TextureView; 2],
+    nrm: wgpu::TextureView,
     data: [wgpu::TextureView; 2],
     trace: wgpu::BindGroup,
     /// By which G-buffer / history is current.
@@ -208,8 +209,8 @@ struct Bgls {
     composite: wgpu::BindGroupLayout,
 }
 
-/// Spatial filter passes; the tap distance doubles each time.
-const ATROUS: usize = 5;
+/// Near and far tap distances (pixels) of the spatial filter's passes.
+const ATROUS: [[f32; 2]; 2] = [[1.5, 4.0], [8.0, 16.0]];
 
 fn buffer_entry(binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry { binding, visibility, ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None }
@@ -284,7 +285,7 @@ impl PtGpu {
     /// `level`.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level, mut mesh: LevelMesh, gt: &GiTex, fixtures: &[gi::Fixture], ext: PtExternal) -> Option<PtGpu> {
         let lim = device.limits();
-        if lim.max_storage_textures_per_shader_stage < 3 || lim.max_color_attachments < 4 || lim.max_color_attachment_bytes_per_sample < 40 {
+        if lim.max_storage_textures_per_shader_stage < 3 || lim.max_color_attachments < 4 || lim.max_color_attachment_bytes_per_sample < 36 {
             eprintln!("traced lights off: device limits too low");
             return None;
         }
@@ -361,9 +362,9 @@ impl PtGpu {
         };
         let bgls = Bgls {
             cache: compute_bgl(device, "pt cache update", &[0, 1, 2]),
-            trace: compute_bgl(device, "pt trace", &[3, 4, 13, 14, 15]),
-            temporal: compute_bgl(device, "pt temporal", &[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
-            atrous: compute_bgl(device, "pt filter", &[3, 4, 7, 8, 9, 13, 14, 15, 16]),
+            trace: compute_bgl(device, "pt trace", &[4, 13, 14, 15]),
+            temporal: compute_bgl(device, "pt temporal", &[4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+            atrous: compute_bgl(device, "pt filter", &[4, 7, 8, 9, 13, 14, 15, 16]),
             expose: compute_bgl(device, "pt exposure", &[4, 7, 9, 17, 18, 19]),
             composite: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("pt composite"),
@@ -413,7 +414,7 @@ impl PtGpu {
         let prop_attrs = crate::props::vertex_attrs();
         let prop_vb = [Some(wgpu::VertexBufferLayout { array_stride: crate::props::VERTEX_STRIDE, step_mode: wgpu::VertexStepMode::Vertex, attributes: &prop_attrs })];
         let t = |format, blend| Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL });
-        let gtargets = [t(ALBEDO, None), t(HDR_FORMAT, None), t(HDR_FORMAT, None), t(DATA, None)];
+        let gtargets = [t(ALBEDO, None), t(HDR_FORMAT, None), t(NORMAL, None), t(DATA, None)];
         let blend = Some(wgpu::BlendState {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
@@ -650,7 +651,7 @@ impl PtGpu {
         let sb = wgpu::TextureUsages::STORAGE_BINDING;
         let albedo = tex("pt albedo", ALBEDO, ra);
         let emit = tex("pt emission", HDR_FORMAT, ra);
-        let nrm = [tex("pt normals a", HDR_FORMAT, ra), tex("pt normals b", HDR_FORMAT, ra)];
+        let nrm = tex("pt normals", NORMAL, ra);
         let data = [tex("pt data a", DATA, ra), tex("pt data b", DATA, ra)];
         // (direct + samples or variance, light direction + second moment, indirect + samples)
         let light = |label| [tex(label, HDR_FORMAT, sb), tex(label, HDR_FORMAT, sb), tex(label, HDR_FORMAT, sb)];
@@ -665,7 +666,7 @@ impl PtGpu {
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries })
         };
         let trace_for = |k: usize| {
-            group("pt trace", &self.bgls.trace, &[(3, &nrm[k]), (4, &data[k]), (13, &tmp[0][0]), (14, &tmp[0][1]), (15, &tmp[0][2])], &[])
+            group("pt trace", &self.bgls.trace, &[(4, &data[k]), (13, &tmp[0][0]), (14, &tmp[0][1]), (15, &tmp[0][2])], &[])
         };
         let temporal = [0, 1].map(|k| {
             let (h, o) = (&hist[1 - k], &hist[k]);
@@ -674,9 +675,7 @@ impl PtGpu {
                 "pt temporal",
                 &self.bgls.temporal,
                 &[
-                    (3, &nrm[k]),
                     (4, &data[k]),
-                    (5, &nrm[1 - k]),
                     (6, &data[1 - k]),
                     (7, &t[0]),
                     (8, &t[1]),
@@ -691,35 +690,37 @@ impl PtGpu {
                 &[],
             )
         });
-        let steps: Vec<wgpu::Buffer> = (0..ATROUS)
-            .map(|i| {
+        let steps: Vec<wgpu::Buffer> = ATROUS
+            .iter()
+            .enumerate()
+            .map(|(i, &[near, far])| {
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("pt filter step"),
-                    contents: bytemuck::cast_slice(&[1u32 << i, (i == 0) as u32, 0, 0]),
+                    contents: bytemuck::cast_slice(&[near.to_bits(), far.to_bits(), (i == 0) as u32, (i == 0) as u32]),
                     usage: wgpu::BufferUsages::UNIFORM,
                 })
             })
             .collect();
         let atrous = [0, 1].map(|k| {
-            (0..ATROUS)
+            (0..ATROUS.len())
                 .map(|i| {
                     let src = if i == 0 { &hist[k] } else { &tmp[(i - 1) % 2] };
                     let dst = &tmp[i % 2];
                     group(
                         "pt filter",
                         &self.bgls.atrous,
-                        &[(3, &nrm[k]), (4, &data[k]), (7, &src[0]), (8, &src[1]), (9, &src[2]), (13, &dst[0]), (14, &dst[1]), (15, &dst[2])],
+                        &[(4, &data[k]), (7, &src[0]), (8, &src[1]), (9, &src[2]), (13, &dst[0]), (14, &dst[1]), (15, &dst[2])],
                         &[(16, &steps[i])],
                     )
                 })
                 .collect::<Vec<_>>()
         });
-        let out = &tmp[(ATROUS - 1) % 2];
+        let out = &tmp[(ATROUS.len() - 1) % 2];
         let expose = [0, 1].map(|k| {
             group("pt exposure", &self.bgls.expose, &[(4, &data[k]), (7, &out[0]), (9, &out[2]), (17, &albedo)], &[(18, &self.expo_buf), (19, &self.expo_params)])
         });
         let composite = [0, 1].map(|k| {
-            group("pt composite", &self.bgls.composite, &[(1, &albedo), (2, &emit), (3, &nrm[k]), (4, &data[k]), (5, &out[0]), (6, &out[1]), (7, &out[2])], &[])
+            group("pt composite", &self.bgls.composite, &[(1, &albedo), (2, &emit), (3, &nrm), (4, &data[k]), (5, &out[0]), (6, &tmp[0][1]), (7, &out[2])], &[])
         });
         let (trace, trace_alt) = (trace_for(0), trace_for(1));
         self.targets = Some(PtTargets { size: (w, h), albedo, emit, nrm, data, trace, trace_alt, temporal, atrous, expose, composite, bytes: bytes.get() });
@@ -841,6 +842,7 @@ impl PtGpu {
         };
         queue.write_buffer(&self.block_buf, 0, bytemuck::cast_slice(&list));
         for _ in 0..sweeps {
+            if self.frame > 0 && std::env::var("SL_PT_SKIP").unwrap_or_default().contains("cache") { break; } //TMP
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("pt cache"), timestamp_writes: None });
                 pass.set_pipeline(&self.update_pipe);
@@ -856,7 +858,7 @@ impl PtGpu {
     pub fn attachments(&self) -> [&wgpu::TextureView; 4] {
         let t = self.targets.as_ref().expect("made by begin");
         let k = self.side();
-        [&t.albedo, &t.emit, &t.nrm[k], &t.data[k]]
+        [&t.albedo, &t.emit, &t.nrm, &t.data[k]]
     }
 
     /// Trace, accumulate, filter, expose. Call after the G-buffer pass.
@@ -864,15 +866,22 @@ impl PtGpu {
         let t = self.targets.as_ref().expect("made by begin");
         let k = self.side();
         let (gx, gy) = (t.size.0.div_ceil(8), t.size.1.div_ceil(8));
+        let (tx, ty) = match self.quality.samples().2 {
+            4 => (t.size.0.div_ceil(16), t.size.1.div_ceil(16)),
+            2 => (t.size.0.div_ceil(16), gy),
+            _ => (gx, gy),
+        };
         // One pass per step: wgpu orders the texture accesses between dispatches.
-        let mut run = |label, pipe: &wgpu::ComputePipeline, bg: &wgpu::BindGroup, x, y| {
+        let skip = std::env::var("SL_PT_SKIP").unwrap_or_default(); //TMP
+        let mut run = |label: &'static str, pipe: &wgpu::ComputePipeline, bg: &wgpu::BindGroup, x, y| {
+            if skip.contains(label.trim_start_matches("pt ")) { return; } //TMP
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, &self.common_bg, &[]);
             pass.set_bind_group(1, bg, &[]);
             pass.dispatch_workgroups(x, y, 1);
         };
-        run("pt trace", &self.trace_pipe, if k == 0 { &t.trace } else { &t.trace_alt }, gx, gy);
+        run("pt trace", &self.trace_pipe, if k == 0 { &t.trace } else { &t.trace_alt }, tx, ty);
         run("pt temporal", &self.temporal_pipe, &t.temporal[k], gx, gy);
         for bg in &t.atrous[k] {
             run("pt filter", &self.atrous_pipe, bg, gx, gy);

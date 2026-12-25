@@ -6,10 +6,11 @@
 //!                                     [--textures on|off] [--bright-bands on|off]
 //!                                     [--shadow-style on|off] [--glow on|off] [--time s]
 //!                                     [--materials on|off] [--texset file|orig|enh|remake]
-//!                                     [--transparent on|off] [--lights authored|inferred]
+//!                                     [--transparent on|off] [--lights authored|inferred|traced]
+//!                                     [--quality low|medium|high]
 //!                                     [--shadows on|off] [--ao on|off] [--props on|off]
 //!                                     [--accumulate N] [--sdr] [--frames N]
-//!                                     [--capture-set dir]
+//!                                     [--capture-set dir] [--path forward,right,yaw,frames]
 //!
 //! Window controls: click captures the mouse, Esc releases it or quits. WASD move, Shift faster,
 //! F walk/fly, R platform rules, E use. Walking: Space jumps; in liquid hold Space to swim up
@@ -18,7 +19,7 @@
 //!
 //! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures, H bright
 //! bands, K shadow style, L glow masks, M materials, O transparent pass, X texture set, J light
-//! model, U shadow rays, Y ambient occlusion, V props); P prints
+//! model: authored, inferred, traced, U shadow rays, Y ambient occlusion, V props); P prints
 //! the full argument list for the current view. `--time` sets the light-animation clock for
 //! screenshots. `--sdr` forces SDR output in the window (HDR is used when the surface offers
 //! extended-range output). `--frames N` closes the window after N frames.
@@ -26,6 +27,15 @@
 //! `--accumulate N` (screenshots and capture sets, inferred lights with ray queries): run N full
 //! lightmap updates at still-image quality before rendering, so the frame is converged and
 //! deterministic (default 64; 0 renders what the first frame has).
+//!
+//! `--lights traced` lights every pixel with traced rays only: the level's own lamps, screens, sun
+//! and sky, and lamps invented for bright rooms without any. It needs ray queries (authored light
+//! is shown otherwise). `--quality` sets its rays per pixel, `--accumulate N` is the number of
+//! frames averaged at the pose. Bands and distance desaturation are off by default in this mode
+//! only; B and G (or the flags) turn them on.
+//!
+//! `--path forward,right,yaw,frames` (with `--screenshot out.png`): after the picture, fly on by
+//! that many map units and radians, writing every frame as out.001.png, ... for judging motion.
 //!
 //! `--bench N` (with `--screenshot`) renders N extra frames, waiting for the GPU each time, and
 //! prints the average frame time.
@@ -80,11 +90,11 @@ impl Pose {
 /// Look flags reproducing `look`, in the same syntax `parse_args` accepts.
 pub fn look_args(look: &Look) -> String {
     let onoff = |b: bool| if b { "on" } else { "off" };
-    let bands = if look.bands == 0 { "off".to_string() } else { look.bands.to_string() };
+    let bands = if look.bands_now() == 0 { "off".to_string() } else { look.bands_now().to_string() };
     format!(
         "--bands {bands} --bloom {} --desat {} --textures {} --bright-bands {} --shadow-style {} --glow {} --materials {} --transparent {} --lights {} --shadows {} --ao {} --props {} --time {:.2}",
         look.bloom.name(),
-        onoff(look.recede),
+        onoff(look.recede_now()),
         onoff(look.textures),
         onoff(look.bright_bands),
         onoff(look.shadow_style),
@@ -232,6 +242,7 @@ struct Args {
     texset: TexSet,
     capture_set: Option<String>,
     accumulate: u32,
+    path: Option<screenshot::PathMove>,
 }
 
 fn usage() -> ! {
@@ -241,8 +252,8 @@ fn usage() -> ! {
          \x20             [--bands 3..8|off] [--bloom off|smooth|bands] [--desat on|off] [--textures on|off]\n\
          \x20             [--bright-bands on|off] [--shadow-style on|off] [--glow on|off] [--materials on|off]\n\
          \x20             [--transparent on|off] [--texset file|orig|enh|remake] [--time s] [--sdr] [--frames N]\n\
-         \x20             [--lights authored|inferred] [--shadows on|off] [--ao on|off] [--accumulate N]\n\
-         \x20             [--props on|off] [--capture-set dir]"
+         \x20             [--lights authored|inferred|traced] [--quality low|medium|high] [--shadows on|off] [--ao on|off] [--accumulate N]\n\
+         \x20             [--props on|off] [--capture-set dir] [--path forward,right,yaw,frames]"
     );
     std::process::exit(2)
 }
@@ -265,6 +276,7 @@ fn parse_args() -> Args {
         texset: TexSet::File,
         capture_set: None,
         accumulate: 64,
+        path: None,
     };
     fn num<T: std::str::FromStr>(s: Option<String>) -> T {
         s.and_then(|s| s.parse().ok()).unwrap_or_else(|| usage())
@@ -299,10 +311,14 @@ fn parse_args() -> Args {
                     Some("off") => 0,
                     Some(n) => n.parse().ok().filter(|n| (3..=8).contains(n)).unwrap_or_else(|| usage()),
                     None => usage(),
-                }
+                };
+                a.look.bands_traced = a.look.bands;
             }
             "--bloom" => a.look.bloom = it.next().as_deref().and_then(BloomMode::parse).unwrap_or_else(|| usage()),
-            "--desat" => a.look.recede = onoff(it.next()),
+            "--desat" => {
+                a.look.recede = onoff(it.next());
+                a.look.recede_traced = a.look.recede;
+            }
             "--textures" => a.look.textures = onoff(it.next()),
             "--bright-bands" => a.look.bright_bands = onoff(it.next()),
             "--shadow-style" => a.look.shadow_style = onoff(it.next()),
@@ -310,6 +326,13 @@ fn parse_args() -> Args {
             "--materials" => a.look.materials = onoff(it.next()),
             "--transparent" => a.look.transparent = onoff(it.next()),
             "--lights" => a.look.lights = it.next().as_deref().and_then(LightMode::parse).unwrap_or_else(|| usage()),
+            "--quality" => a.look.pt_quality = it.next().as_deref().and_then(sl_render::PtQuality::parse).unwrap_or_else(|| usage()),
+            "--path" => {
+                let s = it.next().unwrap_or_else(|| usage());
+                let v: Vec<f64> = s.split(',').map(|x| x.trim().parse().unwrap_or_else(|_| usage())).collect();
+                let &[forward, right, yaw, frames] = &v[..] else { usage() };
+                a.path = Some(screenshot::PathMove { forward, right, yaw: yaw as f32, frames: frames.clamp(0.0, 10_000.0) as u32 });
+            }
             "--shadows" => a.look.shadows = onoff(it.next()),
             "--ao" => a.look.ao = onoff(it.next()),
             "--props" => a.look.props = onoff(it.next()),
@@ -413,7 +436,7 @@ fn main() {
         capture::run_headless(&level, &args.level_path, &textures, args.look, pose, args.vis, args.size, std::path::Path::new(dir), args.accumulate)
     } else {
         match &args.screenshot {
-            Some(out) => screenshot::run(&level, &textures, args.look, pose, args.vis, args.size, out, args.bench, args.accumulate),
+            Some(out) => screenshot::run(&level, &textures, args.look, pose, args.vis, args.size, out, args.bench, args.accumulate, args.path),
             None => window::run(
                 level,
                 textures,

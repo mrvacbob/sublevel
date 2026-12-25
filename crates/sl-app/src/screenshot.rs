@@ -7,6 +7,15 @@ use crate::{Pose, VisMode, draw_list, gpu};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
+/// `--path`: distances in map units and a turn (radians), spread evenly over `frames`.
+#[derive(Debug, Clone, Copy)]
+pub struct PathMove {
+    pub forward: f64,
+    pub right: f64,
+    pub yaw: f32,
+    pub frames: u32,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     level: &Level,
@@ -18,6 +27,7 @@ pub fn run(
     out: &str,
     bench: u32,
     accumulate: u32,
+    path: Option<PathMove>,
 ) -> Result<(), String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let g = pollster::block_on(gpu::init(instance, None))?;
@@ -85,6 +95,11 @@ pub fn run(
             if k == 1 {
                 t0 = std::time::Instant::now();
             }
+            // With `--path`, sweep its turn there and back: moving pictures cost more to clean up.
+            let pose = path.map_or(pose, |p| {
+                let t = ((k as f32 / p.frames.max(1) as f32) * std::f32::consts::PI).sin();
+                Pose { yaw: pose.yaw + p.yaw * t, ..pose }
+            });
             let cells = draw_list(level, vis, &pose, (w, h));
             let mut enc = g.device.create_command_encoder(&Default::default());
             renderer.render(&g.device, &g.queue, &mut enc, &view, (w, h), &pose.camera(), &cells);
@@ -161,28 +176,56 @@ pub fn run(
     let t0 = std::time::Instant::now();
     let cells = draw_list(level, vis, &pose, (w, h));
     let vis_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let mut enc = g.device.create_command_encoder(&Default::default());
-    renderer.render(&g.device, &g.queue, &mut enc, &view, (w, h), &pose.camera(), &cells);
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &target,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
-        },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    let shoot = |renderer: &mut Renderer, pose: &Pose, cells: &[sl_render::DrawCell], out: &str| -> Result<(), String> {
+        let mut enc = g.device.create_command_encoder(&Default::default());
+        renderer.render(&g.device, &g.queue, &mut enc, &view, (w, h), &pose.camera(), cells);
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        g.queue.submit([enc.finish()]);
+        save(&g.device, &readback, (w, h), row, out)
+    };
+    shoot(&mut renderer, &pose, &cells, out)?;
+    if let Some(p) = path {
+        // Fly on from the pose, one picture per frame, with everything carried from frame to frame.
+        let stem = out.strip_suffix(".png").unwrap_or(out);
+        let mut at = pose;
+        let k = p.frames.max(1) as f64;
+        for f in 1..=p.frames {
+            let (sy, cy) = (at.yaw as f64).sin_cos();
+            let (fwd, right) = (p.forward / k, p.right / k);
+            let to = [at.pos[0] + cy * fwd + sy * right, at.pos[1] + sy * fwd - cy * right];
+            let (cell, xy) = crate::nav::move_point(level, at.cell, [at.pos[0], at.pos[1]], to, at.pos[2]);
+            at.cell = cell;
+            at.pos = [xy[0], xy[1], crate::nav::clamp_height(level, cell, at.pos[2])];
+            at.yaw += p.yaw / p.frames as f32;
+            let cells = draw_list(level, vis, &at, (w, h));
+            shoot(&mut renderer, &at, &cells, &format!("{stem}.{f:03}.png"))?;
+        }
+    }
+    let mut distinct: Vec<_> = cells.iter().map(|d| d.cell).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    eprintln!(
+        "wrote {out} ({w}x{h}, cell {}, {vis:?}: {} draws of {} distinct cells, visibility {vis_ms:.2} ms)\n  {} {}",
+        pose.cell,
+        cells.len(),
+        distinct.len(),
+        pose.args(),
+        crate::look_args(&renderer.look)
     );
-    g.queue.submit([enc.finish()]);
+    Ok(())
+}
 
+/// Wait for `readback` and write it as a PNG.
+fn save(device: &wgpu::Device, readback: &wgpu::Buffer, (w, h): (u32, u32), row: u32, out: &str) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     readback.map_async(wgpu::MapMode::Read, .., move |r| {
         let _ = tx.send(r);
     });
-    g.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("poll: {e}"))?;
+    device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("poll: {e}"))?;
     rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("map: {e}"))?;
 
     let mut pixels = Vec::with_capacity((w * h * 4) as usize);
@@ -202,16 +245,5 @@ pub fn run(
     enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
     let mut writer = enc.write_header().map_err(|e| e.to_string())?;
     writer.write_image_data(&pixels).map_err(|e| e.to_string())?;
-    let mut distinct: Vec<_> = cells.iter().map(|d| d.cell).collect();
-    distinct.sort_unstable();
-    distinct.dedup();
-    eprintln!(
-        "wrote {out} ({w}x{h}, cell {}, {vis:?}: {} draws of {} distinct cells, visibility {vis_ms:.2} ms)\n  {} {}",
-        pose.cell,
-        cells.len(),
-        distinct.len(),
-        pose.args(),
-        crate::look_args(&renderer.look)
-    );
     Ok(())
 }

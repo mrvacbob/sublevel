@@ -25,7 +25,7 @@ struct Pt {
     // x sky radiance gain, y authored light count, zw cache atlas size.
     misc: vec4<f32>,
     // x primitive base, y chart base (vec4 offsets into `geo`), z 1 when portals switch layers,
-    // w indirect rate (1: every pixel every frame, 4: one pixel in four).
+    // w tracing rate (1: every pixel every frame, 2, 4: one pixel in that many).
     offs: vec4<u32>,
     // x direct samples, y bounce samples, z sky panorama is in `tex` (0) or `sky_tex` (1), w time.
     knobs: vec4<f32>,
@@ -82,7 +82,7 @@ fn pt_cell(c: u32) -> PtCell {
     return PtCell(pt_cells[b], pt_cells[b + 1u], lf & 255u, lf >> 8u, pt_cells[b + 3u]);
 }
 
-// ---- Random numbers: hash per pixel and dimension, golden-ratio steps over frames ------------
+// ---- Random numbers: per pixel and dimension a shuffled, scrambled base-2 sequence over frames ----
 var<private> rng_seed: u32;
 var<private> rng_dim: u32;
 var<private> rng_step: f32;
@@ -93,11 +93,21 @@ fn pt_hash(x: u32) -> u32 {
     return (v >> 22u) ^ v;
 }
 
+// Nested uniform scramble of the reversed bits (Laine and Karras).
+fn scramble(v: u32, seed: u32) -> u32 {
+    var x = v ^ (v * 0x3d20adeau);
+    x += seed;
+    x *= (seed >> 16u) | 1u;
+    x ^= x * 0x05526c56u;
+    x ^= x * 0x53a22864u;
+    return x;
+}
+
 fn rnd() -> f32 {
     rng_dim += 1u;
-    let off = f32(pt_hash(rng_seed ^ (rng_dim * 0x9E3779B9u)) >> 8u) / 16777216.0;
-    let alpha = fract(f32(rng_dim) * 0.7548776662 + 0.5698402910 * f32(rng_dim * rng_dim));
-    return fract(off + rng_step * (0.6180339887 + alpha));
+    let s = pt_hash(rng_seed ^ (rng_dim * 0x9E3779B9u));
+    let v = scramble(reverseBits(u32(rng_step)), s);
+    return f32(reverseBits(scramble(reverseBits(v), pt_hash(s))) >> 8u) / 16777216.0;
 }
 
 // ---- Rays --------------------------------------------------------------------------------------
