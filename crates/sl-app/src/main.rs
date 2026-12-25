@@ -19,11 +19,11 @@
 //! and climb out, C or Q to dive, or swim forward looking steeply up or down. Flying: Space/E up,
 //! C/Q down.
 //!
-//! Map mode: Z cycles off / overlay / full screen, I swaps heading-up and north-up, - and = zoom,
+//! Map mode: M cycles off / overlay / full screen, I swaps heading-up and north-up, - and = zoom,
 //! 0 reveals everything. `--map` and friends do the same for screenshots; see `map.rs`.
 //!
 //! Look flags match the window's keys (B bands, N bloom, G desaturation, T textures, H bright
-//! bands, K shadow style, L glow masks, M materials, O transparent pass, X texture set, J light
+//! bands, K shadow style, L glow masks, Z materials, O transparent pass, X texture set, J light
 //! model: authored, inferred, traced, U shadow rays, Y ambient occlusion, V props,
 //! / camera fill, . ego light, comma sky light); P prints
 //! the full argument list for the current view. `--time` sets the light-animation clock for

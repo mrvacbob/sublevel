@@ -8,11 +8,11 @@
 //! depth, P prints `--screenshot` arguments for the current view (including the look flags).
 //! Look keys: B bands 3..8 / off, N bloom off / smooth / bands, G distance desaturation,
 //! T textures, H bright bands (stepped light above the normal range, into HDR headroom),
-//! K shadow style (quiet, cool shadow bands), L glow masks, M materials (normal maps and
+//! K shadow style (quiet, cool shadow bands), L glow masks, Z materials (normal maps and
 //! highlights), V props (billboard sprites), O transparent pass (liquids, blended glass, underwater tint), X texture set (original / enhanced / remake, for imported levels; reloads).
 //! Light keys: J authored / inferred / traced, U shadow rays, Y ambient occlusion, / camera fill
 //! (inferred, traced), . ego light and comma sky light (traced).
-//! Map keys: Z map off / overlay / full screen; while it is open, I heading-up or north-up,
+//! Map keys: M map off / overlay / full screen; while it is open, I heading-up or north-up,
 //! - and = zoom, 0 reveal everything (see `map.rs`).
 //! F12 writes a capture set (final frame plus albedo, emissive, normal, depth and cell-id
 //! images and meta.json) to `captures/shot_<unix time>/`.
@@ -402,7 +402,7 @@ impl App {
                     | KeyCode::KeyT
                     | KeyCode::KeyH
                     | KeyCode::KeyK
-                    | KeyCode::KeyM
+                    | KeyCode::KeyZ
                     | KeyCode::KeyO
                     | KeyCode::KeyJ
                     | KeyCode::KeyU
@@ -421,7 +421,7 @@ impl App {
                                 KeyCode::KeyH => l.bright_bands = !l.bright_bands,
                                 KeyCode::KeyK => l.shadow_style = !l.shadow_style,
                                 KeyCode::KeyL => l.glow = !l.glow,
-                                KeyCode::KeyM => l.materials = !l.materials,
+                                KeyCode::KeyZ => l.materials = !l.materials,
                                 KeyCode::KeyO => l.transparent = !l.transparent,
                                 KeyCode::KeyJ => l.lights = l.lights.next(),
                                 KeyCode::KeyU => l.shadows = !l.shadows,
@@ -435,7 +435,7 @@ impl App {
                             self.opts.look = Look { time: self.opts.look.time, ..*l };
                         }
                     }
-                    KeyCode::KeyZ | KeyCode::KeyI | KeyCode::Minus | KeyCode::Equal | KeyCode::Digit0 => self.map.key(code),
+                    KeyCode::KeyM | KeyCode::KeyI | KeyCode::Minus | KeyCode::Equal | KeyCode::Digit0 => self.map.key(code),
                     _ => {}
                 }
             }

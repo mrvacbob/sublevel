@@ -1,7 +1,7 @@
 //! Map mode: keys, flags, exploration tracking and the hooks into the window and screenshot
 //! paths. Drawing is `sl_render::automap`.
 //!
-//! Window: Z cycles off / overlay / full screen, I switches the current one between
+//! Window: M cycles off / overlay / full screen, I switches the current one between
 //! heading-up and north-up (overlay starts heading-up, full screen north-up), - and = zoom,
 //! 0 reveals everything (debugging). Movement keeps working with the map open.
 //!
@@ -115,7 +115,7 @@ impl MapState {
     pub fn key(&mut self, code: KeyCode) {
         let i = (self.mode == Mode::Full) as usize;
         match code {
-            KeyCode::KeyZ => {
+            KeyCode::KeyM => {
                 self.mode = match self.mode {
                     Mode::Off => Mode::Overlay,
                     Mode::Overlay => Mode::Full,
