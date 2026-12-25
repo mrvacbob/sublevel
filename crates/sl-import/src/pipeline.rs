@@ -10,9 +10,10 @@
 //!   settings, so re-imports skip the filtering;
 //! - `materials_sheet.png` the review sheet (texture, normal map, predicted kind).
 
-use crate::enhance::{self, Img, Mode};
+use crate::enhance::{self, Detail, Img, Mode};
 use crate::material::{self, Guess, Stats, Usage};
 use crate::remake::{self, Plugin};
+use crate::scenery::SpriteImage;
 use crate::tex::{decode_png, encode_png_z, Orient, Rendered};
 use sl_map::Level;
 use std::collections::HashMap;
@@ -22,13 +23,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Bump when the enhancement output changes, to invalidate the cache.
-const CACHE_VERSION: &[u8] = b"sl-enhance-v25";
+const CACHE_VERSION: &[u8] = b"sl-enhance-v26";
+/// Share of a texture that is lit screen from which it is treated as one, whatever its material.
+const SCREEN_SHARE: f32 = 0.08;
 /// Normal map slope gain at material strength 1.
 const NORMAL_GAIN: f32 = 3.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     pub enhance: bool,
+    /// Leave scenery sprites at their source size when enhancing.
+    pub plain_sprites: bool,
     /// Extracted replacement-texture plugin directory.
     pub remake: Option<PathBuf>,
     /// Material sheet output (default `<dir>/materials_sheet.png` when enhancing).
@@ -49,6 +54,9 @@ struct Job {
     gate: f32,
     /// Synthesised fine grain, see [`enhance::add_grain`].
     grain: f32,
+    molten: bool,
+    /// Keep the source's texels (screens: text and icons).
+    pixels: bool,
 }
 
 struct Done {
@@ -61,7 +69,7 @@ struct Done {
 }
 
 fn run_job(j: &Job, cache: &Path) -> Result<Done, String> {
-    let mode_b = [j.mode as u8];
+    let mode_b = [j.mode as u8, j.pixels as u8, j.molten as u8];
     let sb = [j.strength.to_le_bytes(), j.gate.to_le_bytes(), j.grain.to_le_bytes()].concat();
     let (wb, hb) = ((j.w as u32).to_le_bytes(), (j.h as u32).to_le_bytes());
     let glow_b: &[u8] = j.glow.as_deref().unwrap_or(&[]);
@@ -85,14 +93,14 @@ fn run_job(j: &Job, cache: &Path) -> Result<Done, String> {
         }
     }
     let src = Img::from_rgba8(j.w, j.h, &j.rgba);
-    let (out, structure) = enhance::enhance_layers(&src, j.mode, j.grain);
+    let (out, structure) = enhance::enhance_layers(&src, j.mode, &Detail { grain: j.grain, glow: j.glow.as_deref(), molten: j.molten, pixels: j.pixels });
     let albedo = encode_png_z(out.w, out.h, &out.to_rgba8());
     let normal = want_n.then(|| {
         let hm = enhance::height_map(&structure, j.gate);
         encode_png_z(out.w, out.h, &enhance::normal_map(&hm, out.w, out.h, NORMAL_GAIN * j.strength))
     });
     let glow = j.glow.as_ref().map(|m| {
-        let up = enhance::upscale_mask(j.w, j.h, m, enhance::scale_for(j.w, j.h));
+        let up = enhance::upscale_mask(j.w, j.h, m, enhance::scale_for(j.w, j.h), j.pixels);
         let px: Vec<u8> = up.iter().flat_map(|&v| [v, v, v, 255]).collect();
         encode_png_z(out.w, out.h, &px)
     });
@@ -136,6 +144,15 @@ fn parallel<T: Sync, R: Send>(items: &[T], jobs: usize, f: impl Fn(&T) -> R + Sy
         }
     });
     out.into_iter().map(|m| m.into_inner().ok().flatten().expect("every item processed")).collect()
+}
+
+/// Enhanced PNGs for scenery sprites, in order (see [`enhance::enhance_sprite`]).
+pub fn enhance_sprites(sprites: &[Rc<SpriteImage>], jobs: usize) -> Vec<Vec<u8>> {
+    let items: Vec<(usize, usize, &[u8])> = sprites.iter().map(|s| (s.w, s.h, s.rgba.as_slice())).collect();
+    parallel(&items, jobs, |&(w, h, rgba)| {
+        let up = enhance::enhance_sprite(&Img::from_rgba8(w, h, rgba));
+        encode_png_z(up.w, up.h, &up.to_rgba8())
+    })
 }
 
 /// What happened, for the caller to print.
@@ -229,6 +246,8 @@ pub fn process(dir: &Path, levels: &mut [Level], textures: &[Rc<Rendered>], usag
                         Some("liquid" | "screen" | "glass") => 0.0,
                         _ => 0.7,
                     },
+                    molten: liquid || t.glow.as_ref().is_some_and(|g| g.molten),
+                    pixels: mode != Mode::Sky && (g.is_some_and(|g| g.kind == "screen") || t.glow.as_ref().is_some_and(|g| g.screen >= SCREEN_SHARE)),
                 }
             })
             .collect();

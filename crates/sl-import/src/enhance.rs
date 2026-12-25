@@ -18,6 +18,10 @@
 //! 5. [`height_map`] and [`normal_map`]: a band-pass of the structure layer's luminance (dark
 //!    seams become grooves, bright panels raised) as a tangent-space normal map, OpenGL convention.
 //!
+//! Exceptions: speckle such as gravel or grass ([`noisiness`]) has no edges to trace and is
+//! interpolated evenly instead; lit parts (the glow mask) get hard contours with no ramps; screens
+//! full of text and icons are only repeated texel by texel; sprites ([`enhance_sprite`]) don't wrap.
+//!
 //! Cutout textures bleed colour into their transparent texels first and threshold alpha after.
 //! Skies ([`enhance_sky`]) are panoramas of dithered gradients: the dither is removed with a wide
 //! joint filter that keeps silhouettes and stars, then they are resampled to a square layer.
@@ -314,10 +318,23 @@ pub fn scale_for(w: usize, h: usize) -> usize {
     }
 }
 
+/// What a texture's picture is, beyond its [`Mode`]: how its fine detail should be treated.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Detail<'a> {
+    /// Scales the synthesised fine grain (0 = none).
+    pub grain: f32,
+    /// Glow mask, one byte per source texel: lit parts get hard edges.
+    pub glow: Option<&'a [u8]>,
+    /// The lit parts are lava or the like, not lamps.
+    pub molten: bool,
+    /// Text and icons: keep the source's texels as they are.
+    pub pixels: bool,
+}
+
 /// Colour for one texture and the structure layer its height map is built from (upscaled, no
-/// grain: grime and grain make lumpy relief, seams and panels don't). `grain` scales the
-/// synthesised fine detail (0 = none). Same size for both, [`scale_for`] times the source.
-pub fn enhance_layers(src: &Img, mode: Mode, grain: f32) -> (Img, Img) {
+/// grain: grime and grain make lumpy relief, seams and panels don't). Same size for both,
+/// [`scale_for`] times the source.
+pub fn enhance_layers(src: &Img, mode: Mode, detail: &Detail) -> (Img, Img) {
     if mode == Mode::Sky {
         let s = enhance_sky(src);
         return (s.clone(), s);
@@ -327,18 +344,124 @@ pub fn enhance_layers(src: &Img, mode: Mode, grain: f32) -> (Img, Img) {
     bleed(&mut s, true);
     let d = dedither(&s, 0.5, true);
     let structure = upscale_smooth(&bilateral(&d, 0.07, 0.05, 3, true), f, true);
-    let mut up = upscale_to(&d, f, true);
-    if f > 1 {
-        back_project(&mut up, &d, f);
-        add_grain(&mut up, &d, f, grain);
-        back_project(&mut up, &d, f);
+    if detail.pixels {
+        return (nearest(&s, f), structure);
     }
+    let mut up = upscale_colour(&d, f, detail);
     if mode == Mode::Cutout {
         for p in &mut up.px {
             p[3] = if p[3] >= 0.5 { 1.0 } else { 0.0 };
         }
     }
     (up, structure)
+}
+
+/// Every texel as an `f`x`f` block.
+pub fn nearest(src: &Img, f: usize) -> Img {
+    let (w, h) = (src.w * f, src.h * f);
+    Img { w, h, px: (0..w * h).map(|i| src.px[(i / w / f) * src.w + (i % w) / f]).collect() }
+}
+
+/// Steps 2 to 4 of the module docs, with the exceptions for noise and for lit parts.
+fn upscale_colour(d: &Img, f: usize, detail: &Detail) -> Img {
+    if f <= 1 {
+        return d.clone();
+    }
+    let mut up = upscale_to(d, f, Snap::Soft, true);
+    // Speckle has no edges to follow: tracing "edges" from grain to grain draws worms.
+    let noise = noisiness(d);
+    if noise.iter().any(|&n| n > 0.0) {
+        blend(&mut up, &upscale_even(d, f), d, f, &noise);
+    }
+    back_project(&mut up, d, f);
+    add_grain(&mut up, d, f, detail.grain);
+    back_project(&mut up, d, f);
+    // Lamps and lava keep their bite: contours cut between source colours, no ramps.
+    if let Some(m) = detail.glow.filter(|m| m.len() == d.px.len()) {
+        let lit: Vec<f32> = m.iter().map(|&v| smoothstep(0.1, 0.4, v as f32 / 255.0)).collect();
+        // One texel further, so the edge around a lit part is inside.
+        let at = |x: usize, y: usize| lit[(y % d.h) * d.w + x % d.w];
+        let grown: Vec<f32> = (0..lit.len())
+            .map(|i| (0..9).map(|k| at(i % d.w + d.w + k % 3 - 1, i / d.w + d.h + k / 3 - 1)).fold(0.0, f32::max))
+            .collect();
+        blend(&mut up, &upscale_to(d, f, Snap::Hard(if detail.molten { MOLTEN_LEAN } else { 0.0 }), true), d, f, &grown);
+    }
+    up
+}
+
+/// Mix `other` into `up` (both `f` times `src`) by a weight per source texel.
+fn blend(up: &mut Img, other: &Img, src: &Img, f: usize, weight: &[f32]) {
+    let wt = Img { w: src.w, h: src.h, px: weight.iter().map(|&v| [v, 0.0, 0.0, 0.0]).collect() };
+    for (i, (o, q)) in up.px.iter_mut().zip(&other.px).enumerate() {
+        let (x, y) = (i % other.w, i / other.w);
+        let t = wt.bilinear((x as f32 + 0.5) / f as f32 - 0.5, (y as f32 + 0.5) / f as f32 - 0.5, true)[0];
+        for k in 0..3 {
+            o[k] += (q[k] - o[k]) * t;
+        }
+    }
+}
+
+/// How much each texel's surroundings are speckle, 0..1: many texels lighter or darker than all
+/// their neighbours, and no common direction.
+pub fn noisiness(img: &Img) -> Vec<f32> {
+    let (w, h) = (img.w, img.h);
+    let l: Vec<f32> = img.px.iter().map(|&p| luma(p)).collect();
+    let at = |x: isize, y: isize| l[(y.rem_euclid(h as isize) as usize) * w + x.rem_euclid(w as isize) as usize];
+    let n = w * h;
+    let (mut ext, mut jxx, mut jyy, mut jxy) = (vec![0f32; n], vec![0f32; n], vec![0f32; n], vec![0f32; n]);
+    for i in 0..n {
+        let (x, y) = ((i % w) as isize, (i / w) as isize);
+        let c = l[i];
+        let ring = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)].map(|(dx, dy)| at(x + dx, y + dy));
+        let (lo, hi) = ring.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+        ext[i] = (c > hi + 0.012 || c < lo - 0.012) as u32 as f32;
+        let (gx, gy) = (at(x + 1, y) - at(x - 1, y), at(x, y + 1) - at(x, y - 1));
+        (jxx[i], jyy[i], jxy[i]) = (gx * gx, gy * gy, gx * gy);
+    }
+    let [ext, jxx, jyy, jxy] = [ext, jxx, jyy, jxy].map(|v| blur(&v, w, h, 3));
+    (0..n)
+        .map(|i| {
+            let tr = jxx[i] + jyy[i];
+            let coherence = if tr > 1e-9 { ((jxx[i] - jyy[i]).powi(2) + 4.0 * jxy[i] * jxy[i]).sqrt() / tr } else { 1.0 };
+            smoothstep(NOISE_LO, NOISE_HI, ext[i]) * (1.0 - smoothstep(0.4, 0.65, coherence))
+        })
+        .collect()
+}
+
+/// Share of texels that are local extremes where speckle starts, and where it is certain
+/// (white noise has 2/9).
+const NOISE_LO: f32 = 0.06;
+const NOISE_HI: f32 = 0.11;
+
+/// Direction-free cubic (Catmull-Rom) upscale by `f`, wrapping.
+fn upscale_even(src: &Img, f: usize) -> Img {
+    let taps: Vec<[f32; 4]> = (0..f)
+        .map(|i| {
+            let t = ((i as f32 + 0.5) / f as f32 - 0.5).rem_euclid(1.0);
+            let (t2, t3) = (t * t, t * t * t);
+            [0.5 * (-t3 + 2.0 * t2 - t), 0.5 * (3.0 * t3 - 5.0 * t2 + 2.0), 0.5 * (-3.0 * t3 + 4.0 * t2 + t), 0.5 * (t3 - t2)]
+        })
+        .collect();
+    let base = |i: usize| (i / f) as isize - (i % f < f / 2) as isize;
+    let run = |img: &Img, w: usize, h: usize, horizontal: bool| -> Img {
+        let px = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let t = &taps[if horizontal { x } else { y } % f];
+                let mut acc = [0f32; 4];
+                for (k, g) in t.iter().enumerate() {
+                    let o = k as isize - 1;
+                    let p = if horizontal { img.at(base(x) + o, y as isize, true) } else { img.at(x as isize, base(y) + o, true) };
+                    for c in 0..4 {
+                        acc[c] += p[c] * g;
+                    }
+                }
+                acc.map(|v| v.clamp(0.0, 1.0))
+            })
+            .collect();
+        Img { w, h, px }
+    };
+    run(&run(src, src.w * f, src.h, true), src.w * f, src.h * f, false)
 }
 
 /// DCCI to `2^passes` times the size, rolled so source texel centres land within a sixteenth of
@@ -377,10 +500,25 @@ pub fn upscale_smooth(src: &Img, f: usize, wrap_y: bool) -> Img {
 /// Colour distance (0..1 units) at which palette snapping lets go: steps well above it become
 /// hard edges, steps below it stay smooth ramps.
 const SNAP_SIGMA: f32 = 0.055;
+/// The same for lit parts, where every palette step is an edge.
+const HARD_SIGMA: f32 = 0.02;
+/// How far the contours of molten rock lean toward the source's square texels: fully traced, its
+/// small bright flecks melt into drops.
+const MOLTEN_LEAN: f32 = 0.45;
+
+/// How [`upscale_to`] pulls texels to source colours.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Snap {
+    /// Near ones snap, mixes stay smooth ramps.
+    Soft,
+    /// Every texel takes the closest source colour, so there are no ramps at all; the shapes lean
+    /// this far (0..1) toward the source's square texels.
+    Hard(f32),
+}
 
 /// Edge-directed upscale by `f` (1, 2 or 4) that keeps the source's hard edges and colours: see
-/// the module docs, step 2.
-pub fn upscale_to(src: &Img, f: usize, wrap_y: bool) -> Img {
+/// the module docs, step 2. See [`Snap`] for `snap`.
+pub fn upscale_to(src: &Img, f: usize, snap: Snap, wrap_y: bool) -> Img {
     if f <= 1 {
         return src.clone();
     }
@@ -392,7 +530,12 @@ pub fn upscale_to(src: &Img, f: usize, wrap_y: bool) -> Img {
             [-1.0f32, 0.0, 1.0].map(|o| (-(c - o) * (c - o) / 0.7).exp())
         })
         .collect();
-    let inv = 1.0 / (2.0 * SNAP_SIGMA * SNAP_SIGMA);
+    let (hard, lean) = match snap {
+        Snap::Soft => (false, 0.0),
+        Snap::Hard(lean) => (true, lean),
+    };
+    let sigma = if hard { HARD_SIGMA } else { SNAP_SIGMA };
+    let inv = 1.0 / (2.0 * sigma * sigma);
     let w = hi.w;
     for sy in 0..src.h {
         for sx in 0..src.w {
@@ -402,16 +545,20 @@ pub fn upscale_to(src: &Img, f: usize, wrap_y: bool) -> Img {
                 for x in 0..k {
                     let o = &mut hi.px[(sy * k + y) * w + sx * k + x];
                     let (mut acc, mut sum) = ([0f32; 3], 1e-12f32);
+                    for ch in 0..3 {
+                        o[ch] += (nb[4][ch] - o[ch]) * lean;
+                    }
+                    let d2 = nb.map(|c| (c[0] - o[0]).powi(2) + (c[1] - o[1]).powi(2) + (c[2] - o[2]).powi(2));
+                    let closest = if hard { d2.iter().copied().fold(f32::MAX, f32::min) } else { 0.0 };
                     for (i, c) in nb.iter().enumerate() {
-                        let d2 = (c[0] - o[0]).powi(2) + (c[1] - o[1]).powi(2) + (c[2] - o[2]).powi(2);
-                        let wgt = spatial[x][i % 3] * spatial[y][i / 3] * (-d2 * inv).exp();
+                        let wgt = spatial[x][i % 3] * spatial[y][i / 3] * ((closest - d2[i]) * inv).exp();
                         for ch in 0..3 {
                             acc[ch] += c[ch] * wgt;
                         }
                         sum += wgt;
                     }
                     // Mixes far from every source colour keep the smooth value.
-                    let t = smoothstep(0.0, 0.02, sum);
+                    let t = if hard { 1.0 } else { smoothstep(0.0, 0.02, sum) };
                     for ch in 0..3 {
                         o[ch] += (acc[ch] / sum - o[ch]) * t;
                     }
@@ -593,7 +740,7 @@ pub fn enhance_sky(src: &Img) -> Img {
     // Hard edges where there is contrast (ridges, buildings, stars), smooth ramps elsewhere.
     let mut up = upscale_smooth(&d, f, false);
     if f > 1 {
-        let crisp = upscale_to(&d, f, false);
+        let crisp = upscale_to(&d, f, Snap::Soft, false);
         for y in 0..up.h {
             for x in 0..up.w {
                 let (sx, sy) = ((x / f) as isize, (y / f) as isize);
@@ -700,10 +847,39 @@ fn smooth_sky(src: &Img) -> Img {
     out
 }
 
-/// Upscale a 0..255 mask the same way as the texture (so it stays registered), kept soft.
-pub fn upscale_mask(w: usize, h: usize, mask: &[u8], f: usize) -> Vec<u8> {
+/// Sprites (billboards cut out by alpha, no wrapping): the same upscale by the largest factor that
+/// keeps both sides within [`MAX_OUT`].
+pub fn enhance_sprite(src: &Img) -> Img {
+    // An empty border, so opposite edges don't see each other through the wrap.
+    const PAD: usize = 4;
+    let f = [4, 2].into_iter().find(|f| src.w.max(src.h) * f <= MAX_OUT).unwrap_or(1);
+    if f == 1 || src.w == 0 || src.h == 0 {
+        return src.clone();
+    }
+    let (w, h) = (src.w + 2 * PAD, src.h + 2 * PAD);
+    let mut s = Img { w, h, px: vec![[0.0; 4]; w * h] };
+    for y in 0..src.h {
+        let to = (y + PAD) * w + PAD;
+        s.px[to..to + src.w].copy_from_slice(&src.px[y * src.w..(y + 1) * src.w]);
+    }
+    bleed(&mut s, true);
+    let up = upscale_colour(&dedither(&s, 0.5, true), f, &Detail { grain: 0.5, ..Default::default() });
+    let (ow, oh) = (src.w * f, src.h * f);
+    let px = (0..ow * oh)
+        .map(|i| {
+            let p = up.px[(i / ow + PAD * f) * up.w + i % ow + PAD * f];
+            [p[0], p[1], p[2], if p[3] >= 0.5 { 1.0 } else { 0.0 }]
+        })
+        .collect();
+    Img { w: ow, h: oh, px }
+}
+
+/// Upscale a 0..255 glow mask the same way as the lit parts of the texture (so it stays
+/// registered): hard contours, or whole texels with `pixels`.
+pub fn upscale_mask(w: usize, h: usize, mask: &[u8], f: usize, pixels: bool) -> Vec<u8> {
     let img = Img { w, h, px: mask.iter().map(|&m| [m as f32 / 255.0, m as f32 / 255.0, m as f32 / 255.0, 1.0]).collect() };
-    upscale_smooth(&img, f, true).px.iter().map(|p| (p[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect()
+    let up = if pixels { nearest(&img, f) } else { upscale_to(&img, f, Snap::Hard(0.0), true) };
+    up.px.iter().map(|p| (p[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect()
 }
 
 /// Separable box blur of radius `r` (wrapping), applied three times (close to a Gaussian with
@@ -876,15 +1052,15 @@ mod tests {
             })
             .collect();
         let img = Img { w, h, px };
-        let up = enhance_layers(&img, Mode::Opaque, 1.0).0;
+        let up = enhance_layers(&img, Mode::Opaque, &Detail { grain: 1.0, ..Default::default() }).0;
         assert_eq!((up.w, up.h), (64, 64));
         for p in &up.px {
             assert!(p[0] >= 0.1 * 0.92 - 1e-4 && p[0] <= 0.8 * 1.06 + 1e-4, "ringing: {}", p[0]);
         }
         // Tiling: scrolling the source by some texels only scrolls the result, so the wrap seam is
         // treated like any other place.
-        let plain = enhance_layers(&img, Mode::Opaque, 0.0).0;
-        let moved = roll(&enhance_layers(&roll(&img, 5, 3, true), Mode::Opaque, 0.0).0, -20, -12, true);
+        let plain = enhance_layers(&img, Mode::Opaque, &Detail { grain: 0.0, ..Default::default() }).0;
+        let moved = roll(&enhance_layers(&roll(&img, 5, 3, true), Mode::Opaque, &Detail { grain: 0.0, ..Default::default() }).0, -20, -12, true);
         assert!(plain.px.iter().zip(&moved.px).all(|(a, b)| (a[0] - b[0]).abs() < 1e-3));
 
         let checker = Img {
@@ -895,6 +1071,27 @@ mod tests {
         let d = dedither(&checker, 1.0, true);
         let spread = d.px.iter().map(|p| p[0]).fold(f32::MIN, f32::max) - d.px.iter().map(|p| p[0]).fold(f32::MAX, f32::min);
         assert!(spread < 0.02, "checker spread after dedither {spread}");
+    }
+
+    /// Sprites grow by a whole factor within the renderer's limit, and the arbitrary colour under
+    /// their transparent texels never shows up in opaque ones.
+    #[test]
+    fn sprites_fit_the_limit_without_key_fringe() {
+        let disc = |w: usize, h: usize| Img {
+            w,
+            h,
+            px: (0..w * h)
+                .map(|i| {
+                    let (x, y) = ((i % w) as f32 / w as f32 - 0.5, (i / w) as f32 / h as f32 - 0.5);
+                    if x * x + y * y < 0.2 { [0.8, 0.4, 0.1, 1.0] } else { [0.0, 0.0, 1.0, 0.0] }
+                })
+                .collect(),
+        };
+        for (w, h, f) in [(20, 30, 4), (300, 10, 2), (513, 8, 1)] {
+            let up = enhance_sprite(&disc(w, h));
+            assert_eq!((up.w, up.h), (w * f, h * f));
+            assert!(up.px.iter().all(|p| p[3] < 0.5 || p[2] < 0.15));
+        }
     }
 
     /// Seen from far enough for mips, the enhanced texture is the original: averaging each 4x4
@@ -911,7 +1108,7 @@ mod tests {
             })
             .collect();
         let img = Img { w, h, px };
-        let back = downsample(&enhance_layers(&img, Mode::Opaque, 1.0).0, 4);
+        let back = downsample(&enhance_layers(&img, Mode::Opaque, &Detail { grain: 1.0, ..Default::default() }).0, 4);
         let err = back.px.iter().zip(&img.px).map(|(a, b)| (a[0] - b[0]).abs()).sum::<f32>() / (w * h) as f32;
         assert!(err < 0.015, "mean error {err}");
     }

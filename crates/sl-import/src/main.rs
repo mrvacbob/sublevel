@@ -11,7 +11,8 @@ fn usage() -> ExitCode {
         "usage: sl-import <map file> --list\n\
          \x20      sl-import <map file> --level N [--out file.json] [--svg file.svg] [--closed-doors] [--shapes file]\n\
          \x20      sl-import <map file> --all [--out dir] [--closed-doors] [--shapes file] [--contact-sheet file.png]\n\
-         \x20      (texture options: --legacy-mirrored-walls, --glow-sheet file.png)"
+         \x20      (texture options: --legacy-mirrored-walls, --glow-sheet file.png,\n\
+         \x20       --enhance [--enhance-sprites on|off])"
     );
     ExitCode::from(2)
 }
@@ -86,6 +87,7 @@ struct Written {
     catalog: Option<Rc<sl_import::scenery::Catalog>>,
     fixtures: BTreeMap<String, usize>,
     props: usize,
+    sprites: Vec<Rc<sl_import::scenery::SpriteImage>>,
     all: Vec<Rc<Rendered>>,
     usage: HashMap<String, Usage>,
 }
@@ -95,6 +97,7 @@ impl Written {
         for s in &rep.sprites {
             if self.paths.insert(dir.join(&s.path)) {
                 write_bytes(&dir.join(&s.path), &s.png)?;
+                self.sprites.push(s.clone());
             }
         }
         for (t, (n, h)) in &rep.scenery_used {
@@ -171,6 +174,13 @@ fn run() -> Result<bool, String> {
             "--contact-sheet" => sheet = Some(PathBuf::from(val("--contact-sheet")?)),
             "--glow-sheet" => glow_sheet_out = Some(PathBuf::from(val("--glow-sheet")?)),
             "--enhance" => post.enhance = true,
+            "--enhance-sprites" => {
+                post.plain_sprites = match val("--enhance-sprites")?.as_str() {
+                    "on" => false,
+                    "off" => true,
+                    v => return Err(format!("--enhance-sprites: on or off, not {v}")),
+                }
+            }
             "--remake" => post.remake = Some(PathBuf::from(val("--remake")?)),
             "--material-sheet" => post.sheet = Some(PathBuf::from(val("--material-sheet")?)),
             "--jobs" => post.jobs = val("--jobs")?.parse::<usize>().map_err(|e| format!("--jobs: {e}"))?,
@@ -232,6 +242,13 @@ fn run() -> Result<bool, String> {
         pending.push((path, level));
     } else {
         return Err("need --list, --level N or --all".into());
+    }
+    if post.enhance && !post.plain_sprites {
+        let t = std::time::Instant::now();
+        for (s, png) in written.sprites.iter().zip(sl_import::pipeline::enhance_sprites(&written.sprites, post.jobs)) {
+            write_bytes(&out_dir.join(&s.path), &png)?;
+        }
+        println!("enhanced {} sprites in {:.2} s", written.sprites.len(), t.elapsed().as_secs_f64());
     }
     if post.enhance || post.remake.is_some() {
         let mut levels: Vec<sl_map::Level> = pending.iter().map(|(_, l)| l.clone()).collect();
