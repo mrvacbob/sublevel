@@ -1,4 +1,5 @@
-//! Interactive window. F toggles walk/fly. Space jumps in walk mode.
+//! Interactive window. F toggles walk/fly. Space jumps in walk mode; in liquid, holding it swims
+//! up and C/Q dives.
 //!
 //! Click to capture the mouse. WASD move, Space/E up and C/Q down in fly mode, Shift faster, Esc releases the
 //! mouse (or quits if already released). Tab cycles portal / BFS / all-cells visibility (only
@@ -193,6 +194,7 @@ impl App {
                 let input = sl_sim::Input {
                     direction,
                     jump: std::mem::take(&mut self.jump) || k(KeyCode::Space),
+                    down: k(KeyCode::KeyC) || k(KeyCode::KeyQ),
                     run: fast > 1.0,
                     use_key: k(KeyCode::KeyE),
                     yaw: Some(self.pose.yaw as f64),

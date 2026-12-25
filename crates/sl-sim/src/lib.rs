@@ -13,6 +13,29 @@ const GRAVITY: f64 = 16. * U;
 const JUMP: f64 = 5.5 * U;
 /// Highest ledge a standing jump gets the feet onto: the apex plus a step.
 pub const REACH: f64 = JUMP * JUMP / (2. * GRAVITY) + STEP;
+// Liquids. The surface is the cell medium's static height, the same value the renderer draws and
+// tints with (the format has no tide or current).
+/// Liquid deeper than this over the feet (about the waist) floats the walker; less is wading.
+pub const SWIM_DEPTH: f64 = 0.48 * U;
+/// Where the feet settle under the surface while holding jump: the eye stays 0.14 WU clear.
+pub const FLOAT_DEPTH: f64 = EYE - 0.14 * U;
+/// Highest ledge above the surface a swimmer can climb onto.
+pub const CLIMB: f64 = REACH;
+/// Horizontal speed factors.
+const WADE: f64 = 0.85;
+const SWIM: f64 = 0.65;
+const SWIM_ACCEL: f64 = 10. * U;
+const SINK: f64 = 0.7 * U;
+const SWIM_UP: f64 = 2.4 * U;
+const DIVE: f64 = 2.4 * U;
+/// Rate (per second) at which vertical speed approaches its target in liquid.
+const DRAG: f64 = 8.;
+/// Fastest downward speed carried into liquid from a fall.
+const PLUNGE: f64 = 5. * U;
+const CLIMB_SPEED: f64 = 2.8 * U;
+/// Seconds a climb may take before it is given up.
+const CLIMB_TIME: f64 = 1.5;
+
 /// How platforms are operated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Rules {
@@ -55,6 +78,12 @@ fn segments<'a>(l: &'a Level, c: &'a Cell) -> impl Iterator<Item = (V, V, Option
             (point(i), point(i + 1), if e.blocks { None } else { e.neighbor })
         })
 }
+/// Liquid surface height in `c`, if there is liquid above its floor.
+pub fn surface(l: &Level, c: &Cell) -> Option<f64> {
+    let m = l.media.get(c.medium? as usize)?;
+    (m.height > c.floor_h).then_some(m.height as f64)
+}
+
 fn nearest(p: V, a: V, b: V) -> V {
     let e = b - a;
     a + e * ((p - a).dot(e) / e.length_squared().max(1.)).clamp(0., 1.)
@@ -84,13 +113,25 @@ struct Site {
     touching: bool,
 }
 
+/// A climb out of liquid onto a ledge in progress.
+struct Climb {
+    /// Ledge floor height.
+    top: f64,
+    /// The push that started it; letting go or turning away drops back.
+    dir: V,
+    left: f64,
+}
+
 /// One tick of player input.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Input {
     /// Desired movement in map XY, length 0..=1.
     pub direction: V,
     /// Level input: a jump needs a fresh press (false then true), holding does not repeat.
+    /// While swimming, holding it swims up.
     pub jump: bool,
+    /// Held to dive while swimming; ignored otherwise.
+    pub down: bool,
     pub run: bool,
     /// The "use" key is down. Acts on the press, not while held.
     pub use_key: bool,
@@ -106,6 +147,8 @@ pub struct Walker {
     velocity: V,
     vz: f64,
     grounded: bool,
+    swimming: bool,
+    climb: Option<Climb>,
     eye_offset: f64,
     motors: Vec<Motor>,
     /// Motor index by cell.
@@ -187,6 +230,8 @@ impl Walker {
             velocity: V::ZERO,
             vz: 0.,
             grounded: false,
+            swimming: false,
+            climb: None,
             eye_offset: 0.,
             motors,
             motor_of,
@@ -221,6 +266,12 @@ impl Walker {
         self.velocity = V::ZERO;
         self.vz = 0.;
         self.eye_offset = 0.;
+        self.swimming = surface(l, c).is_some_and(|s| s - self.feet > SWIM_DEPTH);
+        self.climb = None;
+    }
+    /// Deep enough in liquid to float (as of the last tick).
+    pub fn swimming(&self) -> bool {
+        self.swimming
     }
     pub fn grounded(&self) -> bool {
         self.grounded
@@ -594,10 +645,48 @@ impl Walker {
         }
     }
 
+    /// The ledge a swimmer pushing toward `dir` is most squarely against, if it is one that
+    /// floating will not carry them over (above `high` and the feet by more than a step) and is
+    /// within climbing height of the water.
+    fn ledge(&self, l: &Level, dir: V, water: f64, high: f64) -> Option<f64> {
+        let dir = dir.normalize_or_zero();
+        let mut cells = vec![self.cell];
+        let mut best: Option<(f64, f64)> = None;
+        let mut i = 0;
+        while i < cells.len() {
+            let c = &l.cells[cells[i] as usize];
+            i += 1;
+            for (a, b, nb) in segments(l, c) {
+                let Some(id) = nb else { continue };
+                if self.xy.distance(nearest(self.xy, a, b)) >= R + 0.06 * U {
+                    continue;
+                }
+                let n = &l.cells[id as usize];
+                if self.pass(c, n) {
+                    if !cells.contains(&id) {
+                        cells.push(id);
+                    }
+                    continue;
+                }
+                let top = n.floor_h as f64;
+                let facing = dir.dot(-(b - a).perp().normalize_or_zero());
+                if facing > 0.5
+                    && top > self.feet.max(high) + STEP
+                    && top <= water + CLIMB
+                    && roof(c).min(roof(n)) - top >= HEIGHT
+                    && best.is_none_or(|(f, _)| facing > f)
+                {
+                    best = Some((facing, top));
+                }
+            }
+        }
+        best.map(|(_, top)| top)
+    }
+
     /// One tick without panels: direction is in map XY. Returns whether geometry or lights
     /// changed.
     pub fn tick(&mut self, l: &mut Level, direction: V, jump: bool, run: bool) -> bool {
-        self.tick_input(l, &Input { direction, jump, run, use_key: false, yaw: None })
+        self.tick_input(l, &Input { direction, jump, run, ..Default::default() })
     }
 
     /// One tick. Returns whether geometry or lights changed (the renderer must pick it up).
@@ -615,16 +704,31 @@ impl Walker {
         }
         self.use_held = input.use_key;
         dirty |= self.animate(l);
-        let c = &l.cells[self.cell as usize];
-        let wet = c
-            .medium
-            .is_some_and(|i| self.feet < (l.media[i as usize].height as f64));
-        let speed = if run { 4.4 } else { 2.8 } * U * if wet { 0.55 } else { 1. };
+        let water = surface(l, &l.cells[self.cell as usize]);
+        let depth = water.map_or(0., |s| s - self.feet);
+        let floor_here = l.cells[self.cell as usize].floor_h as f64;
+        // A climb ends on the ledge, on letting go, or if it takes too long.
+        if let Some(climb) = &mut self.climb {
+            climb.left -= DT;
+            if climb.left <= 0. || floor_here >= climb.top - 1. || direction.dot(climb.dir) <= 0.5 * climb.dir.length() {
+                self.climb = None;
+                self.vz = 0.;
+            }
+        }
+        let swimming = depth > SWIM_DEPTH;
+        if swimming && !self.swimming {
+            // Splash: a fall is mostly stopped by the surface.
+            self.vz = self.vz.max(-PLUNGE);
+        }
+        self.swimming = swimming;
+        let afloat = swimming || self.climb.is_some();
+        let factor = if afloat { SWIM } else if depth > 0. { WADE } else { 1. };
+        let speed = if run { 4.4 } else { 2.8 } * U * factor;
         let wish = direction.clamp_length_max(1.) * speed;
-        let accel = if self.grounded { 32. } else { 6. };
-        self.velocity += (wish - self.velocity).clamp_length_max(accel * U * DT);
-        let was_grounded = self.grounded && !jump;
-        if jump && self.grounded {
+        let accel = if afloat { SWIM_ACCEL } else if self.grounded { 32. * U } else { 6. * U };
+        self.velocity += (wish - self.velocity).clamp_length_max(accel * DT);
+        let was_grounded = self.grounded && !jump && !afloat;
+        if jump && self.grounded && !afloat {
             self.vz = JUMP;
         }
         let (p, mut floor, mut top) = self.slide(l, self.xy + self.velocity * DT);
@@ -637,7 +741,33 @@ impl Walker {
             self.eye_offset = (self.eye_offset + self.feet - floor).max(-0.42 * U);
             self.feet = floor;
         }
-        self.vz -= GRAVITY * DT;
+        if (swimming || self.climb.is_some()) && !input.down && let Some(water) = water {
+            // Only from the top of the liquid (or as high as the ceiling lets the swimmer get).
+            let high = (water - FLOAT_DEPTH).min(roof(&l.cells[self.cell as usize]) - HEIGHT);
+            if self.feet >= high - 0.25 * U
+                && let Some(top) = self.ledge(l, direction, water, high)
+            {
+                match &mut self.climb {
+                    // A narrow rim with a higher step behind it: carry on up.
+                    Some(climb) => climb.top = climb.top.max(top),
+                    None => self.climb = Some(Climb { top, dir: direction, left: CLIMB_TIME }),
+                }
+            }
+        }
+        if let Some(climb) = &self.climb {
+            self.vz = ((climb.top + 0.05 * U - self.feet) * 10.).clamp(0., CLIMB_SPEED);
+        } else if let (true, Some(water)) = (swimming, water) {
+            let target = if input.down {
+                -DIVE
+            } else if input.jump {
+                ((water - FLOAT_DEPTH - self.feet) * 6.).clamp(-SINK, SWIM_UP)
+            } else {
+                -SINK
+            };
+            self.vz += (target - self.vz) * (1. - (-DRAG * DT).exp());
+        } else {
+            self.vz -= GRAVITY * DT;
+        }
         self.feet += self.vz * DT;
         if self.feet + HEIGHT > top {
             self.feet = top - HEIGHT;
@@ -659,7 +789,7 @@ impl Walker {
             // Never into a plain cell too low to stand in.
             Some(dest)
                 if self.tele_armed
-                    && self.grounded
+                    && (self.grounded || self.swimming)
                     && l.cells.get(dest as usize).is_some_and(|d| d.platform.is_some() || roof(d) - d.floor_h as f64 >= HEIGHT) =>
             {
                 self.tele_time += DT;
@@ -699,6 +829,89 @@ mod tests {
     use super::*;
     fn hangar() -> Level {
         Level::from_json(include_str!("../../../levels/hangar.json")).unwrap()
+    }
+
+    /// Three square rooms in a row along +X, each 4 WU wide: a dry bank at height 0, a pool
+    /// with the given floor and water surface, and a far bank at `bank`.
+    fn pool(floor: i32, water: i32, bank: i32) -> Level {
+        let s = sl_map::Surface { material: 0, offset: [0; 2], light: None, mode: SurfaceMode::Normal };
+        let mut l = Level { version: sl_map::FORMAT_VERSION, name: "pool".into(), ..Default::default() };
+        l.materials.push(Default::default());
+        l.media.push(sl_map::Medium { kind: "water".into(), height: water, color: [0.; 3], material: None });
+        l.vertices = (0..4).flat_map(|i| [[i * 4096, 0], [i * 4096, 4096]]).collect();
+        for (i, floor_h) in [0, floor, bank].into_iter().enumerate() {
+            let v = 2 * i as u32;
+            let edge = |nb: Option<u32>| sl_map::Edge { neighbor: nb, ..Default::default() };
+            let east = (i < 2).then_some(i as u32 + 1);
+            let west = (i > 0).then(|| i as u32 - 1);
+            l.cells.push(Cell {
+                verts: vec![v, v + 2, v + 3, v + 1],
+                edges: vec![edge(None), edge(east), edge(None), edge(west)],
+                floor_h,
+                ceil_h: 6144,
+                floor: s.clone(),
+                ceiling: s.clone(),
+                medium: (i == 1).then_some(0),
+                platform: None,
+                teleport: None,
+                trigger: None,
+                tags: vec![],
+            });
+        }
+        l
+    }
+
+    fn run(w: &mut Walker, l: &mut Level, seconds: f64, input: Input) {
+        for _ in 0..(seconds / DT) as usize {
+            w.tick_input(l, &input);
+        }
+    }
+
+    #[test]
+    fn deep_pool_floats_sinks_slowly_and_jump_reaches_the_surface() {
+        let mut l = pool(-4096, -200, 0);
+        // Dropped from well above the middle of the pool.
+        let mut w = Walker::new(&l, 1, [6144., 2048., 1500. + EYE]);
+        run(&mut w, &mut l, 1.0, Input::default());
+        assert!(w.swimming() && !w.grounded());
+        assert!(w.feet > -2500., "the surface stopped the fall: {}", w.feet);
+        let before = w.feet;
+        run(&mut w, &mut l, 0.5, Input::default());
+        assert!(w.feet < before && before - w.feet < 0.6 * U, "slow sinking");
+        run(&mut w, &mut l, 3.0, Input { jump: true, ..Default::default() });
+        assert!(w.eye()[2] > -200., "eye above the surface: {}", w.eye()[2]);
+        assert!(w.feet < -200., "but still in the water");
+        run(&mut w, &mut l, 2.0, Input { down: true, ..Default::default() });
+        assert!(w.grounded() && w.feet == -4096., "diving reaches the floor");
+    }
+
+    #[test]
+    fn swimmer_climbs_out_onto_a_bank_above_the_water() {
+        for (bank, out) in [(0, true), (700, true), (2000, false)] {
+            let mut l = pool(-4096, -200, bank);
+            let mut w = Walker::new(&l, 1, [6144., 2048., EYE - 2000.]);
+            run(&mut w, &mut l, 5.0, Input { direction: V::X, jump: true, ..Default::default() });
+            assert_eq!(w.cell == 2, out, "bank {bank}: cell {} feet {}", w.cell, w.feet);
+            if out {
+                assert!(w.grounded() && !w.swimming() && w.feet == bank as f64);
+            }
+        }
+    }
+
+    #[test]
+    fn shallow_water_is_waded() {
+        let mut l = pool(-300, -100, 0);
+        let mut w = Walker::new(&l, 0, [2048., 2048., EYE]);
+        let mut in_pool = 0;
+        for _ in 0..600 {
+            w.tick(&mut l, V::X, false, false);
+            assert!(!w.swimming());
+            if (4608. ..7680.).contains(&w.xy.x) {
+                assert!(w.grounded() && w.feet == -300.);
+                in_pool += 1;
+            }
+        }
+        assert!(in_pool > 0 && w.cell == 2 && w.grounded(), "walked in, through and up the step");
     }
 
     #[test]

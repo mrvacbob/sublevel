@@ -1,12 +1,13 @@
 //! Headless auto-walker: `cargo run --release -p sl-sim --example walk -- LEVEL.json [...]`.
 //!
 //! From the player spawn, routes over the cell graph (Dijkstra on centroid distance, portals
-//! wide and tall enough, climbs up to a jump) toward a few far cells and steers at successive
+//! wide and tall enough, climbs up to a jump or out of deep liquid; swimming up or diving on
+//! the way) toward a few far cells and steers at successive
 //! portals, jumping when it stops making progress. Prints how far each run got and why it
 //! stopped. Asserts the walker never leaves its cell, sinks through a floor, or goes NaN.
 use glam::DVec2 as V;
 use sl_map::{CellId, Level, SwitchKind, TriggerEffect, UNITS};
-use sl_sim::{EYE, HEIGHT, Input, R, REACH, Rules, USE_REACH, Walker};
+use sl_sim::{CLIMB, EYE, HEIGHT, Input, R, REACH, Rules, SWIM_DEPTH, USE_REACH, Walker, surface};
 use std::collections::BinaryHeap;
 
 const U: f64 = UNITS as f64;
@@ -42,7 +43,21 @@ fn walkable(l: &Level, a: CellId, b: CellId, p: V, q: V) -> bool {
         return true; // assume it can be operated
     }
     let (lo, hi) = c.opening(n);
-    (hi - lo) as f64 >= HEIGHT && (n.floor_h - c.floor_h) as f64 <= REACH
+    // A deep pool can be swum up and climbed out of.
+    let swim = surface(l, c).filter(|s| s - c.floor_h as f64 > SWIM_DEPTH);
+    (hi - lo) as f64 >= HEIGHT
+        && ((n.floor_h - c.floor_h) as f64 <= REACH || swim.is_some_and(|s| n.floor_h as f64 <= s + CLIMB))
+}
+/// Swimming controls toward cell `next`: dive under a low ceiling, otherwise swim up.
+fn swim(l: &Level, w: &Walker, next: Option<CellId>, input: &mut Input) {
+    if !w.swimming() {
+        return;
+    }
+    let low = next.is_some_and(|b| {
+        let n = &l.cells[b as usize];
+        n.ceiling.mode != sl_map::SurfaceMode::Sky && (n.ceil_h as f64) < w.feet + HEIGHT
+    });
+    (input.jump, input.down) = (!low, low);
 }
 /// Remaining route length from every cell to `goal` (reverse Dijkstra), or with `forward` the
 /// route length from `goal` to every cell.
@@ -278,7 +293,8 @@ fn walk(level: &Level, goal: CellId, strict: bool) -> Run {
                     if press || op.pressing > 0 {
                         op.pressing += 1;
                     }
-                    let input = Input { direction: to, use_key: press, yaw: Some(to.y.atan2(to.x)), ..Default::default() };
+                    let mut input = Input { direction: to, use_key: press, yaw: Some(to.y.atan2(to.x)), ..Default::default() };
+                    swim(&l, &w, None, &mut input);
                     w.tick_input(&mut l, &input);
                     op.pressing > 60 || op.spent > 600
                 }
@@ -406,7 +422,9 @@ fn walk(level: &Level, goal: CellId, strict: bool) -> Run {
         }
         let jump = since > 120 && since % 60 == 0;
         jumps += (jump && w.grounded()) as usize;
-        w.tick_input(&mut l, &Input { direction: dir, jump, ..Default::default() });
+        let mut input = Input { direction: dir, jump, ..Default::default() };
+        swim(&l, &w, aim.map(|(_, b)| b), &mut input);
+        w.tick_input(&mut l, &input);
         if !visited.contains(&w.cell) {
             visited.push(w.cell);
         }
