@@ -95,10 +95,12 @@ impl Level<'_> {
         let cell = &self.cells[c];
         let n = cell.edges.len();
         // An upper piece between two open skies is sky.
-        if let (Part::Upper, Some(nb)) = (p, cell.edges[k].neighbor) {
-            if self.sky_ceiling(c) && self.sky_ceiling(nb as usize) && self.usable(&cell.ceiling) {
-                return Some(cell.ceiling.clone());
-            }
+        if let (Part::Upper, Some(nb)) = (p, cell.edges[k].neighbor)
+            && self.sky_ceiling(c)
+            && self.sky_ceiling(nb as usize)
+            && self.usable(&cell.ceiling)
+        {
+            return Some(cell.ceiling.clone());
         }
         // This cell's other edges, nearest first.
         let around: Vec<usize> = (1..=n / 2).flat_map(|d| [(k + d) % n, (k + n - d) % n]).collect();
