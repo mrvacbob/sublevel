@@ -1,4 +1,6 @@
 //! Fixed-step walking. Positions and velocities use map units and seconds.
+pub mod explore;
+
 use glam::DVec2 as V;
 use sl_map::{Cell, CellId, Level, LightAnim, Switch, SwitchKind, SurfaceMode, TriggerEffect, UNITS};
 
