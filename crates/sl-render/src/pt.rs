@@ -526,12 +526,12 @@ fn invent_lamps(level: &Level, flood: &Flood, cells: &Cells, outdoor: &[bool], g
     let mut lamps = Vec::new();
     let mut tried = vec![false; n];
     let strips: Vec<_> = (0..n).map(|c| if outdoor[c] { None } else { lamp_strip(level, c) }).collect();
-    let place = |c: usize, got: &mut [f32], lamps: &mut Vec<AreaEmitter>| {
+    let place = |c: usize, least: f32, got: &mut [f32], lamps: &mut Vec<AreaEmitter>| {
         let Some((quad, normal, light)) = strips[c] else { return };
         let h = (level.cells[c].ceil_h - level.cells[c].floor_h) as f32 / U;
         let d = h.clamp(1.4, 3.0);
         let area = (quad[1] - quad[0]).length() * (quad[3] - quad[0]).length();
-        let k = cells.authored[c].max(LAMP_LEAST) * LAMP_GAIN * std::f32::consts::PI * d * d / area.max(1e-3);
+        let k = cells.authored[c].max(least) * LAMP_GAIN * std::f32::consts::PI * d * d / area.max(1e-3);
         let light = light.filter(|&l| (l as usize) < level.lights.len());
         let tint = light.map_or([1.0; 3], |l| lights::norm_max(level.lights[l as usize].color.map(|x| if x.is_finite() { x.max(0.0) } else { 1.0 })));
         let mut col: [f32; 3] = std::array::from_fn(|i| LAMP_COLOR[i] * tint[i].max(0.05));
@@ -549,7 +549,7 @@ fn invent_lamps(level: &Level, flood: &Flood, cells: &Cells, outdoor: &[bool], g
         let score = |c: usize| need(c, got) * cells.area[c].min(12.0).sqrt() * length(c);
         let Some(c) = (0..n).filter(|&c| !tried[c] && strips[c].is_some() && need(c, got) > 0.0).max_by(|&a, &b| score(a).total_cmp(&score(b))) else { break };
         tried[c] = true;
-        place(c, got, &mut lamps);
+        place(c, LAMP_LEAST, got, &mut lamps);
     }
     // Waymarks: long unlit stretches get a lamp every so often, in their brightest cell, so that
     // there is always a lit place in sight or around the corner, and darkness in between.
@@ -584,10 +584,11 @@ fn invent_lamps(level: &Level, flood: &Flood, cells: &Cells, outdoor: &[bool], g
             break;
         };
         tried[c] = true;
-        place(c, got, &mut lamps);
+        place(c, LAMP_LEAST, got, &mut lamps);
     }
     // Rooms the author lit, if dimly for this level, that still get nothing: a lamp there, or in
-    // the nearest cell with a place for one (lifts, thin slivers and low cells have none).
+    // the nearest cell with a place for one (lifts, thin slivers and low cells have none). As dim
+    // as the room was meant to be.
     let mut left: Vec<usize> = (0..n).filter(|&c| !outdoor[c] && cells.authored[c] >= LAMP_MIN && stands(level, c)).collect();
     left.sort_by(|&a, &b| (cells.authored[b] * cells.area[b]).total_cmp(&(cells.authored[a] * cells.area[a])));
     for c in left {
@@ -610,7 +611,7 @@ fn invent_lamps(level: &Level, flood: &Flood, cells: &Cells, outdoor: &[bool], g
         // Up to three tries: a neighbour's lamp may not see around the corner.
         for host in near.into_iter().filter(|&h| !tried[h] && strips[h].is_some()).take(3).collect::<Vec<_>>() {
             tried[host] = true;
-            place(host, got, &mut lamps);
+            place(host, LAMP_MIN, got, &mut lamps);
             if got[c] >= UNLIT || lamps.len() >= MAX_LAMPS {
                 break;
             }
