@@ -10,8 +10,6 @@
 //! `SL_MAP_WALK=n` explores n cells out from the camera's cell first (a walk over the cell
 //! graph, not the physics walker) and shows only that.
 
-use std::sync::Mutex;
-
 use sl_map::{CellId, Level};
 use sl_render::DrawCell;
 use sl_render::automap::{Automap, MapView as Frame};
@@ -27,22 +25,23 @@ enum Mode {
     Full,
 }
 
+/// What the `--map*` flags ask for.
 #[derive(Debug, Clone, Copy)]
-struct Options {
+pub struct Options {
     mode: Mode,
     reveal: Option<bool>,
     heading_up: Option<bool>,
     zoom: f32,
 }
 
-const DEFAULTS: Options = Options { mode: Mode::Off, reveal: None, heading_up: None, zoom: 1.0 };
+impl Default for Options {
+    fn default() -> Self {
+        Options { mode: Mode::Off, reveal: None, heading_up: None, zoom: 1.0 }
+    }
+}
 
-/// Set while parsing the command line, read when a [`MapState`] is made.
-static OPTIONS: Mutex<Options> = Mutex::new(DEFAULTS);
-
-/// Parse one `--map*` flag. `false`: not understood.
-pub fn flag(name: &str, value: Option<String>) -> bool {
-    let Ok(mut o) = OPTIONS.lock() else { return false };
+/// Parse one `--map*` flag into `o`. `false`: not understood.
+pub fn flag(o: &mut Options, name: &str, value: Option<String>) -> bool {
     let value = value.as_deref().unwrap_or("");
     match (name, value) {
         ("--map", "off") => o.mode = Mode::Off,
@@ -60,7 +59,7 @@ pub fn flag(name: &str, value: Option<String>) -> bool {
 }
 
 pub struct MapState {
-    pub explored: Exploration,
+    explored: Exploration,
     drawer: Option<Automap>,
     mode: Mode,
     /// Per presentation: overlay, full.
@@ -71,8 +70,7 @@ pub struct MapState {
 }
 
 impl MapState {
-    pub fn new(level: &Level) -> MapState {
-        let o = OPTIONS.lock().map_or(DEFAULTS, |o| *o);
+    pub fn new(o: Options, level: &Level) -> MapState {
         MapState {
             explored: Exploration::new(level.cells.len()),
             drawer: None,
@@ -85,8 +83,8 @@ impl MapState {
     }
 
     /// For a single rendered view: what is visible from it is seen, plus `SL_MAP_WALK`.
-    pub fn headless(level: &Level, pose: &Pose, size: (u32, u32)) -> MapState {
-        let mut m = MapState::new(level);
+    pub fn headless(o: Options, level: &Level, pose: &Pose, size: (u32, u32)) -> MapState {
+        let mut m = MapState::new(o, level);
         if m.mode == Mode::Off {
             return m;
         }

@@ -177,10 +177,11 @@ impl TexSet {
     /// Candidate paths for a material path, in order.
     pub fn candidates(self, path: &str) -> Vec<String> {
         let mut out = Vec::new();
-        if let (Some(dir), Some((d, file))) = (self.dir(), path.rsplit_once('/')) {
-            if d.starts_with("textures") && !d.contains('/') {
-                out.push(format!("{dir}/{file}"));
-            }
+        if let (Some(dir), Some((d, file))) = (self.dir(), path.rsplit_once('/'))
+            && d.starts_with("textures")
+            && !d.contains('/')
+        {
+            out.push(format!("{dir}/{file}"));
         }
         out.push(path.to_string());
         out
@@ -263,6 +264,7 @@ struct Args {
     capture_set: Option<String>,
     accumulate: u32,
     path: Option<screenshot::PathMove>,
+    map: map::Options,
 }
 
 fn usage() -> ! {
@@ -299,9 +301,22 @@ fn parse_args() -> Args {
         capture_set: None,
         accumulate: 64,
         path: None,
+        map: map::Options::default(),
     };
+    fn value(s: Option<String>) -> String {
+        s.unwrap_or_else(|| usage())
+    }
     fn num<T: std::str::FromStr>(s: Option<String>) -> T {
-        s.and_then(|s| s.parse().ok()).unwrap_or_else(|| usage())
+        value(s).parse().unwrap_or_else(|_| usage())
+    }
+    /// A comma-separated list of exactly `N` numbers.
+    fn nums<const N: usize>(s: Option<String>) -> [f64; N] {
+        let v: Vec<f64> = value(s).split(',').map(|x| x.trim().parse().unwrap_or_else(|_| usage())).collect();
+        v.try_into().unwrap_or_else(|_| usage())
+    }
+    /// One of a setting's names, as understood by its `parse`.
+    fn named<T>(s: Option<String>, parse: fn(&str) -> Option<T>) -> T {
+        parse(&value(s)).unwrap_or_else(|| usage())
     }
     fn onoff(s: Option<String>) -> bool {
         match s.as_deref() {
@@ -312,15 +327,8 @@ fn parse_args() -> Args {
     }
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--screenshot" => a.screenshot = Some(it.next().unwrap_or_else(|| usage())),
-            "--pos" => {
-                let s = it.next().unwrap_or_else(|| usage());
-                let v: Vec<f64> = s.split(',').map(|x| x.trim().parse().unwrap_or_else(|_| usage())).collect();
-                if v.len() != 3 {
-                    usage();
-                }
-                a.pos = Some([v[0], v[1], v[2]]);
-            }
+            "--screenshot" => a.screenshot = Some(value(it.next())),
+            "--pos" => a.pos = Some(nums(it.next())),
             "--yaw" => a.yaw = Some(num(it.next())),
             "--pitch" => a.pitch = Some(num(it.next())),
             "--cell" => a.cell = Some(num(it.next())),
@@ -329,14 +337,13 @@ fn parse_args() -> Args {
             "--portal" => a.vis = VisMode::Portal,
             "--bench" => a.bench = num(it.next()),
             "--bands" => {
-                a.look.bands = match it.next().as_deref() {
-                    Some("off") => 0,
-                    Some(n) => n.parse().ok().filter(|n| (3..=8).contains(n)).unwrap_or_else(|| usage()),
-                    None => usage(),
+                a.look.bands = match value(it.next()).as_str() {
+                    "off" => 0,
+                    n => n.parse().ok().filter(|n| (3..=8).contains(n)).unwrap_or_else(|| usage()),
                 };
                 a.look.bands_traced = a.look.bands;
             }
-            "--bloom" => a.look.bloom = it.next().as_deref().and_then(BloomMode::parse).unwrap_or_else(|| usage()),
+            "--bloom" => a.look.bloom = named(it.next(), BloomMode::parse),
             "--desat" => {
                 a.look.recede = onoff(it.next());
                 a.look.recede_traced = a.look.recede;
@@ -347,12 +354,10 @@ fn parse_args() -> Args {
             "--glow" => a.look.glow = onoff(it.next()),
             "--materials" => a.look.materials = onoff(it.next()),
             "--transparent" => a.look.transparent = onoff(it.next()),
-            "--lights" => a.look.lights = it.next().as_deref().and_then(LightMode::parse).unwrap_or_else(|| usage()),
-            "--quality" => a.look.pt_quality = it.next().as_deref().and_then(sl_render::PtQuality::parse).unwrap_or_else(|| usage()),
+            "--lights" => a.look.lights = named(it.next(), LightMode::parse),
+            "--quality" => a.look.pt_quality = named(it.next(), sl_render::PtQuality::parse),
             "--path" => {
-                let s = it.next().unwrap_or_else(|| usage());
-                let v: Vec<f64> = s.split(',').map(|x| x.trim().parse().unwrap_or_else(|_| usage())).collect();
-                let &[forward, right, yaw, frames] = &v[..] else { usage() };
+                let [forward, right, yaw, frames] = nums(it.next());
                 a.path = Some(screenshot::PathMove { forward, right, yaw: yaw as f32, frames: frames.clamp(0.0, 10_000.0) as u32 });
             }
             "--shadows" => a.look.shadows = onoff(it.next()),
@@ -362,23 +367,22 @@ fn parse_args() -> Args {
             "--sky-light" => a.look.sky_light = onoff(it.next()),
             "--ao" => a.look.ao = onoff(it.next()),
             "--props" => a.look.props = onoff(it.next()),
-            "--texset" => a.texset = it.next().as_deref().and_then(TexSet::parse).unwrap_or_else(|| usage()),
+            "--texset" => a.texset = named(it.next(), TexSet::parse),
             s if s.starts_with("--map") => {
-                if !map::flag(s, it.next()) {
+                if !map::flag(&mut a.map, s, it.next()) {
                     usage()
                 }
             }
-            "--capture-set" => a.capture_set = Some(it.next().unwrap_or_else(|| usage())),
+            "--capture-set" => a.capture_set = Some(value(it.next())),
             "--accumulate" => a.accumulate = num(it.next()),
             "--time" => a.look.time = num(it.next()),
             "--sdr" => a.sdr = true,
             "--frames" => a.frames = num(it.next()),
             "--size" => {
-                let s = it.next().unwrap_or_else(|| usage());
+                let s = value(it.next());
                 let (w, h) = s.split_once('x').unwrap_or_else(|| usage());
                 a.size = (num(Some(w.into())), num(Some(h.into())));
             }
-            "-h" | "--help" => usage(),
             s if s.starts_with('-') => usage(),
             s if a.level_path.is_empty() => a.level_path = s.to_string(),
             _ => usage(),
@@ -390,47 +394,46 @@ fn parse_args() -> Args {
     a
 }
 
+/// Eye height above the middle of a cell's floor.
+fn above_centre(level: &Level, cell: CellId) -> [f64; 3] {
+    let [x, y] = nav::cell_centroid(level, cell);
+    [x, y, level.cells[cell as usize].floor_h as f64 + EYE]
+}
+
 /// Starting pose: explicit `--pos/--cell`, else first spawn, else the centroid of cell 0.
-/// Expects a level that passed `validate` without errors.
+/// Expects a level that passed `validate` without errors. Exits on a `--cell` out of range.
 fn start_pose(level: &Level, a: &Args) -> Pose {
+    if let Some(c) = a.cell
+        && c as usize >= level.cells.len()
+    {
+        eprintln!("cell {c} out of range");
+        std::process::exit(1);
+    }
     let mut pose = if let Some(sp) = level.spawns.first() {
         let cell = &level.cells[sp.cell as usize];
         let h = cell.floor_h as f64 + sp.pos[2] as f64 + EYE;
         Pose { cell: sp.cell, pos: [sp.pos[0] as f64, sp.pos[1] as f64, h], yaw: sp.yaw, pitch: 0.0 }
     } else {
-        let [x, y] = nav::cell_centroid(level, 0);
-        Pose { cell: 0, pos: [x, y, level.cells[0].floor_h as f64 + EYE], yaw: 0.0, pitch: 0.0 }
+        Pose { cell: 0, pos: above_centre(level, 0), yaw: 0.0, pitch: 0.0 }
     };
     if let Some(p) = a.pos {
         pose.pos = p;
-        pose.cell = match a.cell {
-            Some(c) => c,
-            None => {
-                // Ambiguous with overlapping cells; pick the first that contains the point.
-                let found = (0..level.cells.len() as CellId).find(|&c| nav::cell_contains(level, c, [p[0], p[1]]));
-                eprintln!("warning: --pos without --cell; guessing cell {found:?}");
-                found.unwrap_or(pose.cell)
-            }
-        };
-    } else if let Some(c) = a.cell {
-        if c as usize >= level.cells.len() {
-            eprintln!("cell {c} out of range");
-            std::process::exit(1);
+        pose.cell = a.cell.unwrap_or_else(|| {
+            // Ambiguous with overlapping cells; pick the first that contains the point.
+            let found = (0..level.cells.len() as CellId).find(|&c| nav::cell_contains(level, c, [p[0], p[1]]));
+            eprintln!("warning: --pos without --cell; guessing cell {found:?}");
+            found.unwrap_or(pose.cell)
+        });
+    } else {
+        if let Some(c) = a.cell {
+            pose.cell = c;
+            pose.pos = above_centre(level, c);
         }
-        pose.cell = c;
-        let [x, y] = nav::cell_centroid(level, c);
-        pose.pos = [x, y, level.cells[c as usize].floor_h as f64 + EYE];
-    }
-    if a.pos.is_none() {
         let [x, y] = nav::nudge_inside(level, pose.cell, [pose.pos[0], pose.pos[1]]);
         pose.pos = [x, y, nav::clamp_height(level, pose.cell, pose.pos[2])];
     }
-    if let Some(y) = a.yaw {
-        pose.yaw = y;
-    }
-    if let Some(p) = a.pitch {
-        pose.pitch = p;
-    }
+    pose.yaw = a.yaw.unwrap_or(pose.yaw);
+    pose.pitch = a.pitch.unwrap_or(pose.pitch);
     pose
 }
 
@@ -457,32 +460,23 @@ fn main() {
         std::process::exit(1);
     }
     let pose = start_pose(&level, &args);
-    if (pose.cell as usize) >= level.cells.len() {
-        eprintln!("cell {} out of range", pose.cell);
-        std::process::exit(1);
-    }
 
     let textures = load_textures(&level, &args.level_path, args.texset);
     let result = if let Some(dir) = &args.capture_set {
         capture::run_headless(&level, &args.level_path, &textures, args.look, pose, args.vis, args.size, std::path::Path::new(dir), args.accumulate)
+    } else if let Some(out) = &args.screenshot {
+        let opts = screenshot::Options { bench: args.bench, accumulate: args.accumulate, path: args.path, map: args.map };
+        screenshot::run(&level, &textures, args.look, pose, args.vis, args.size, out, opts)
     } else {
-        match &args.screenshot {
-            Some(out) => screenshot::run(&level, &textures, args.look, pose, args.vis, args.size, out, args.bench, args.accumulate, args.path),
-            None => window::run(
-                level,
-                textures,
-                window::Options {
-                    look: args.look,
-                    sdr: args.sdr,
-                    frames: args.frames,
-                    texset: args.texset,
-                    level_path: args.level_path.clone(),
-                },
-                pose,
-                args.vis,
-                args.size,
-            ),
-        }
+        let opts = window::Options {
+            look: args.look,
+            sdr: args.sdr,
+            frames: args.frames,
+            texset: args.texset,
+            level_path: args.level_path,
+            map: args.map,
+        };
+        window::run(level, textures, opts, pose, args.vis, args.size)
     };
     if let Err(e) = result {
         eprintln!("error: {e}");
