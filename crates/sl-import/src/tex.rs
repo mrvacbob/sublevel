@@ -6,6 +6,7 @@
 //! showed. The matching `Surface.offset` conversions live in `convert.rs`.
 
 use crate::glow;
+use crate::pixels::{around, gray_rgba, to_linear};
 use crate::shapes::ShapesFile;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -134,7 +135,7 @@ impl TextureSource {
             return p;
         }
         let key = TexKey { desc, orient: Orient::Sky, cutout: false };
-        let p = self.shapes.collection(key.collection()).ok().is_some_and(|c| {
+        let p = self.shapes.collection(key.collection()).is_ok_and(|c| {
             let bm = c.shape_bitmap(key.shape()).and_then(|b| c.bitmap(b).ok());
             // Stored rotated: rows are the panorama's columns.
             bm.is_some_and(|b| b.height >= 256 && b.height * 2 >= b.width * 3)
@@ -153,12 +154,12 @@ impl TextureSource {
     }
 
     fn render(&self, key: TexKey) -> Result<Rendered, String> {
-        let coll = self.shapes.collection(key.collection()).map_err(|e| format!("{}: {e}", key.name()))?;
-        let err = |m: &str| format!("{}: {m}", key.name());
-        let bi = coll.shape_bitmap(key.shape()).ok_or_else(|| err("no such shape or bitmap"))?;
-        let bm = coll.bitmap(bi).map_err(|e| format!("{}: {e}", key.name()))?;
+        let err = |m: &dyn fmt::Display| format!("{}: {m}", key.name());
+        let coll = self.shapes.collection(key.collection()).map_err(|e| err(&e))?;
+        let bi = coll.shape_bitmap(key.shape()).ok_or_else(|| err(&"no such shape or bitmap"))?;
+        let bm = coll.bitmap(bi).map_err(|e| err(&e))?;
         if coll.clut_count == 0 || coll.color_count == 0 {
-            return Err(err("collection has no colour table"));
+            return Err(err(&"collection has no colour table"));
         }
         let clut = if key.clut() < coll.clut_count { key.clut() } else { 0 };
         let table = &coll.colors[clut * coll.color_count..(clut + 1) * coll.color_count];
@@ -176,19 +177,17 @@ impl TextureSource {
                 let (sx, sy) = match key.orient {
                     Orient::Wall => (iw - 1 - x, y),
                     Orient::WallPlain => (x, y),
-                    Orient::Floor => (iw - 1 - y, x),
-                    Orient::Sky => (iw - 1 - y, x),
+                    Orient::Floor | Orient::Sky => (iw - 1 - y, x),
                 };
+                let i = y * w + x;
                 let idx = bm.at(sx, sy);
-                let px = &mut rgba[(y * w + x) * 4..][..4];
-                holes[y * w + x] = idx == 0 && blue_key;
+                holes[i] = idx == 0 && blue_key;
                 if idx == 0 && cut {
                     continue;
                 }
                 let c = table.get(idx as usize).copied().unwrap_or([0, 0, 0]);
-                px[..3].copy_from_slice(&c);
-                px[3] = 255;
-                keys[y * w + x] = is_key(idx as usize, c);
+                rgba[i * 4..][..4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+                keys[i] = is_key(idx as usize, c);
             }
         }
         for i in despill(w, h, &mut rgba, &holes) {
@@ -196,26 +195,17 @@ impl TextureSource {
         }
         clean_keys(w, h, &mut rgba, &keys);
         let see_through = (0..w * h).filter(|&i| holes[i] || rgba[i * 4 + 3] < 128).count() * 50 > w * h;
-        let (mut sum, mut n) = ([0f64; 3], 0f64);
-        for p in rgba.chunks_exact(4).filter(|p| p[3] == 255) {
-            for k in 0..3 {
-                sum[k] += srgb_to_linear(p[k]) as f64;
-            }
-            n += 1.0;
-        }
-        let average = if n > 0.0 { [(sum[0] / n) as f32, (sum[1] / n) as f32, (sum[2] / n) as f32] } else { [0.2; 3] };
         let name = key.name();
         // Skies are backdrops, never emitters.
         let glow = (key.orient != Orient::Sky).then(|| glow::detect(w, h, &rgba)).flatten().map(|g| {
-            let mask = g.mask;
-            let px: Vec<u8> = mask.iter().flat_map(|&m| [m, m, m, 255]).collect();
-            Glow { path: format!("textures/{name}_glow.png"), png: encode_png(w, h, &px), mask, screen: g.screen, molten: g.molten }
+            let png = encode_png(w, h, &gray_rgba(&g.mask));
+            Glow { path: format!("textures/{name}_glow.png"), png, mask: g.mask, screen: g.screen, molten: g.molten }
         });
         Ok(Rendered {
             path: format!("textures/{name}.png"),
             png: encode_png(w, h, &rgba),
             name,
-            average,
+            average: average(&rgba),
             width: w,
             height: h,
             see_through,
@@ -225,6 +215,18 @@ impl TextureSource {
             bitmap: bi,
         })
     }
+}
+
+/// Mean colour of the opaque pixels, linear RGB; dark grey if there are none.
+fn average(rgba: &[u8]) -> [f32; 3] {
+    let (mut sum, mut n) = ([0f64; 3], 0f64);
+    for p in rgba.chunks_exact(4).filter(|p| p[3] == 255) {
+        for k in 0..3 {
+            sum[k] += srgb_to_linear(p[k]) as f64;
+        }
+        n += 1.0;
+    }
+    if n > 0.0 { sum.map(|v| (v / n) as f32) } else { [0.2; 3] }
 }
 
 /// Palette entries 0 and 1 of every collection are colour keys (pure blue, or cyan in one file,
@@ -244,12 +246,7 @@ fn is_key(index: usize, c: [u8; 3]) -> bool {
 /// the caller to treat as holes.
 fn despill(w: usize, h: usize, rgba: &mut [u8], hole: &[bool]) -> Vec<usize> {
     let n = w * h;
-    let around = |i: usize, r: isize| {
-        let (x, y) = ((i % w) as isize, (i / w) as isize);
-        (-r..=r).flat_map(move |dy| {
-            (-r..=r).map(move |dx| ((y + dy).rem_euclid(h as isize) as usize) * w + (x + dx).rem_euclid(w as isize) as usize)
-        })
-    };
+    let around = |i: usize, r: isize| around(w, h, i, r);
     let art = |i: usize| !hole[i] && rgba[i * 4 + 3] >= 128;
     let blue = |i: usize| {
         let [r, g, b] = [rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]].map(|v| v as u32);
@@ -275,29 +272,8 @@ fn despill(w: usize, h: usize, rgba: &mut [u8], hole: &[bool]) -> Vec<usize> {
         open[i] = true;
         spill[i] = false;
     }
-    // Grow the surrounding art over the rest, ring by ring.
-    loop {
-        let mut done = Vec::new();
-        for i in (0..n).filter(|&i| spill[i]) {
-            let (mut acc, mut k) = ([0u32; 3], 0u32);
-            for j in around(i, 1).filter(|&j| !spill[j] && !open[j] && rgba[j * 4 + 3] >= 128) {
-                for c in 0..3 {
-                    acc[c] += rgba[j * 4 + c] as u32;
-                }
-                k += 1;
-            }
-            if k > 0 {
-                done.push((i, acc.map(|v| (v / k) as u8)));
-            }
-        }
-        if done.is_empty() {
-            break;
-        }
-        for (i, c) in done {
-            rgba[i * 4..i * 4 + 3].copy_from_slice(&c);
-            spill[i] = false;
-        }
-    }
+    // The rest takes the surrounding art's colour.
+    grow_over(w, h, rgba, &mut spill, |j| !open[j]);
     // Specks with no art next to them are key too.
     (0..n).filter(|&i| spill[i]).chain(gone).collect()
 }
@@ -308,11 +284,7 @@ fn despill(w: usize, h: usize, rgba: &mut [u8], hole: &[bool]) -> Vec<usize> {
 /// purple is art (a lamp), and stays.
 fn clean_keys(w: usize, h: usize, rgba: &mut [u8], key: &[bool]) {
     let n = w * h;
-    let wrap = |x: isize, y: isize| (y.rem_euclid(h as isize) as usize) * w + x.rem_euclid(w as isize) as usize;
-    let around = |i: usize, r: isize| {
-        let (x, y) = ((i % w) as isize, (i / w) as isize);
-        (-r..=r).flat_map(move |dy| (-r..=r).map(move |dx| wrap(x + dx, y + dy)))
-    };
+    let around = |i: usize, r: isize| around(w, h, i, r);
     let mut seen = vec![false; n];
     let mut fill = vec![false; n];
     for start in 0..n {
@@ -353,19 +325,24 @@ fn clean_keys(w: usize, h: usize, rgba: &mut [u8], key: &[bool]) {
             }
         }
     }
-    // Grow the surroundings inward over the strays.
-    while fill.iter().any(|&f| f) {
+    grow_over(w, h, rgba, &mut fill, |_| true);
+}
+
+/// Grow the opaque colours around the texels marked in `todo` over them, ring by ring. Only
+/// texels passing `source` lend their colour. Texels that no colour reaches stay marked.
+fn grow_over(w: usize, h: usize, rgba: &mut [u8], todo: &mut [bool], source: impl Fn(usize) -> bool) {
+    loop {
         let mut done = Vec::new();
-        for i in (0..n).filter(|&i| fill[i]) {
-            let (mut acc, mut m) = ([0u32; 3], 0u32);
-            for j in around(i, 1).filter(|&j| !fill[j] && rgba[j * 4 + 3] >= 128) {
+        for i in (0..w * h).filter(|&i| todo[i]) {
+            let (mut acc, mut n) = ([0u32; 3], 0u32);
+            for j in around(w, h, i, 1).filter(|&j| !todo[j] && source(j) && rgba[j * 4 + 3] >= 128) {
                 for c in 0..3 {
                     acc[c] += rgba[j * 4 + c] as u32;
                 }
-                m += 1;
+                n += 1;
             }
-            if m > 0 {
-                done.push((i, acc.map(|v| (v / m) as u8)));
+            if n > 0 {
+                done.push((i, acc.map(|v| (v / n) as u8)));
             }
         }
         if done.is_empty() {
@@ -373,14 +350,13 @@ fn clean_keys(w: usize, h: usize, rgba: &mut [u8], key: &[bool]) {
         }
         for (i, c) in done {
             rgba[i * 4..i * 4 + 3].copy_from_slice(&c);
-            fill[i] = false;
+            todo[i] = false;
         }
     }
 }
 
 pub fn srgb_to_linear(v: u8) -> f32 {
-    let c = v as f32 / 255.0;
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    to_linear(v as f32 / 255.0)
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -444,9 +420,8 @@ pub fn encode_png_z(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(png::Compression::Fast);
-        match enc.write_header().and_then(|mut w| w.write_image_data(rgba)) {
-            Ok(()) => {}
-            Err(_) => return encode_png(width, height, rgba),
+        if enc.write_header().and_then(|mut w| w.write_image_data(rgba)).is_err() {
+            return encode_png(width, height, rgba);
         }
     }
     out
@@ -494,10 +469,7 @@ pub fn glow_sheet(items: &[Rc<Rendered>], pairs: usize, cell: usize) -> Vec<u8> 
     let cols = pairs * 2;
     let rows = items.len().div_ceil(pairs).max(1);
     let (w, h) = (cols * cell, rows * cell);
-    let mut img = vec![0u8; w * h * 4];
-    for px in img.chunks_mut(4) {
-        px.copy_from_slice(&[40, 0, 40, 255]);
-    }
+    let mut img = [40, 0, 40, 255].repeat(w * h);
     for (i, t) in items.iter().enumerate() {
         let (ox, oy) = ((i % pairs) * 2 * cell, (i / pairs) * cell);
         let scale = t.width.max(t.height).max(1);
@@ -526,10 +498,7 @@ pub fn glow_sheet(items: &[Rc<Rendered>], pairs: usize, cell: usize) -> Vec<u8> 
 pub fn contact_sheet(items: &[Rc<Rendered>], cols: usize, cell: usize) -> Vec<u8> {
     let rows = items.len().div_ceil(cols).max(1);
     let (w, h) = (cols * cell, rows * cell);
-    let mut img = vec![0u8; w * h * 4];
-    for px in img.chunks_mut(4) {
-        px.copy_from_slice(&[255, 0, 255, 255]); // magenta shows transparency
-    }
+    let mut img = [255, 0, 255, 255].repeat(w * h); // magenta shows transparency
     for (i, t) in items.iter().enumerate() {
         let (ox, oy) = ((i % cols) * cell, (i / cols) * cell);
         for y in 0..cell.min(t.height * cell / t.width.max(1)) {

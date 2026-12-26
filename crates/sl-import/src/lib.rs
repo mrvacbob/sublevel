@@ -8,6 +8,7 @@ mod fill;
 pub mod glow;
 pub mod material;
 pub mod pipeline;
+mod pixels;
 pub mod raw;
 pub mod remake;
 pub mod scenery;

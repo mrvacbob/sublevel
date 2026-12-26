@@ -10,8 +10,11 @@
 //!
 //! Everything here is bounds-checked; unknown types and unreadable shapes just yield `None`.
 
+use crate::material::draw_text;
+use crate::pixels::{hsv, put};
+use crate::shapes::ShapesFile;
 use crate::tex::{encode_png, srgb_to_linear, TextureSource};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 /// Second-generation (Marathon 2 / Infinity) scenery types 0..=60: `(collection, shape)` where
@@ -107,7 +110,6 @@ fn is_flame(c: [f32; 3]) -> bool {
 /// All scenery types of one generation, decoded from one shapes file.
 #[derive(Debug)]
 pub struct Catalog {
-    pub m1: bool,
     pub types: Vec<Option<Rc<SceneryType>>>,
 }
 
@@ -133,38 +135,43 @@ fn build(src: &TextureSource, m1: bool) -> Catalog {
     let shapes = src.shapes();
     let table: Vec<(u8, u8)> = if m1 { (0..M1_TYPES as u8).map(|i| (M1_COLLECTION, i)).collect() } else { M2_TABLE.to_vec() };
     let mut types = Vec::with_capacity(table.len());
-    let mut sprites: BTreeMap<(usize, usize), (Option<Rc<SpriteImage>>, [f32; 4], String, Option<Lamp>)> = BTreeMap::new();
+    let mut decoded: BTreeMap<(usize, usize), Decoded> = BTreeMap::new();
     for (i, &(c, s)) in table.iter().enumerate() {
         let (c, s) = (c as usize, s as usize);
-        let entry = sprites.entry((c, s)).or_insert_with(|| decode(shapes, c, s)).clone();
-        let (sprite, extent, name, lamp) = entry;
+        let Decoded { name, sprite, extent, lamp } = decoded.entry((c, s)).or_insert_with(|| decode(shapes, c, s)).clone();
         if sprite.is_none() && name.is_empty() {
             types.push(None);
             continue;
         }
         types.push(Some(Rc::new(SceneryType { index: i as i16, collection: c, shape: s, name, sprite, extent, lamp })));
     }
-    Catalog { m1, types }
+    Catalog { types }
 }
 
-type Decoded = (Option<Rc<SpriteImage>>, [f32; 4], String, Option<Lamp>);
+/// What a [`SceneryType`] takes from its shape; without a readable picture, at most the name.
+#[derive(Clone, Default)]
+struct Decoded {
+    name: String,
+    sprite: Option<Rc<SpriteImage>>,
+    extent: [f32; 4],
+    lamp: Option<Lamp>,
+}
 
-fn decode(shapes: &crate::shapes::ShapesFile, c: usize, s: usize) -> Decoded {
-    let none = (None, [0.0; 4], String::new(), None);
-    let Ok(coll) = shapes.collection(c) else { return none };
-    let Some(hl) = coll.high_shape(s) else { return none };
-    let name = hl.name.clone();
-    let broken = ["broken", "destroyed", "spark", "splash"].iter().any(|k| name.to_ascii_lowercase().contains(k));
-    let Some(low) = coll.low_shape(hl.low) else { return (None, [0.0; 4], name, None) };
-    let Ok(bm) = coll.bitmap(low.bitmap) else { return (None, [0.0; 4], name, None) };
+fn decode(shapes: &ShapesFile, c: usize, s: usize) -> Decoded {
+    let Ok(coll) = shapes.collection(c) else { return Decoded::default() };
+    let Some(hl) = coll.high_shape(s) else { return Decoded::default() };
+    let name = hl.name;
+    let no_picture = |name| Decoded { name, ..Default::default() };
+    let Some(low) = coll.low_shape(hl.low) else { return no_picture(name) };
+    let Ok(bm) = coll.bitmap(low.bitmap) else { return no_picture(name) };
     if coll.clut_count == 0 || coll.color_count == 0 {
-        return (None, [0.0; 4], name, None);
+        return no_picture(name);
     }
     let table = &coll.colors[..coll.color_count];
     let (w, h) = (bm.width, bm.height);
     // Scenery sprites are small; refuse huge ones rather than hold (and blob-search) them.
     if w > MAX_SPRITE_DIM || h > MAX_SPRITE_DIM {
-        return (None, [0.0; 4], name, None);
+        return no_picture(name);
     }
     let mut rgba = vec![0u8; w * h * 4];
     for y in 0..h {
@@ -175,23 +182,22 @@ fn decode(shapes: &crate::shapes::ShapesFile, c: usize, s: usize) -> Decoded {
                 continue;
             }
             let col = table.get(idx as usize).copied().unwrap_or([0, 0, 0]);
-            rgba[(y * w + x) * 4..][..4].copy_from_slice(&[col[0], col[1], col[2], 255]);
+            put(&mut rgba, w, x, y, [col[0], col[1], col[2], 255]);
         }
     }
-    let u = 1024.0f32;
     let (l, r) = if low.x_mirrored { (-low.right, -low.left) } else { (low.left, low.right) };
-    let extent = [l as f32 / u, r as f32 / u, low.bottom as f32 / u, low.top as f32 / u];
+    let extent = [l as f32, r as f32, low.bottom as f32, low.top as f32].map(|v| v / 1024.0);
     let file = format!("scn_c{c}_s{s}");
+    let broken = ["broken", "destroyed", "spark", "splash"].iter().any(|k| name.to_ascii_lowercase().contains(k));
     let lamp = if broken { None } else { find_lamp(w, h, &rgba, extent, &name) };
     let img = SpriteImage { path: format!("sprites/{file}.png"), png: encode_png(w, h, &rgba), name: file, w, h, rgba };
-    (Some(Rc::new(img)), extent, name, lamp)
+    Decoded { name, sprite: Some(Rc::new(img)), extent, lamp }
 }
 
-fn hsv(p: &[u8]) -> (f32, f32, f32, f32) {
+/// Relative weight of the channels, on the encoded values.
+fn luma(p: &[u8]) -> f32 {
     let [r, g, b] = [p[0], p[1], p[2]].map(|v| v as f32 / 255.0);
-    let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
-    let sat = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
-    (mx, sat, 0.2126 * r + 0.7152 * g + 0.0722 * b, mx - mn)
+    0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 /// The shape's authored name says it gives light ("Dirt light" is a colour, not a lamp).
@@ -209,13 +215,14 @@ pub(crate) fn find_lamp(w: usize, h: usize, rgba: &[u8], extent: [f32; 4], name:
     if n_opaque < 12 || w < 3 || h < 3 {
         return None;
     }
-    let value = |i: usize| hsv(&rgba[i * 4..][..4]).0;
+    let value = |i: usize| hsv(&rgba[i * 4..][..4]).2;
     let cand: Vec<bool> = (0..n)
         .map(|i| {
             if !opaque[i] {
                 return false;
             }
-            let (v, sat, luma, _) = hsv(&rgba[i * 4..][..4]);
+            let p = &rgba[i * 4..][..4];
+            let ((_, sat, v), luma) = (hsv(p), luma(p));
             (luma > 0.88 && sat < 0.55) || (sat > 0.5 && v > 0.80 && luma > 0.45)
         })
         .collect();
@@ -241,18 +248,14 @@ pub(crate) fn find_lamp(w: usize, h: usize, rgba: &[u8], extent: [f32; 4], name:
         if !opened[start] || label[start] != usize::MAX {
             continue;
         }
-        let mut members = vec![];
+        let mut members = Vec::new();
         let mut stack = vec![start];
         label[start] = start;
         while let Some(i) = stack.pop() {
             members.push(i);
             let (x, y) = (i % w, i / w);
-            let mut nb = Vec::with_capacity(4);
-            if x > 0 { nb.push(i - 1); }
-            if x + 1 < w { nb.push(i + 1); }
-            if y > 0 { nb.push(i - w); }
-            if y + 1 < h { nb.push(i + w); }
-            for j in nb {
+            let nb = [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)];
+            for j in nb.into_iter().flatten() {
                 if opened[j] && label[j] == usize::MAX {
                     label[j] = start;
                     stack.push(j);
@@ -264,7 +267,7 @@ pub(crate) fn find_lamp(w: usize, h: usize, rgba: &[u8], extent: [f32; 4], name:
         }
         // Stands out from its surroundings (opaque non-candidate pixels within 3 px).
         let (mut inside, mut ring, mut rn) = (0.0f32, 0.0f32, 0usize);
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for &i in &members {
             inside += value(i);
             let (x, y) = ((i % w) as i64, (i / w) as i64);
@@ -291,19 +294,6 @@ pub(crate) fn find_lamp(w: usize, h: usize, rgba: &[u8], extent: [f32; 4], name:
     if keep.is_empty() || keep.len() * 10 > n_opaque * 6 {
         return lampish_name.then(|| name_only_lamp(w, h, rgba, extent, &opaque));
     }
-    let (mut sy, mut x0, mut x1, mut y0, mut y1) = (0.0f32, w, 0usize, h, 0usize);
-    let mut lin = [0f32; 3];
-    for &i in &keep {
-        let (x, y) = (i % w, i / w);
-        sy += y as f32 + 0.5;
-        x0 = x0.min(x);
-        x1 = x1.max(x);
-        y0 = y0.min(y);
-        y1 = y1.max(y);
-        for k in 0..3 {
-            lin[k] += srgb_to_linear(rgba[i * 4 + k]);
-        }
-    }
     let m = keep.len() as f32;
     // A white blob is only a lamp if the shape is called one (bones and chrome have highlights
     // too); a strongly coloured one is evidence enough.
@@ -311,13 +301,45 @@ pub(crate) fn find_lamp(w: usize, h: usize, rgba: &[u8], extent: [f32; 4], name:
     if mean_sat < 0.5 && !lampish_name {
         return None;
     }
-    let mx = lin.iter().cloned().fold(0.0f32, f32::max).max(1e-6);
-    let color = lin.map(|v| (v / mx).clamp(0.0, 1.0));
-    let (ww, wh) = ((extent[1] - extent[0]).abs() / w as f32, (extent[3] - extent[2]).abs() / h as f32);
-    let (bw, bh) = ((x1 - x0 + 1) as f32 * ww, (y1 - y0 + 1) as f32 * wh);
-    let radius = (bw.max(bh) * 0.5).max(0.01);
-    let area = m * ww * wh;
-    Some(Lamp { color, radius, intensity: (area.sqrt() / 0.12).clamp(0.5, 2.0), y_frac: (sy / m / h as f32).clamp(0.0, 1.0), from_pixels: true })
+    let lit = LitPart::measure(w, h, rgba, extent, keep.iter().copied());
+    let radius = (lit.size * 0.5).max(0.01);
+    let area = m * lit.texel[0] * lit.texel[1];
+    Some(Lamp { color: lit.color, radius, intensity: (area.sqrt() / 0.12).clamp(0.5, 2.0), y_frac: lit.y_frac, from_pixels: true })
+}
+
+/// Measurements of the lit pixels of a sprite.
+struct LitPart {
+    /// Mean hue, linear RGB normalised to a maximum of 1.
+    color: [f32; 3],
+    /// World size of one pixel.
+    texel: [f32; 2],
+    /// Longer side of the bounding box, in world units.
+    size: f32,
+    /// Height of the centre in the picture, see [`Lamp::y_frac`].
+    y_frac: f32,
+}
+
+impl LitPart {
+    fn measure(w: usize, h: usize, rgba: &[u8], extent: [f32; 4], pixels: impl ExactSizeIterator<Item = usize>) -> LitPart {
+        let n = pixels.len() as f32;
+        let (mut lin, mut sy, mut x0, mut x1, mut y0, mut y1) = ([0f32; 3], 0.0f32, w, 0usize, h, 0usize);
+        for i in pixels {
+            let (x, y) = (i % w, i / w);
+            sy += y as f32 + 0.5;
+            (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+            for k in 0..3 {
+                lin[k] += srgb_to_linear(rgba[i * 4 + k]);
+            }
+        }
+        let mx = lin.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+        let texel = [(extent[1] - extent[0]).abs() / w as f32, (extent[3] - extent[2]).abs() / h as f32];
+        LitPart {
+            color: lin.map(|v| (v / mx).clamp(0.0, 1.0)),
+            texel,
+            size: ((x1 - x0 + 1) as f32 * texel[0]).max((y1 - y0 + 1) as f32 * texel[1]),
+            y_frac: (sy / n / h as f32).clamp(0.0, 1.0),
+        }
+    }
 }
 
 /// A shape called "light" with no clear lit blob: take the brightest, most colourful tenth of
@@ -326,25 +348,14 @@ fn name_only_lamp(w: usize, h: usize, rgba: &[u8], extent: [f32; 4], opaque: &[b
     let mut scored: Vec<(f32, usize)> = (0..w * h)
         .filter(|&i| opaque[i])
         .map(|i| {
-            let (v, sat, ..) = hsv(&rgba[i * 4..][..4]);
+            let (_, sat, v) = hsv(&rgba[i * 4..][..4]);
             (v * (0.6 + sat), i)
         })
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     let take = (scored.len() / 10).max(1);
-    let (mut lin, mut sy, mut x0, mut x1, mut y0, mut y1) = ([0f32; 3], 0.0f32, w, 0usize, h, 0usize);
-    for &(_, i) in &scored[..take] {
-        let (x, y) = (i % w, i / w);
-        sy += y as f32 + 0.5;
-        (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
-        for k in 0..3 {
-            lin[k] += srgb_to_linear(rgba[i * 4 + k]);
-        }
-    }
-    let mx = lin.iter().cloned().fold(0.0f32, f32::max).max(1e-6);
-    let (ww, wh) = ((extent[1] - extent[0]).abs() / w as f32, (extent[3] - extent[2]).abs() / h as f32);
-    let radius = (((x1 - x0 + 1) as f32 * ww).max((y1 - y0 + 1) as f32 * wh) * 0.5).max(0.02);
-    Lamp { color: lin.map(|v| (v / mx).clamp(0.0, 1.0)), radius, intensity: 0.6, y_frac: (sy / take as f32 / h as f32).clamp(0.0, 1.0), from_pixels: false }
+    let lit = LitPart::measure(w, h, rgba, extent, scored[..take].iter().map(|s| s.1));
+    Lamp { color: lit.color, radius: (lit.size * 0.5).max(0.02), intensity: 0.6, y_frac: lit.y_frac, from_pixels: false }
 }
 
 /// One line per scenery type for a human to check: type, shape, name, verdict, use counts.
@@ -369,17 +380,11 @@ pub fn table_lines(cat: &Catalog, used: &BTreeMap<i16, (usize, usize)>) -> Vec<S
     out
 }
 
-/// Contact sheet of the scenery sprites used (or all with `all`): sprite on a checkerboard with
+/// Contact sheet of the scenery sprites (`used` as for [`table_lines`]): sprite on a checkerboard with
 /// a cross at the lit centre for lights, a coloured label band (yellow = light, grey = prop),
 /// the type number, verdict and name.
-pub fn scenery_sheet(cat: &Catalog, used: &BTreeMap<i16, (usize, usize)>, only_used: bool) -> Vec<u8> {
-    use crate::material::draw_text;
-    let items: Vec<&Rc<SceneryType>> = cat
-        .types
-        .iter()
-        .flatten()
-        .filter(|t| t.sprite.is_some() && (!only_used || used.contains_key(&t.index)))
-        .collect();
+pub fn scenery_sheet(cat: &Catalog, used: &BTreeMap<i16, (usize, usize)>) -> Vec<u8> {
+    let items: Vec<(&SceneryType, &SpriteImage)> = cat.types.iter().flatten().filter_map(|t| Some((&**t, t.sprite.as_deref()?))).collect();
     let (cols, tile, band) = (8usize, 128usize, 30usize);
     let rows = items.len().div_ceil(cols).max(1);
     let (w, h) = (cols * tile, rows * (tile + band));
@@ -388,9 +393,8 @@ pub fn scenery_sheet(cat: &Catalog, used: &BTreeMap<i16, (usize, usize)>, only_u
         let c = if ((i % w) / 8 + (i / w) / 8) % 2 == 0 { 70 } else { 90 };
         p.copy_from_slice(&[c, c, c + 6, 255]);
     }
-    for (k, t) in items.iter().enumerate() {
+    for (k, &(t, sp)) in items.iter().enumerate() {
         let (ox, oy) = ((k % cols) * tile, (k / cols) * (tile + band));
-        let sp = t.sprite.as_ref().expect("filtered");
         let scale = sp.w.max(sp.h).max(1);
         let fit = |v: usize| v * (tile - 4) / scale;
         let (dw, dh) = (fit(sp.w).max(1), fit(sp.h).max(1));
@@ -411,15 +415,15 @@ pub fn scenery_sheet(cat: &Catalog, used: &BTreeMap<i16, (usize, usize)>, only_u
             for d in 0..7usize {
                 for (px, py) in [(cx + d, cy), (cx.saturating_sub(d), cy), (cx, cy + d), (cx, cy.saturating_sub(d))] {
                     if px < w && py < h {
-                        img[(py * w + px) * 4..][..4].copy_from_slice(&[255, 0, 255, 255]);
+                        put(&mut img, w, px, py, [255, 0, 255, 255]);
                     }
                 }
             }
         }
-        let band_rgb = if kind.is_some() { [200, 170, 30] } else { [60, 60, 66] };
+        let band_rgb = if kind.is_some() { [200, 170, 30, 255] } else { [60, 60, 66, 255] };
         for y in 0..band {
             for x in 0..tile {
-                img[((oy + tile + y) * w + ox + x) * 4..][..4].copy_from_slice(&[band_rgb[0], band_rgb[1], band_rgb[2], 255]);
+                put(&mut img, w, ox + x, oy + tile + y, band_rgb);
             }
         }
         let fg = if kind.is_some() { [0, 0, 0] } else { [230, 230, 230] };

@@ -69,14 +69,10 @@ impl<'a> Reader<'a> {
 
 #[derive(Debug, Clone)]
 pub struct Header {
-    pub version: i16,
     pub data_version: i16,
     pub file_name: String,
-    pub directory_offset: u32,
-    pub wad_count: u16,
-    pub app_dir_size: u16,
-    pub entry_header_size: u16,
-    pub dir_entry_base_size: u16,
+    app_dir_size: u16,
+    entry_header_size: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -119,11 +115,15 @@ pub fn c_string(bytes: &[u8]) -> String {
         .to_string()
 }
 
+fn be32_at(data: &[u8], at: usize) -> Option<usize> {
+    Reader::new(data.get(at..)?, "length").u32().ok().map(|v| v as usize)
+}
+
 /// The data fork of a MacBinary-wrapped file (128-byte header, then the fork), if `data` looks
 /// like one.
 pub fn macbinary_data_fork(data: &[u8]) -> Option<&[u8]> {
     let name_len = data.get(1).copied().unwrap_or(0);
-    let len = data.get(83..87).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)?;
+    let len = be32_at(data, 83)?;
     (data.len() > HEADER_SIZE
         && data[0] == 0
         && data[74] == 0
@@ -136,8 +136,7 @@ pub fn macbinary_data_fork(data: &[u8]) -> Option<&[u8]> {
 /// a multiple of 128 bytes.
 pub fn macbinary_resource_fork(data: &[u8]) -> Option<&[u8]> {
     macbinary_data_fork(data)?;
-    let word = |at: usize| data.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
-    let (data_len, res_len) = (word(83)?, word(87)?);
+    let (data_len, res_len) = (be32_at(data, 83)?, be32_at(data, 87)?);
     let start = HEADER_SIZE.checked_add(data_len.checked_add(127)? / 128 * 128)?;
     data.get(start..start.checked_add(res_len)?)
 }
@@ -146,17 +145,18 @@ impl WadFile {
     /// Parse a container, either bare or inside a MacBinary wrapper (128-byte header, then
     /// the data fork).
     pub fn parse(data: Vec<u8>) -> Result<WadFile> {
-        match Self::parse_plain(data.clone()) {
-            Ok(f) => Ok(f),
-            Err(first) => match macbinary_data_fork(&data) {
-                Some(fork) => Self::parse_plain(fork.to_vec()).map_err(|_| first),
-                None => Err(first),
-            },
-        }
+        let first = match Self::parse_header(&data) {
+            Ok((header, entries)) => return Ok(WadFile { data, header, entries }),
+            Err(e) => e,
+        };
+        let Some(fork) = macbinary_data_fork(&data) else { return Err(first) };
+        let (header, entries) = Self::parse_header(fork).map_err(|_| first)?;
+        Ok(WadFile { data: fork.to_vec(), header, entries })
     }
 
-    fn parse_plain(data: Vec<u8>) -> Result<WadFile> {
-        let mut r = Reader::new(&data, "wad header");
+    /// Header and directory of a bare container.
+    fn parse_header(data: &[u8]) -> Result<(Header, Vec<DirEntry>)> {
+        let mut r = Reader::new(data, "wad header");
         let version = r.i16()?;
         let data_version = r.i16()?;
         let name = c_string(r.take(64)?);
@@ -180,16 +180,7 @@ impl WadFile {
         if !(12..=64).contains(&entry_header_size) || !(8..=64).contains(&dir_entry_base_size) {
             return Err(ImportError::Bad("implausible entry/directory sizes in header".into()));
         }
-        let header = Header {
-            version,
-            data_version,
-            file_name: name,
-            directory_offset,
-            wad_count,
-            app_dir_size,
-            entry_header_size,
-            dir_entry_base_size,
-        };
+        let header = Header { data_version, file_name: name, app_dir_size, entry_header_size };
         let unit = dir_entry_base_size as usize + app_dir_size as usize;
         let mut entries = Vec::with_capacity(wad_count as usize);
         for i in 0..wad_count as usize {
@@ -209,7 +200,7 @@ impl WadFile {
                 app_off: off + dir_entry_base_size as usize,
             });
         }
-        Ok(WadFile { data, header, entries })
+        Ok((header, entries))
     }
 
     pub fn len(&self) -> usize {

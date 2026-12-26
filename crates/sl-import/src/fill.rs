@@ -2,9 +2,8 @@
 //! one from their surroundings. The original never showed them (no side on the line, or a door
 //! cell's floor and ceiling with the door shut); we open doors, so they come into view.
 
+use crate::convert::WORLD;
 use sl_map::{Cell, Edge, Material, Surface, SurfaceMode};
-
-const WORLD: i32 = 1024;
 
 /// A wall surface's place: cell, edge, and which of `wall`, `upper`, `lower`.
 #[derive(Clone, Copy, PartialEq)]
@@ -12,6 +11,14 @@ enum Part {
     Wall,
     Upper,
     Lower,
+}
+
+fn slot(e: &mut Edge, p: Part) -> &mut Option<Surface> {
+    match p {
+        Part::Wall => &mut e.wall,
+        Part::Upper => &mut e.upper,
+        Part::Lower => &mut e.lower,
+    }
 }
 
 fn get(e: &Edge, p: Part) -> Option<&Surface> {
@@ -156,25 +163,27 @@ impl Level<'_> {
     /// so the offset carries over unchanged).
     fn flat(&self, c: usize, ceiling: bool, stage: Stage) -> Option<Surface> {
         let cell = &self.cells[c];
-        let of = |x: &Cell| if ceiling { x.ceiling.clone() } else { x.floor.clone() };
         cell.edges
             .iter()
             .filter_map(|e| e.neighbor)
             .map(|n| &self.cells[n as usize])
             .filter_map(|n| {
-                let s = of(n);
+                let s = if ceiling { &n.ceiling } else { &n.floor };
                 // A low ceiling beside an open sky is a lintel, not more sky.
                 let lintel = s.mode == SurfaceMode::Sky && cell.ceil_h < n.ceil_h;
-                (self.usable(&s) && !lintel && (stage != Stage::Plain || !self.is_second(&s))).then_some(s)
+                (self.usable(s) && !lintel && (stage != Stage::Plain || !self.is_second(s))).then_some(s)
             })
             .min_by_key(|s| (s.mode == SurfaceMode::Sky, self.is_second(s)))
+            .cloned()
     }
 
     /// A floor or ceiling with no neighbour to copy: the nearest of this cell's walls.
     fn flat_from_walls(&self, c: usize, ceiling: bool) -> Option<Surface> {
-        let n = self.cells[c].edges.len();
-        let from: Vec<_> = (0..n).flat_map(|k| [Part::Wall, Part::Upper, Part::Lower].map(|p| (c, k, p))).collect();
-        let from: Vec<_> = from.into_iter().filter(|&(_, k, p)| p != Part::Wall || self.cells[c].edges[k].neighbor.is_none()).collect();
+        let edges = &self.cells[c].edges;
+        let from: Vec<_> = (0..edges.len())
+            .flat_map(|k| [Part::Wall, Part::Upper, Part::Lower].map(|p| (c, k, p)))
+            .filter(|&(_, k, p)| p != Part::Wall || edges[k].neighbor.is_none())
+            .collect();
         let (dc, dk, dp) = self.pick(c, &from, true)?;
         let s = get(&self.cells[dc].edges[dk], dp)?;
         // Walls that are all sky make a slot of sky, but never a floor of it.
@@ -246,7 +255,7 @@ pub(crate) fn fill(vertices: &[[i32; 2]], cells: &mut [Cell], materials: &[Mater
                 }
                 for (ceiling, s) in [(false, &cell.floor), (true, &cell.ceiling)] {
                     if !lv.usable(s) {
-                        let donor = lv.flat(c, ceiling, stage).or_else(|| if stage == Stage::Crossed { lv.flat_from_walls(c, ceiling) } else { None });
+                        let donor = lv.flat(c, ceiling, stage).or_else(|| (stage == Stage::Crossed).then(|| lv.flat_from_walls(c, ceiling))?);
                         flats.extend(donor.map(|d| (c, ceiling, d)));
                     }
                 }
@@ -259,12 +268,7 @@ pub(crate) fn fill(vertices: &[[i32; 2]], cells: &mut [Cell], materials: &[Mater
             near.sort_unstable();
             near.dedup();
             for (c, k, p, s) in walls {
-                let e = &mut cells[c].edges[k];
-                match p {
-                    Part::Wall => e.wall = Some(s),
-                    Part::Upper => e.upper = Some(s),
-                    Part::Lower => e.lower = Some(s),
-                }
+                *slot(&mut cells[c].edges[k], p) = Some(s);
             }
             for (c, ceiling, s) in flats {
                 let cell = &mut cells[c];

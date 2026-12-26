@@ -1,10 +1,13 @@
-use sl_import::tex::{contact_sheet, glow_sheet, Rendered};
-use sl_import::{check, import_level, list_levels, svg, Options, Report, ShapesFile, TextureSource, WadFile};
 use sl_import::material::Authored;
+use sl_import::pipeline::{self, write};
+use sl_import::scenery::{self, Catalog, SpriteImage};
+use sl_import::tex::{contact_sheet, glow_sheet, Rendered};
+use sl_import::{check, import_level, list_levels, raw, svg, Options, Report, ShapesFile, TextureSource, WadFile};
+use sl_map::Level;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::process::ExitCode;
+use std::rc::Rc;
 
 fn usage() -> ExitCode {
     eprintln!(
@@ -22,7 +25,7 @@ fn slug(s: &str) -> String {
     t.trim_matches('_').to_string()
 }
 
-fn summarize(index: usize, level: &sl_map::Level, rep: &Report) -> bool {
+fn summarize(index: usize, level: &Level, rep: &Report) {
     let c = check::check(level);
     println!(
         "level {index} '{}': {} cells, {} vertices, {} materials, {} lights, {} media; {} portal edges, {} wall edges, {} platforms ({} doors)",
@@ -61,42 +64,41 @@ fn summarize(index: usize, level: &sl_map::Level, rep: &Report) -> bool {
     for p in &c.problems {
         println!("  PROBLEM: {p}");
     }
-    c.problems.is_empty() && rep.skipped.is_empty()
 }
 
 fn wad_is_empty(file: &WadFile, index: usize) -> bool {
-    sl_import::raw::summary(file, index).is_ok_and(|(_, polys)| polys == 0)
+    raw::summary(file, index).is_ok_and(|(_, polys)| polys == 0)
 }
 
-fn write_file(path: &Path, text: &str) -> Result<(), String> {
-    write_bytes(path, text.as_bytes())
-}
-
-fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-    }
-    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// Textures written so far in this run, so each file is written once per output directory.
+/// What a run has written so far, so each picture is written once, with scenario-wide tallies.
 #[derive(Default)]
 struct Written {
     paths: HashSet<PathBuf>,
+    textures: Vec<Rc<Rendered>>,
+    usage: Authored,
+    sprites: Vec<Rc<SpriteImage>>,
+    catalog: Option<Rc<Catalog>>,
     scenery: BTreeMap<i16, (usize, usize)>,
-    catalog: Option<Rc<sl_import::scenery::Catalog>>,
     fixtures: BTreeMap<String, usize>,
     props: usize,
-    sprites: Vec<Rc<sl_import::scenery::SpriteImage>>,
-    all: Vec<Rc<Rendered>>,
-    usage: Authored,
 }
 
 impl Written {
-    fn write_scenery(&mut self, dir: &Path, level: &sl_map::Level, rep: &Report) -> Result<(), String> {
+    /// Write the pictures one level needs into `dir` and count what it uses.
+    fn add(&mut self, dir: &Path, level: &Level, rep: &Report) -> Result<(), String> {
+        self.usage.add(&rep.usage);
+        for t in &rep.textures {
+            if self.paths.insert(dir.join(&t.path)) {
+                write(&dir.join(&t.path), &t.png)?;
+                if let Some(g) = &t.glow {
+                    write(&dir.join(&g.path), &g.png)?;
+                }
+                self.textures.push(t.clone());
+            }
+        }
         for s in &rep.sprites {
             if self.paths.insert(dir.join(&s.path)) {
-                write_bytes(&dir.join(&s.path), &s.png)?;
+                write(&dir.join(&s.path), &s.png)?;
                 self.sprites.push(s.clone());
             }
         }
@@ -119,176 +121,170 @@ impl Written {
     fn finish_scenery(&self, dir: &Path) -> Result<(), String> {
         let Some(cat) = &self.catalog else { return Ok(()) };
         println!("scenery types ({} fixtures, {} props placed; kinds {:?}):", self.fixtures.values().sum::<usize>(), self.props, self.fixtures);
-        for l in sl_import::scenery::table_lines(cat, &self.scenery) {
+        for l in scenery::table_lines(cat, &self.scenery) {
             println!("{l}");
         }
         let path = dir.join("_scenery.png");
-        write_bytes(&path, &sl_import::scenery::scenery_sheet(cat, &self.scenery, false))?;
+        write(&path, &scenery::scenery_sheet(cat, &self.scenery))?;
         println!("wrote scenery sheet to {}", path.display());
         Ok(())
     }
 
-    fn write(&mut self, dir: &Path, rep: &Report) -> Result<(), String> {
-        self.usage.add(&rep.usage);
-        for t in &rep.textures {
-            if self.paths.insert(dir.join(&t.path)) {
-                write_bytes(&dir.join(&t.path), &t.png)?;
-                if let Some(g) = &t.glow {
-                    write_bytes(&dir.join(&g.path), &g.png)?;
-                }
-                if !self.all.iter().any(|a| a.name == t.name) {
-                    self.all.push(t.clone());
-                }
-            }
-        }
+    fn write_contact_sheet(&self, path: &Path) -> Result<(), String> {
+        let mut items = self.textures.clone();
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        write(path, &contact_sheet(&items, 8, 128))?;
+        println!("wrote contact sheet of {} textures to {}", items.len(), path.display());
+        Ok(())
+    }
+
+    /// Up to 24 textures that got a glow mask, then the 24 brightest that did not (to check that
+    /// plain bright walls and skies are rejected).
+    fn write_glow_sheet(&self, path: &Path) -> Result<(), String> {
+        let luma = |t: &Rendered| 0.2126 * t.average[0] + 0.7152 * t.average[1] + 0.0722 * t.average[2];
+        let (mut with, mut without): (Vec<_>, Vec<_>) = self.textures.iter().cloned().partition(|t| t.glow.is_some());
+        with.sort_by(|a, b| a.name.cmp(&b.name));
+        without.sort_by(|a, b| luma(b).total_cmp(&luma(a)));
+        let n_with = with.len();
+        let items: Vec<_> = with.into_iter().take(24).chain(without.into_iter().take(24)).collect();
+        write(path, &glow_sheet(&items, 4, 96))?;
+        println!("wrote glow sheet to {} ({n_with} of {} textures have a glow mask)", path.display(), self.textures.len());
         Ok(())
     }
 }
 
-fn run() -> Result<bool, String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(map) = args.first().filter(|a| !a.starts_with("--")) else { return Err("missing map file".into()) };
-    let (mut list, mut all, mut level_n) = (false, false, None);
-    let (mut out, mut svg_out, mut shapes_path, mut sheet) = (None, None, None, None);
-    let mut glow_sheet_out: Option<PathBuf> = None;
-    let mut post = sl_import::pipeline::Options::default();
-    let mut opts = Options::default();
-    let mut i = 1;
-    while i < args.len() {
-        let flag = args[i].clone();
-        let mut val = |what: &str| -> Result<String, String> {
-            i += 1;
-            args.get(i).cloned().ok_or(format!("{what} needs a value"))
-        };
-        match flag.as_str() {
-            "--list" => list = true,
-            "--all" => all = true,
-            "--closed-doors" => opts.closed_doors = true,
-            "--legacy-mirrored-walls" => opts.legacy_mirrored_walls = true,
-            "--level" => level_n = Some(val("--level")?.parse::<usize>().map_err(|e| format!("--level: {e}"))?),
-            "--out" => out = Some(PathBuf::from(val("--out")?)),
-            "--svg" => svg_out = Some(PathBuf::from(val("--svg")?)),
-            "--shapes" => shapes_path = Some(PathBuf::from(val("--shapes")?)),
-            "--contact-sheet" => sheet = Some(PathBuf::from(val("--contact-sheet")?)),
-            "--glow-sheet" => glow_sheet_out = Some(PathBuf::from(val("--glow-sheet")?)),
-            "--enhance" => post.enhance = true,
-            "--enhance-sprites" => {
-                post.plain_sprites = match val("--enhance-sprites")?.as_str() {
-                    "on" => false,
-                    "off" => true,
-                    v => return Err(format!("--enhance-sprites: on or off, not {v}")),
+/// The command line.
+#[derive(Default)]
+struct Args {
+    map: String,
+    list: bool,
+    all: bool,
+    level: Option<usize>,
+    out: Option<PathBuf>,
+    svg: Option<PathBuf>,
+    shapes: Option<PathBuf>,
+    contact_sheet: Option<PathBuf>,
+    glow_sheet: Option<PathBuf>,
+    import: Options,
+    post: pipeline::Options,
+}
+
+impl Args {
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+        let map = args.next().filter(|a| !a.starts_with("--")).ok_or("missing map file")?;
+        let mut a = Args { map, ..Default::default() };
+        while let Some(flag) = args.next() {
+            let mut val = || args.next().ok_or(format!("{flag} needs a value"));
+            match flag.as_str() {
+                "--list" => a.list = true,
+                "--all" => a.all = true,
+                "--closed-doors" => a.import.closed_doors = true,
+                "--legacy-mirrored-walls" => a.import.legacy_mirrored_walls = true,
+                "--level" => a.level = Some(val()?.parse().map_err(|e| format!("--level: {e}"))?),
+                "--out" => a.out = Some(val()?.into()),
+                "--svg" => a.svg = Some(val()?.into()),
+                "--shapes" => a.shapes = Some(val()?.into()),
+                "--contact-sheet" => a.contact_sheet = Some(val()?.into()),
+                "--glow-sheet" => a.glow_sheet = Some(val()?.into()),
+                "--enhance" => a.post.enhance = true,
+                "--enhance-sprites" => {
+                    a.post.plain_sprites = match val()?.as_str() {
+                        "on" => false,
+                        "off" => true,
+                        v => return Err(format!("--enhance-sprites: on or off, not {v}")),
+                    }
                 }
+                "--remake" => a.post.remake = Some(val()?.into()),
+                "--material-sheet" => a.post.sheet = Some(val()?.into()),
+                "--jobs" => a.post.jobs = val()?.parse().map_err(|e| format!("--jobs: {e}"))?,
+                other => return Err(format!("unknown argument {other}")),
             }
-            "--remake" => post.remake = Some(PathBuf::from(val("--remake")?)),
-            "--material-sheet" => post.sheet = Some(PathBuf::from(val("--material-sheet")?)),
-            "--jobs" => post.jobs = val("--jobs")?.parse::<usize>().map_err(|e| format!("--jobs: {e}"))?,
-            other => return Err(format!("unknown argument {other}")),
         }
-        i += 1;
+        Ok(a)
     }
+}
+
+fn run() -> Result<(), String> {
+    let mut args = Args::parse(std::env::args().skip(1))?;
+    let map = &args.map;
     let bytes = std::fs::read(map).map_err(|e| format!("{map}: {e}"))?;
     let file = WadFile::parse(bytes).map_err(|e| format!("{map}: {e}"))?;
-    if let Some(sp) = &shapes_path {
+    if let Some(sp) = &args.shapes {
         let data = std::fs::read(sp).map_err(|e| format!("{}: {e}", sp.display()))?;
         let shapes = ShapesFile::parse(data).map_err(|e| format!("{}: {e}", sp.display()))?;
-        opts.textures = Some(TextureSource::new(shapes));
+        args.import.textures = Some(TextureSource::new(shapes));
     }
-    let mut written = Written::default();
-
-    if list {
+    if args.list {
         for l in list_levels(&file) {
             println!("{:3}  {:3} polygons  {}", l.index, l.polygons, l.name);
         }
-        return Ok(true);
+        return Ok(());
     }
-    let mut clean = true;
+
+    let mut written = Written::default();
     // Level JSON is written after scenario-wide texture post-processing, which may patch it.
-    let mut pending: Vec<(PathBuf, sl_map::Level)> = Vec::new();
+    let (mut paths, mut levels): (Vec<PathBuf>, Vec<Level>) = Default::default();
     let out_dir: PathBuf;
-    if all {
-        let dir = out.unwrap_or_else(|| PathBuf::from("import-cache").join(slug(&file.header.file_name)));
-        for index in 0..file.len() {
-            if wad_is_empty(&file, index) {
-                continue;
-            }
-            match import_level(&file, index, &opts) {
+    if args.all {
+        out_dir = args.out.unwrap_or_else(|| PathBuf::from("import-cache").join(slug(&file.header.file_name)));
+        for index in (0..file.len()).filter(|&i| !wad_is_empty(&file, i)) {
+            match import_level(&file, index, &args.import) {
                 Ok((level, rep)) => {
-                    clean &= summarize(index, &level, &rep);
-                    written.write(&dir, &rep)?;
-                    written.write_scenery(&dir, &level, &rep)?;
-                    pending.push((dir.join(format!("{index:03}_{}.json", slug(&level.name))), level));
+                    summarize(index, &level, &rep);
+                    written.add(&out_dir, &level, &rep)?;
+                    paths.push(out_dir.join(format!("{index:03}_{}.json", slug(&level.name))));
+                    levels.push(level);
                 }
-                Err(e) => {
-                    println!("level {index}: FAILED: {e}");
-                    clean = false;
-                }
+                Err(e) => println!("level {index}: FAILED: {e}"),
             }
         }
-        println!("converted levels for {}; {} textures", dir.display(), written.all.len());
-        out_dir = dir;
-    } else if let Some(n) = level_n {
-        let (level, rep) = import_level(&file, n, &opts).map_err(|e| format!("level {n}: {e}"))?;
-        let path = out.unwrap_or_else(|| PathBuf::from("import-cache").join(format!("{n:03}_{}.json", slug(&level.name))));
-        clean = summarize(n, &level, &rep);
-        written.write(path.parent().unwrap_or(Path::new(".")), &rep)?;
-        written.write_scenery(path.parent().unwrap_or(Path::new(".")), &level, &rep)?;
-        if let Some(sp) = svg_out {
-            write_file(&sp, &svg::to_svg(&level))?;
+        println!("converted levels for {}; {} textures", out_dir.display(), written.textures.len());
+    } else if let Some(n) = args.level {
+        let (level, rep) = import_level(&file, n, &args.import).map_err(|e| format!("level {n}: {e}"))?;
+        let path = args.out.unwrap_or_else(|| PathBuf::from("import-cache").join(format!("{n:03}_{}.json", slug(&level.name))));
+        out_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        summarize(n, &level, &rep);
+        written.add(&out_dir, &level, &rep)?;
+        if let Some(sp) = &args.svg {
+            write(sp, svg::to_svg(&level).as_bytes())?;
             println!("wrote {}", sp.display());
         }
-        out_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        pending.push((path, level));
+        paths.push(path);
+        levels.push(level);
     } else {
         return Err("need --list, --level N or --all".into());
     }
+
+    let post = &args.post;
     if post.enhance && !post.plain_sprites {
         let t = std::time::Instant::now();
-        for (s, png) in written.sprites.iter().zip(sl_import::pipeline::enhance_sprites(&written.sprites, post.jobs)) {
-            write_bytes(&out_dir.join(&s.path), &png)?;
+        for (s, png) in written.sprites.iter().zip(pipeline::enhance_sprites(&written.sprites, post.jobs)) {
+            write(&out_dir.join(&s.path), &png)?;
         }
         println!("enhanced {} sprites in {:.2} s", written.sprites.len(), t.elapsed().as_secs_f64());
     }
     if post.enhance || post.remake.is_some() {
-        let mut levels: Vec<sl_map::Level> = pending.iter().map(|(_, l)| l.clone()).collect();
-        let s = sl_import::pipeline::process(&out_dir, &mut levels, &written.all, &written.usage, &post)?;
-        for l in &s.lines {
+        for l in pipeline::process(&out_dir, &mut levels, &written.textures, &written.usage, post)? {
             println!("{l}");
         }
-        for ((_, l), new) in pending.iter_mut().zip(levels) {
-            *l = new;
-        }
     }
-    for (path, level) in &pending {
-        write_file(path, &level.to_json())?;
+    for (path, level) in paths.iter().zip(&levels) {
+        write(path, level.to_json().as_bytes())?;
     }
-    println!("wrote {} level file(s) to {}", pending.len(), out_dir.display());
+    println!("wrote {} level file(s) to {}", levels.len(), out_dir.display());
     written.finish_scenery(&out_dir)?;
-    if let Some(sp) = sheet {
-        let mut items = written.all.clone();
-        items.sort_by(|a, b| a.name.cmp(&b.name));
-        write_bytes(&sp, &contact_sheet(&items, 8, 128))?;
-        println!("wrote contact sheet of {} textures to {}", items.len(), sp.display());
+    if let Some(sp) = &args.contact_sheet {
+        written.write_contact_sheet(sp)?;
     }
-    if let Some(sp) = glow_sheet_out {
-        // Up to 24 textures that got a mask, then the 24 brightest that did not (to check that
-        // plain bright walls and skies are rejected).
-        let luma = |t: &Rendered| 0.2126 * t.average[0] + 0.7152 * t.average[1] + 0.0722 * t.average[2];
-        let mut with: Vec<_> = written.all.iter().filter(|t| t.glow.is_some()).cloned().collect();
-        let mut without: Vec<_> = written.all.iter().filter(|t| t.glow.is_none()).cloned().collect();
-        with.sort_by(|a, b| a.name.cmp(&b.name));
-        without.sort_by(|a, b| luma(b).total_cmp(&luma(a)));
-        let n_with = with.len();
-        let mut items: Vec<_> = with.into_iter().take(24).collect();
-        items.extend(without.into_iter().take(24));
-        write_bytes(&sp, &glow_sheet(&items, 4, 96))?;
-        println!("wrote glow sheet to {} ({n_with} of {} textures have a glow mask)", sp.display(), written.all.len());
+    if let Some(sp) = &args.glow_sheet {
+        written.write_glow_sheet(sp)?;
     }
-    Ok(clean)
+    Ok(())
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(_) => ExitCode::SUCCESS,
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
             if e.starts_with("missing") || e.starts_with("unknown") || e.starts_with("need") {

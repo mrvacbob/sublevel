@@ -10,6 +10,8 @@
 //! their bright regions are ragged, drawn as diagonal stripes, or barely brighter than their
 //! surroundings. Indexing wraps, since textures tile.
 
+use crate::pixels::{hsv, smoothstep};
+
 /// Result of [`detect`].
 #[derive(Debug, Clone)]
 pub struct Glow {
@@ -30,11 +32,6 @@ struct Texel {
     opaque: bool,
 }
 
-fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 /// Glow mask for a `w`x`h` sRGB RGBA texture, or `None` when nothing in it reads as a light.
 pub fn detect(w: usize, h: usize, rgba: &[u8]) -> Option<Glow> {
     let n = w * h;
@@ -45,7 +42,7 @@ pub fn detect(w: usize, h: usize, rgba: &[u8]) -> Option<Glow> {
         .chunks_exact(4)
         .take(n)
         .map(|p| {
-            let (hue, sat, v) = crate::material::hsv(p);
+            let (hue, sat, v) = hsv(p);
             let luma = (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0;
             Texel { v, sat, hue, luma, opaque: p[3] >= 128 }
         })
@@ -253,11 +250,11 @@ fn screens(w: usize, h: usize, px: &[Texel], mask: &mut [u8]) -> f32 {
         let nd = r.at.iter().filter(|a| dark(&px[a.0])).count();
         // Ink that is well inside the glass: a painted strip next to a shadow gap doesn't count.
         let bright: Vec<_> = r.at.iter().filter(|a| px[a.0].sat > 0.6 && px[a.0].v > 0.4).collect();
-        let inner = bright.iter().filter(|a| {
+        let well_inside = |a: &&&(usize, i32, i32)| {
             let (x, y) = (a.1 - s.x0, a.2 - s.y0);
             x > 0 && y > 0 && x + 1 < s.w as i32 && y + 1 < s.h as i32
-        });
-        let inner = inner.count();
+        };
+        let inner = bright.iter().filter(well_inside).count();
         let boxy = s.filled as f32 / (s.w * s.h) as f32;
         let vivid = bright.iter().filter(|a| px[a.0].v > 0.6).count();
         if vivid * 100 < size || striped(w, h, px, &r, &s) {
@@ -500,7 +497,7 @@ pub fn liquid(rgba: &[u8]) -> Option<Vec<u8>> {
     let mask: Vec<u8> = rgba
         .chunks_exact(4)
         .map(|p| {
-            let (hue, sat, v) = crate::material::hsv(p);
+            let (hue, sat, v) = hsv(p);
             let lit = p[3] >= 128 && sat > 0.75 && !(150.0..260.0).contains(&hue);
             hot += (lit && v > 0.65) as usize;
             if lit { (0.5 * smoothstep(0.4, 0.9, v) * 255.0) as u8 } else { 0 }

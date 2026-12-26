@@ -28,6 +28,8 @@
 //!
 //! Images here are straight-alpha sRGB values in 0..1.
 
+use crate::pixels::{smoothstep, sobel, to_linear, wrap, wrapped};
+
 /// RGBA image, sRGB-encoded channels in 0..1, straight alpha.
 #[derive(Debug, Clone)]
 pub struct Img {
@@ -58,10 +60,12 @@ impl Img {
     }
 
     fn idx(&self, x: isize, y: isize, wrap_y: bool) -> usize {
-        let (w, h) = (self.w as isize, self.h as isize);
-        let xx = x.rem_euclid(w);
-        let yy = if wrap_y { y.rem_euclid(h) } else { y.clamp(0, h - 1) };
-        (yy * w + xx) as usize
+        wrap(self.w, self.h, x, if wrap_y { y } else { y.clamp(0, self.h as isize - 1) })
+    }
+
+    /// One value per texel, in the first channel.
+    fn from_plane(w: usize, h: usize, v: impl IntoIterator<Item = f32>) -> Img {
+        Img { w, h, px: v.into_iter().map(|v| [v, 0.0, 0.0, 0.0]).collect() }
     }
 
     fn at(&self, x: isize, y: isize, wrap_y: bool) -> [f32; 4] {
@@ -76,15 +80,15 @@ impl Img {
         let q = [self.at(x0, y0, wrap_y), self.at(x0 + 1, y0, wrap_y), self.at(x0, y0 + 1, wrap_y), self.at(x0 + 1, y0 + 1, wrap_y)];
         std::array::from_fn(|k| (q[0][k] * (1.0 - tx) + q[1][k] * tx) * (1.0 - ty) + (q[2][k] * (1.0 - tx) + q[3][k] * tx) * ty)
     }
+
+    /// Bilinear sample (wrapping) where texel (x, y) of an image `f` times the size falls.
+    fn at_scaled(&self, x: usize, y: usize, f: usize) -> [f32; 4] {
+        self.bilinear((x as f32 + 0.5) / f as f32 - 0.5, (y as f32 + 0.5) / f as f32 - 0.5, true)
+    }
 }
 
 fn luma(p: [f32; 4]) -> f32 {
     0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]
-}
-
-fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 /// Fill the colour of transparent texels from their opaque neighbours (a few rings deep), so
@@ -96,9 +100,7 @@ pub fn bleed(img: &mut Img, wrap_y: bool) {
         return;
     }
     for _ in 0..16 {
-        let mut changed = false;
         let mut next = known.clone();
-        let snapshot = img.px.clone();
         for y in 0..img.h as isize {
             for x in 0..img.w as isize {
                 let i = img.idx(x, y, wrap_y);
@@ -110,7 +112,7 @@ pub fn bleed(img: &mut Img, wrap_y: bool) {
                     let j = img.idx(x + dx, y + dy, wrap_y);
                     if known[j] {
                         for k in 0..3 {
-                            acc[k] += snapshot[j][k];
+                            acc[k] += img.px[j][k];
                         }
                         n += 1.0;
                     }
@@ -119,14 +121,13 @@ pub fn bleed(img: &mut Img, wrap_y: bool) {
                     let a = img.px[i][3];
                     img.px[i] = [acc[0] / n, acc[1] / n, acc[2] / n, a];
                     next[i] = true;
-                    changed = true;
                 }
             }
         }
-        known = next;
-        if !changed {
+        if next == known {
             break;
         }
+        known = next;
     }
 }
 
@@ -391,10 +392,9 @@ fn upscale_colour(d: &Img, f: usize, detail: &Detail) -> Img {
 
 /// Mix `other` into `up` (both `f` times `src`) by a weight per source texel.
 fn blend(up: &mut Img, other: &Img, src: &Img, f: usize, weight: &[f32]) {
-    let wt = Img { w: src.w, h: src.h, px: weight.iter().map(|&v| [v, 0.0, 0.0, 0.0]).collect() };
+    let wt = Img::from_plane(src.w, src.h, weight.iter().copied());
     for (i, (o, q)) in up.px.iter_mut().zip(&other.px).enumerate() {
-        let (x, y) = (i % other.w, i / other.w);
-        let t = wt.bilinear((x as f32 + 0.5) / f as f32 - 0.5, (y as f32 + 0.5) / f as f32 - 0.5, true)[0];
+        let t = wt.at_scaled(i % other.w, i / other.w, f)[0];
         for k in 0..3 {
             o[k] += (q[k] - o[k]) * t;
         }
@@ -406,24 +406,39 @@ fn blend(up: &mut Img, other: &Img, src: &Img, f: usize, weight: &[f32]) {
 pub fn noisiness(img: &Img) -> Vec<f32> {
     let (w, h) = (img.w, img.h);
     let l: Vec<f32> = img.px.iter().map(|&p| luma(p)).collect();
-    let at = |x: isize, y: isize| l[(y.rem_euclid(h as isize) as usize) * w + x.rem_euclid(w as isize) as usize];
-    let n = w * h;
-    let (mut ext, mut jxx, mut jyy, mut jxy) = (vec![0f32; n], vec![0f32; n], vec![0f32; n], vec![0f32; n]);
-    for i in 0..n {
+    let at = wrapped(&l, w, h);
+    let is_extreme = |i: usize| {
         let (x, y) = ((i % w) as isize, (i / w) as isize);
         let c = l[i];
         let ring = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)].map(|(dx, dy)| at(x + dx, y + dy));
         let (lo, hi) = ring.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
-        ext[i] = (c > hi + 0.012 || c < lo - 0.012) as u32 as f32;
+        c > hi + 0.012 || c < lo - 0.012
+    };
+    let extremes: Vec<f32> = (0..w * h).map(|i| is_extreme(i) as u32 as f32).collect();
+    let extremes = blur(&extremes, w, h, 3);
+    coherence(&l, w, h, 3)
+        .into_iter()
+        .zip(extremes)
+        .map(|(c, ext)| smoothstep(NOISE_LO, NOISE_HI, ext) * (1.0 - smoothstep(0.4, 0.65, c.unwrap_or(1.0))))
+        .collect()
+}
+
+/// How far the gradients of a tiling plane share one direction around each texel (0..1), from
+/// its structure tensor blurred by `r`. `None` where there is no gradient at all.
+fn coherence(v: &[f32], w: usize, h: usize, r: usize) -> Vec<Option<f32>> {
+    let at = wrapped(v, w, h);
+    let n = w * h;
+    let (mut jxx, mut jyy, mut jxy) = (vec![0f32; n], vec![0f32; n], vec![0f32; n]);
+    for i in 0..n {
+        let (x, y) = ((i % w) as isize, (i / w) as isize);
         let (gx, gy) = (at(x + 1, y) - at(x - 1, y), at(x, y + 1) - at(x, y - 1));
         (jxx[i], jyy[i], jxy[i]) = (gx * gx, gy * gy, gx * gy);
     }
-    let [ext, jxx, jyy, jxy] = [ext, jxx, jyy, jxy].map(|v| blur(&v, w, h, 3));
+    let [jxx, jyy, jxy] = [jxx, jyy, jxy].map(|v| blur(&v, w, h, r));
     (0..n)
         .map(|i| {
             let tr = jxx[i] + jyy[i];
-            let coherence = if tr > 1e-9 { ((jxx[i] - jyy[i]).powi(2) + 4.0 * jxy[i] * jxy[i]).sqrt() / tr } else { 1.0 };
-            smoothstep(NOISE_LO, NOISE_HI, ext[i]) * (1.0 - smoothstep(0.4, 0.65, coherence))
+            (tr > 1e-9).then(|| ((jxx[i] - jyy[i]).powi(2) + 4.0 * jxy[i] * jxy[i]).sqrt() / tr)
         })
         .collect()
 }
@@ -476,7 +491,7 @@ fn dcci(src: &Img, passes: u32, wrap_y: bool) -> Img {
 }
 
 /// Average 2x2 blocks (plain, all channels).
-fn half(img: &Img) -> Img {
+pub(crate) fn half(img: &Img) -> Img {
     let (w, h) = (img.w / 2, img.h / 2);
     let mut px = Vec::with_capacity(w * h);
     for y in 0..h {
@@ -569,10 +584,6 @@ pub fn upscale_to(src: &Img, f: usize, snap: Snap, wrap_y: bool) -> Img {
     half(&hi)
 }
 
-fn to_linear(c: f32) -> f32 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-}
-
 fn to_srgb(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
@@ -620,7 +631,7 @@ pub fn back_project(up: &mut Img, src: &Img, f: usize) {
             for x in 0..up.w {
                 // Part per texel (exact), part spread so corrections don't draw squares.
                 let e0 = err.px[(y / f) * w + x / f];
-                let e1 = err.bilinear((x as f32 + 0.5) / f as f32 - 0.5, (y as f32 + 0.5) / f as f32 - 0.5, true);
+                let e1 = err.at_scaled(x, y, f);
                 let (lo, hi) = range[(y / f) * w + x / f];
                 let o = &mut up.px[y * w * f + x];
                 for k in 0..3 {
@@ -659,7 +670,7 @@ pub fn add_grain(up: &mut Img, src: &Img, f: usize, gain: f32) {
         return;
     }
     let act = blur(&hp.iter().map(|v| v.abs()).collect::<Vec<_>>(), w, h, 2);
-    let act = Img { w, h, px: act.into_iter().map(|a| [a, 0.0, 0.0, 0.0]).collect() };
+    let act = Img::from_plane(w, h, act);
     let uw = up.w;
     let mut block = vec![0f32; f * f];
     for y in 0..h {
@@ -673,7 +684,7 @@ pub fn add_grain(up: &mut Img, src: &Img, f: usize, gain: f32) {
             let mean = block.iter().sum::<f32>() / (f * f) as f32;
             for (i, b) in block.iter().enumerate() {
                 let (gx, gy) = (x * f + i % f, y * f + i / f);
-                let a = act.bilinear((gx as f32 + 0.5) / f as f32 - 0.5, (gy as f32 + 0.5) / f as f32 - 0.5, true)[0];
+                let a = act.at_scaled(gx, gy, f)[0];
                 let d = gain * (b - mean) * (a / rms).min(1.5);
                 let o = &mut up.px[gy * uw + gx];
                 // Multiplicative, so grain keeps the hue and vanishes in black; none on lamps.
@@ -881,7 +892,7 @@ pub fn enhance_sprite(src: &Img) -> Img {
 /// Upscale a 0..255 glow mask the same way as the lit parts of the texture (so it stays
 /// registered): hard contours, or whole texels with `pixels`.
 pub fn upscale_mask(w: usize, h: usize, mask: &[u8], f: usize, pixels: bool) -> Vec<u8> {
-    let img = Img { w, h, px: mask.iter().map(|&m| [m as f32 / 255.0, m as f32 / 255.0, m as f32 / 255.0, 1.0]).collect() };
+    let img = Img { w, h, px: mask.iter().map(|&m| m as f32 / 255.0).map(|v| [v, v, v, 1.0]).collect() };
     let up = if pixels { nearest(&img, f) } else { upscale_to(&img, f, Snap::Hard(0.0), true) };
     up.px.iter().map(|p| (p[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect()
 }
@@ -936,29 +947,13 @@ pub fn height_map(img: &Img, gate: f32) -> Vec<f32> {
     let b3 = blur(&l, w, h, r(14.0));
     // Edge coherence from the smoothed structure tensor: 1 along straight seams and panel
     // edges, low on blotches and speckle. Relief is kept where structure is coherent.
-    let at = |x: isize, y: isize| b1[(y.rem_euclid(h as isize) as usize) * w + x.rem_euclid(w as isize) as usize];
-    let (mut jxx, mut jyy, mut jxy) = (vec![0f32; l.len()], vec![0f32; l.len()], vec![0f32; l.len()]);
-    for y in 0..h as isize {
-        for x in 0..w as isize {
-            let gx = at(x + 1, y) - at(x - 1, y);
-            let gy = at(x, y + 1) - at(x, y - 1);
-            let i = y as usize * w + x as usize;
-            jxx[i] = gx * gx;
-            jyy[i] = gy * gy;
-            jxy[i] = gx * gy;
-        }
-    }
-    let (jxx, jyy, jxy) = (blur(&jxx, w, h, r(3.0)), blur(&jyy, w, h, r(3.0)), blur(&jxy, w, h, r(3.0)));
-    let coherence = |i: usize| {
-        let tr = jxx[i] + jyy[i];
-        if tr <= 1e-9 {
-            return 0.0;
-        }
-        let d = ((jxx[i] - jyy[i]).powi(2) + 4.0 * jxy[i] * jxy[i]).sqrt();
-        (d / tr).powi(2)
-    };
+    let straight = coherence(&b1, w, h, r(3.0));
     let mut hm: Vec<f32> = (0..l.len())
-        .map(|i| ((0.6 - 0.3 * coarse) * (b1[i] - b2[i]) + (b2[i] - b3[i])) * (1.0 - gate + gate * smoothstep(0.3, 0.75, coherence(i))))
+        .map(|i| {
+            let relief = (0.6 - 0.3 * coarse) * (b1[i] - b2[i]) + (b2[i] - b3[i]);
+            let coherent = straight[i].map_or(0.0, |c| c.powi(2));
+            relief * (1.0 - gate + gate * smoothstep(0.3, 0.75, coherent))
+        })
         .collect();
     let mut mags: Vec<f32> = hm.iter().map(|v| v.abs()).collect();
     mags.sort_by(f32::total_cmp);
@@ -979,13 +974,12 @@ pub const HEIGHT_THRESHOLD: f32 = 0.4;
 /// map, as RGBA8 with the height in alpha. `strength` is the slope gain: 0 is flat.
 pub fn normal_map(hm: &[f32], w: usize, h: usize, strength: f32) -> Vec<u8> {
     let s = strength * w.max(h) as f32 / 512.0;
-    let at = |x: isize, y: isize| hm[(y.rem_euclid(h as isize) as usize) * w + x.rem_euclid(w as isize) as usize];
+    let at = wrapped(hm, w, h);
     let mut out = Vec::with_capacity(w * h * 4);
     for y in 0..h as isize {
         for x in 0..w as isize {
-            // Sobel, per texel.
-            let gx = (at(x + 1, y - 1) + 2.0 * at(x + 1, y) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2.0 * at(x - 1, y) - at(x - 1, y + 1)) / 8.0;
-            let gy = (at(x - 1, y + 1) + 2.0 * at(x, y + 1) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2.0 * at(x, y - 1) - at(x + 1, y - 1)) / 8.0;
+            let (gx, gy) = sobel(&at, x, y);
+            let (gx, gy) = (gx / 8.0, gy / 8.0);
             // Height rising to the right tilts the normal left; rising downward (image y)
             // tilts it up the image, which is +y here.
             let n = [-gx * s, gy * s, 1.0];
