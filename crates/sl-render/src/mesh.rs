@@ -159,19 +159,6 @@ pub fn world_to_map(p: Vec3) -> [f64; 3] {
     [p.x as f64 * s, -p.z as f64 * s, p.y as f64 * s]
 }
 
-/// Linear colour of a surface lit by its static light: material colour times light intensity and
-/// colour, plus emissive. For tools that want one flat colour per surface; the renderer itself
-/// keeps these terms apart.
-pub fn surface_color(level: &Level, surface: Option<&Surface>) -> [f32; 3] {
-    let Some(s) = surface else { return FALLBACK_COLOR };
-    let Some(mat) = level.materials.get(s.material as usize) else { return FALLBACK_COLOR };
-    let (intensity, lcol) = match s.light.and_then(|l| level.lights.get(l as usize)) {
-        Some(l) => (l.intensity, l.color),
-        None => (1.0, [1.0; 3]),
-    };
-    std::array::from_fn(|i| mat.color[i] * intensity * lcol[i] + mat.emissive[i])
-}
-
 /// Footprint of a cell, map units.
 pub(crate) fn cell_points(level: &Level, cell: &Cell) -> Vec<Vec2> {
     cell.verts
@@ -217,7 +204,7 @@ impl LevelMesh {
     }
 
     /// `material_layer[m]` is the texture array layer of material `m`, if it has one.
-    pub fn build_textured(level: &Level, material_layer: &[Option<u32>]) -> LevelMesh {
+    pub(crate) fn build_textured(level: &Level, material_layer: &[Option<u32>]) -> LevelMesh {
         LevelMesh::build_with(level, material_layer, &[])
     }
 

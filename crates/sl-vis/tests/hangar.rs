@@ -1,4 +1,4 @@
-//! Independent portal ray walk adapted from examples/dbgray.rs.
+//! Independent portal ray walk, written separately from the crate's own.
 use glam::{DVec2, DVec3};
 use sl_map::{Level, UNITS};
 use sl_vis::{Camera, visible};

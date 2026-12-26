@@ -801,7 +801,6 @@ pub struct Renderer {
     lights: Vec<Light>,
     light_data: Vec<[f32; 4]>,
     bloom: Bloom,
-    texture_layers: (u32, u32),
     targets: Option<Targets>,
     /// Billboards for `Level::props`; `None` when there are none to draw.
     props: Option<props::Props>,
@@ -1198,7 +1197,6 @@ impl Renderer {
             lights: shader_lights(level),
             light_data: Vec::new(),
             bloom: Bloom::new(device),
-            texture_layers,
             targets: None,
             props,
             debug_output: DebugOutput::Shaded,
@@ -1515,15 +1513,6 @@ impl Renderer {
     /// brighter than SDR white).
     pub fn hdr_output(&self) -> bool {
         self.output_format == wgpu::TextureFormat::Rgba16Float
-    }
-
-    pub fn cell_count(&self) -> usize {
-        self.cell_ranges.len()
-    }
-
-    /// (texture array layers, layer edge in texels).
-    pub fn texture_layers(&self) -> (u32, u32) {
-        self.texture_layers
     }
 
     /// Select what the next [`Renderer::render`] calls write. With anything but
@@ -1912,9 +1901,6 @@ impl Renderer {
         }
     }
 }
-
-/// Map units per world unit, re-exported for callers converting positions.
-pub const MAP_UNITS: i32 = UNITS;
 
 #[cfg(test)]
 mod tests {
