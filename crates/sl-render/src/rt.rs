@@ -10,6 +10,7 @@
 //! platforms keep their rest-pose shadows.
 
 use crate::mesh::{INFO_ALPHA_TEST, INFO_BLEND, INFO_MODE_SHIFT, LevelMesh, MODE_SKY};
+use crate::lights;
 use glam::Vec2;
 use sl_map::Level;
 use wgpu::util::DeviceExt;
@@ -34,28 +35,17 @@ pub fn overlap_layers(level: &Level) -> (Vec<u8>, Vec<u8>) {
 /// For every cell, the cells it shares space with; `heights` gives a cell's floor and ceiling.
 pub(crate) fn overlaps(level: &Level, heights: &dyn Fn(usize) -> (i32, i32)) -> Vec<Vec<usize>> {
     let n = level.cells.len();
-    let polys: Vec<Vec<Vec2>> = level
-        .cells
-        .iter()
-        .map(|c| c.verts.iter().map(|&v| level.vertices.get(v as usize).map_or(Vec2::ZERO, |p| Vec2::new(p[0] as f32, p[1] as f32))).collect())
-        .collect();
-    let bbox: Vec<(Vec2, Vec2)> = polys.iter().map(|p| p.iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(lo, hi), q| (lo.min(*q), hi.max(*q)))).collect();
+    let polys: Vec<Vec<Vec2>> = level.cells.iter().map(|c| lights::cell_points(level, c)).collect();
+    let bbox: Vec<(Vec2, Vec2)> = polys.iter().map(|p| lights::bounds(p.iter().copied())).collect();
     // Separating axis test with a tolerance, so cells sharing an edge do not count.
+    let extent = |poly: &[Vec2], ax: Vec2| poly.iter().map(|p| ax.dot(*p)).fold((f32::MAX, f32::MIN), |(lo, hi), d| (lo.min(d), hi.max(d)));
     let separated = |a: &[Vec2], b: &[Vec2]| -> bool {
         for poly in [a, b] {
             let m = poly.len();
             for i in 0..m {
                 let e = poly[(i + 1) % m] - poly[i];
                 let ax = Vec2::new(-e.y, e.x).normalize_or_zero();
-                let (mut a0, mut a1, mut b0, mut b1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
-                for p in a {
-                    let d = ax.dot(*p);
-                    (a0, a1) = (a0.min(d), a1.max(d));
-                }
-                for p in b {
-                    let d = ax.dot(*p);
-                    (b0, b1) = (b0.min(d), b1.max(d));
-                }
+                let ((a0, a1), (b0, b1)) = (extent(a, ax), extent(b, ax));
                 if a1 <= b0 + 4.0 || b1 <= a0 + 4.0 {
                     return true;
                 }
@@ -101,9 +91,12 @@ pub struct RayScene {
     pub prim_tris: Vec<u32>,
 }
 
+/// Positions, indices and mesh triangles of one layer (see [`shadow_geometry`]).
+pub(crate) type LayerGeometry = (Vec<[f32; 3]>, Vec<u32>, Vec<u32>);
+
 /// Positions and indices of the triangles that should cast shadows, for the cells in `layer`,
 /// and the mesh triangle (index into `mesh.indices` / 3) of each.
-pub fn shadow_geometry(mesh: &LevelMesh, layers: &[u8], layer: u8) -> (Vec<[f32; 3]>, Vec<u32>, Vec<u32>) {
+pub fn shadow_geometry(mesh: &LevelMesh, layers: &[u8], layer: u8) -> LayerGeometry {
     let mut pos = Vec::new();
     let mut idx = Vec::new();
     let mut tris = Vec::new();
@@ -141,9 +134,6 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, mesh: &LevelMesh, layer
     build_parts(device, queue, parts)
 }
 
-/// Positions, indices and mesh triangles of one layer (see [`shadow_geometry`]).
-pub(crate) type LayerGeometry = (Vec<[f32; 3]>, Vec<u32>, Vec<u32>);
-
 /// Acceleration structures from per-layer geometry (layer number is the instance's mask bit).
 pub(crate) fn build_parts(device: &wgpu::Device, queue: &wgpu::Queue, geometry: Vec<(u8, LayerGeometry)>) -> Option<RayScene> {
     if !device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
@@ -173,16 +163,11 @@ pub(crate) fn build_parts(device: &wgpu::Device, queue: &wgpu::Queue, geometry: 
         triangles += (idx.len() / 3) as u32;
         let first_prim = prim_tris.len() as u32;
         prim_tris.extend_from_slice(&tris);
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("shadow vertices"),
-            contents: bytemuck::cast_slice(&pos),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
-        let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("shadow indices"),
-            contents: bytemuck::cast_slice(&idx),
-            usage: wgpu::BufferUsages::BLAS_INPUT,
-        });
+        let input = |label, contents: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::BLAS_INPUT })
+        };
+        let vbuf = input("shadow vertices", bytemuck::cast_slice(&pos));
+        let ibuf = input("shadow indices", bytemuck::cast_slice(&idx));
         let size = wgpu::BlasTriangleGeometrySizeDescriptor {
             vertex_format: wgpu::VertexFormat::Float32x3,
             vertex_count: pos.len() as u32,
@@ -232,8 +217,8 @@ pub(crate) fn build_parts(device: &wgpu::Device, queue: &wgpu::Queue, geometry: 
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("acceleration structures") });
     enc.build_acceleration_structures(entries.iter(), std::iter::once(&tlas));
     queue.submit([enc.finish()]);
-    let layers_used = parts.len() as u32;
-    Some(RayScene { tlas, _blas: parts.into_iter().map(|p| p.blas).collect(), triangles, layers: layers_used, millis: t0.elapsed().as_secs_f64() * 1000.0, prim_tris })
+    let layers = parts.len() as u32;
+    Some(RayScene { tlas, _blas: parts.into_iter().map(|p| p.blas).collect(), triangles, layers, millis: t0.elapsed().as_secs_f64() * 1000.0, prim_tris })
 }
 
 #[cfg(test)]

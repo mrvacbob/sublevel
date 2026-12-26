@@ -35,7 +35,9 @@ use std::collections::HashMap;
 use glam::{Vec2, Vec3};
 use sl_map::{CellId, Level, SurfaceMode, UNITS};
 
-use crate::lights::{self, Sun};
+pub use crate::mesh::NO_LIGHT;
+pub(crate) use crate::lights::lum;
+use crate::lights::{self, Sun, max3};
 use crate::mesh::{INFO_LAYER_MASK, INFO_MODE_SHIFT, LevelMesh, MODE_LIQUID, MODE_SKY, NO_LAYER};
 use crate::textures::LevelTextures;
 
@@ -50,7 +52,6 @@ pub const MAX_EMITTERS: usize = 1 << 16;
 /// Most vertices of one emitter polygon (bigger polygons are split).
 pub const MAX_VERTS: usize = 8;
 pub const NO_CHART: u32 = u32::MAX;
-pub const NO_LIGHT: u32 = u32::MAX;
 /// Glow-mask texels are drawn at this multiple of their albedo (`Look::glow_gain`).
 const GLOW_GAIN: f32 = 2.0;
 /// Most glow emitters per polygon and mask blob (evenly thinned; the kept ones get the power).
@@ -71,15 +72,16 @@ const PIXEL_EPS: f32 = 0.006;
 /// Most hard emitters per cell (`GI_PIXEL_MAX` in scene_gi.wgsl).
 pub const PIXEL_MAX: usize = 6;
 
-/// Saturation kept in the light cast by guessed emitters, and by the sky.
+/// Saturation kept in the light cast by guessed emitters.
 pub const LIGHT_SATURATION: f32 = 0.2;
 
 pub fn lift(x: f32) -> f32 {
     LIFT + (1.0 - LIFT) * x
 }
 
-pub(crate) fn lum(c: [f32; 3]) -> f32 {
-    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+/// Tuning override from the environment.
+pub(crate) fn env_f32(name: &str, default: f32) -> f32 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 /// An explicit light fixture, trusted as given (the level format will carry these).
@@ -187,8 +189,7 @@ pub struct Atlas {
     pub height: u32,
     pub texel: f32,
     pub charts: Vec<Chart>,
-    /// Chart of each mesh polygon at build time ([`NO_CHART`]: none).
-    pub poly_chart: Vec<u32>,
+    /// Chart of each polygon key.
     by_key: HashMap<u64, u32>,
     /// Key of every build-mesh polygon.
     keys: Vec<u64>,
@@ -215,53 +216,53 @@ impl Atlas {
     /// [`Atlas::build`] with a finest texel size and a texel budget of the caller's choice.
     pub fn build_with(mesh: &LevelMesh, finest: f32, max_texels: usize) -> Option<Atlas> {
         let mut texel = finest;
-        loop {
-            if texel > MAX_TEXEL {
-                return None;
+        while texel <= MAX_TEXEL {
+            let atlas = Atlas::pack(mesh, texel, max_texels);
+            if atlas.is_some() {
+                return atlas;
             }
-            let mut charts: Vec<Chart> = (0..mesh.polys.len()).filter(|&pi| lightmapped(mesh, pi)).filter_map(|pi| Chart::new(mesh, pi, texel)).collect();
-            let total: usize = charts.iter().map(|c| (c.w * c.h) as usize).sum();
-            if total > max_texels {
-                texel *= 1.25;
-                continue;
-            }
-            let max_w = charts.iter().map(|c| c.w).max().unwrap_or(1);
-            let width = (((total as f32 * 1.1).sqrt() as u32).max(max_w).max(64)).div_ceil(64) * 64;
-            let mut order: Vec<usize> = (0..charts.len()).collect();
-            order.sort_by(|&a, &b| charts[b].h.cmp(&charts[a].h).then(charts[b].w.cmp(&charts[a].w)));
-            let (mut x, mut y, mut row) = (0u32, 0u32, 0u32);
-            for &k in &order {
-                let c = &mut charts[k];
-                if x + c.w > width {
-                    y += row;
-                    x = 0;
-                    row = 0;
-                }
-                c.off = [x, y];
-                x += c.w;
-                row = row.max(c.h);
-            }
-            let height = (y + row).max(1);
-            if width > MAX_ATLAS_DIM || height > MAX_ATLAS_DIM {
-                texel *= 1.25;
-                continue;
-            }
-            let mut poly_chart = vec![NO_CHART; mesh.polys.len()];
-            let mut by_key = HashMap::new();
-            for (k, c) in charts.iter().enumerate() {
-                poly_chart[c.poly] = k as u32;
-                by_key.insert(mesh.polys[c.poly].key, k as u32);
-            }
-            let keys = mesh.polys.iter().map(|p| p.key).collect();
-            return Some(Atlas { width, height, texel, charts, poly_chart, by_key, keys });
+            texel *= 1.25;
         }
+        None
+    }
+
+    /// Charts of `texel`-sized texels in rows, tallest first. `None` when they exceed the budget.
+    fn pack(mesh: &LevelMesh, texel: f32, max_texels: usize) -> Option<Atlas> {
+        let mut charts: Vec<Chart> = (0..mesh.polys.len()).filter(|&pi| lightmapped(mesh, pi)).filter_map(|pi| Chart::new(mesh, pi, texel)).collect();
+        let total: usize = charts.iter().map(|c| (c.w * c.h) as usize).sum();
+        if total > max_texels {
+            return None;
+        }
+        let max_w = charts.iter().map(|c| c.w).max().unwrap_or(1);
+        let width = (((total as f32 * 1.1).sqrt() as u32).max(max_w).max(64)).div_ceil(64) * 64;
+        let mut order: Vec<usize> = (0..charts.len()).collect();
+        order.sort_by_key(|&k| std::cmp::Reverse((charts[k].h, charts[k].w)));
+        let (mut x, mut y, mut row) = (0u32, 0u32, 0u32);
+        for k in order {
+            let c = &mut charts[k];
+            if x + c.w > width {
+                y += row;
+                x = 0;
+                row = 0;
+            }
+            c.off = [x, y];
+            x += c.w;
+            row = row.max(c.h);
+        }
+        let height = (y + row).max(1);
+        if width > MAX_ATLAS_DIM || height > MAX_ATLAS_DIM {
+            return None;
+        }
+        let by_key = charts.iter().enumerate().map(|(k, c)| (mesh.polys[c.poly].key, k as u32)).collect();
+        let keys = mesh.polys.iter().map(|p| p.key).collect();
+        Some(Atlas { width, height, texel, charts, by_key, keys })
     }
 
     /// Set `Vertex::lm` for every polygon of `mesh` (the build mesh, or a rebuilt one after moving
     /// geometry: polygons are matched by key and clamped to their old chart).
     pub fn assign(&self, mesh: &mut LevelMesh) {
         for p in &mesh.polys {
-            let chart = self.by_key.get(&p.key).map(|&k| &self.charts[k as usize]).filter(|c| c.n.dot(p.normal) > 0.99);
+            let chart = self.chart_of(p.key, p.normal).map(|k| &self.charts[k as usize]);
             for k in p.first..p.first + p.count {
                 let v = &mut mesh.vertices[k as usize];
                 v.lm = chart.map_or([-1.0, -1.0], |c| c.lm(Vec3::from(v.pos), self.texel));
@@ -349,9 +350,8 @@ pub fn chart_texels(mesh: &LevelMesh, atlas: &Atlas, c: &Chart, pi: usize, out: 
     let h = atlas.texel;
     let c = &Chart { poly: pi, d: Vec3::from(mesh.vertices[mesh.polys[pi].first as usize].pos).dot(c.n), ..c.clone() };
     let pts = poly2(mesh, c);
-    let area: f32 = (0..pts.len()).map(|i| pts[i].perp_dot(pts[(i + 1) % pts.len()])).sum();
-    let sign = area.signum();
-    let ctr = pts.iter().copied().sum::<Vec2>() / pts.len() as f32;
+    let sign = lights::signed_area2(&pts).signum();
+    let ctr = lights::centroid(&pts);
     let cell = mesh.polys[c.poly].cell;
     for j in 0..c.h {
         for i in 0..c.w {
@@ -405,37 +405,16 @@ pub fn f32_to_half(x: f32) -> u16 {
 /// ambient `amb` (linear rgb), blended with its portal neighbours' over [`AMB_BLEND`] so cell
 /// boundaries never show, slightly stronger on up-facing surfaces (light from above).
 /// `texels`: (atlas index, cell, position, normal).
-pub fn ambient_texels(level: &Level, texels: &[(u32, u32, Vec3, Vec3)], amb: &[[f32; 3]], width: u32, height: u32) -> Vec<[u16; 4]> {
+pub fn ambient_texels(level: &Level, texels: impl IntoIterator<Item = (u32, u32, Vec3, Vec3)>, amb: &[[f32; 3]], width: u32, height: u32) -> Vec<[u16; 4]> {
     let mut out = vec![[0u16; 4]; (width * height) as usize];
-    let ncell = level.cells.len();
-    if amb.iter().all(|a| a.iter().all(|&x| x <= 0.0)) {
+    let zero = |a: &[f32; 3]| a.iter().all(|&x| x <= 0.0);
+    if amb.iter().all(zero) {
         return out;
     }
     let u = UNITS as f32;
     let pts: Vec<Vec<Vec2>> = level.cells.iter().map(|c| lights::cell_points(level, c).into_iter().map(|p| p / u).collect()).collect();
     let span: Vec<(f32, f32)> = level.cells.iter().map(|c| (c.floor_h as f32 / u, c.ceil_h as f32 / u)).collect();
-    let bounds: Vec<(Vec2, Vec2)> = pts.iter().map(|p| p.iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(lo, hi), q| (lo.min(*q), hi.max(*q)))).collect();
-    // Portal neighbours within reach (bounding boxes), breadth first.
-    let near: Vec<Vec<usize>> = (0..ncell)
-        .map(|c| {
-            let mut seen = vec![c];
-            let mut k = 0;
-            while k < seen.len() && seen.len() < 24 {
-                let a = seen[k];
-                k += 1;
-                for nb in level.cells[a].edges.iter().filter_map(|e| e.neighbor).map(|n| n as usize) {
-                    if nb >= ncell || seen.contains(&nb) || pts[nb].len() < 3 {
-                        continue;
-                    }
-                    let gap = (bounds[nb].0 - bounds[c].1).max(bounds[c].0 - bounds[nb].1).max(Vec2::ZERO).length();
-                    if gap < AMB_BLEND {
-                        seen.push(nb);
-                    }
-                }
-            }
-            seen
-        })
-        .collect();
+    let near = blend_neighbours(level, &pts);
     let dist = |j: usize, p: Vec3| -> f32 {
         let q = Vec2::new(p.x, -p.z);
         let poly = &pts[j];
@@ -445,8 +424,7 @@ pub fn ambient_texels(level: &Level, texels: &[(u32, u32, Vec3, Vec3)], amb: &[[
         let dy = (span[j].0 - p.y).max(p.y - span[j].1).max(0.0);
         (d2 * d2 + dy * dy).sqrt()
     };
-    let zero = |a: &[f32; 3]| a.iter().all(|&x| x <= 0.0);
-    for &(index, cell, pos, normal) in texels {
+    for (index, cell, pos, normal) in texels {
         let c = cell as usize;
         let Some(cand) = near.get(c) else { continue };
         if cand.iter().all(|&j| zero(&amb[j])) {
@@ -467,10 +445,37 @@ pub fn ambient_texels(level: &Level, texels: &[(u32, u32, Vec3, Vec3)], amb: &[[
         }
         let dirk = 0.85 + 0.15 * normal.y;
         if let Some(o) = out.get_mut(index as usize) {
-            *o = [f32_to_half(sa[0] / sw * dirk), f32_to_half(sa[1] / sw * dirk), f32_to_half(sa[2] / sw * dirk), 0];
+            let [r, g, b] = sa.map(|x| f32_to_half(x / sw * dirk));
+            *o = [r, g, b, 0];
         }
     }
     out
+}
+
+/// Per cell (footprints `pts`, world units): itself and the cells reached through portals whose
+/// bounding boxes are within [`AMB_BLEND`], breadth first.
+fn blend_neighbours(level: &Level, pts: &[Vec<Vec2>]) -> Vec<Vec<usize>> {
+    let bounds: Vec<(Vec2, Vec2)> = pts.iter().map(|p| lights::bounds(p.iter().copied())).collect();
+    (0..pts.len())
+        .map(|c| {
+            let mut seen = vec![c];
+            let mut k = 0;
+            while k < seen.len() && seen.len() < 24 {
+                let a = seen[k];
+                k += 1;
+                for nb in level.cells[a].edges.iter().filter_map(|e| e.neighbor).map(|n| n as usize) {
+                    if nb >= pts.len() || seen.contains(&nb) || pts[nb].len() < 3 {
+                        continue;
+                    }
+                    let gap = (bounds[nb].0 - bounds[c].1).max(bounds[c].0 - bounds[nb].1).max(Vec2::ZERO).length();
+                    if gap < AMB_BLEND {
+                        seen.push(nb);
+                    }
+                }
+            }
+            seen
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -520,6 +525,11 @@ impl AreaEmitter {
         let area = (1..verts.len() - 1).map(|k| (verts[k] - verts[0]).cross(verts[k + 1] - verts[0]).length() * 0.5).sum();
         let radius = verts.iter().map(|v| (*v - center).length()).fold(0.0, f32::max);
         AreaEmitter { verts, sphere: 0.0, center, normal, radiance, scale: 1.0, light, cell, area, radius, range: 1.0, kind, inv_ref: 1.0 }
+    }
+
+    /// Fixtures are used as given; everything else is a guess the fit may scale.
+    fn trusted(&self) -> bool {
+        self.kind == EmitterKind::Fixture
     }
 
     fn power(&self) -> f32 {
@@ -655,36 +665,9 @@ pub struct GiTex {
 
 impl GiTex {
     pub fn new(level: &Level, textures: &LevelTextures, material_layer: &[Option<u32>]) -> GiTex {
-        let blobs = (0..textures.images.len())
-            .map(|i| match textures.glow.get(i).and_then(|g| g.as_ref()) {
-                Some(g) => lights::glow_blobs(g, &textures.images[i]),
-                None => Vec::new(),
-            })
-            .collect();
         let sky_layer = crate::sky_material_layer(level, material_layer).filter(|&l| (l as usize) < textures.images.len());
-        GiTex { albedo: mean_albedo(textures), blobs, sky: sky_layer.map(|l| textures.images[l as usize].clone()), sky_layer }
+        GiTex { albedo: lights::mean_albedo(textures), blobs: lights::texture_blobs(textures), sky: sky_layer.map(|l| textures.images[l as usize].clone()), sky_layer }
     }
-}
-
-/// Mean linear albedo of every texture image.
-fn mean_albedo(textures: &LevelTextures) -> Vec<[f32; 3]> {
-    let lut = lights::lut();
-    textures
-        .images
-        .iter()
-        .map(|img| {
-            let mut c = [0f64; 3];
-            let step = ((img.width * img.height) as usize / 4096).max(1);
-            let mut n = 0;
-            for p in img.rgba.chunks_exact(4).step_by(step) {
-                for k in 0..3 {
-                    c[k] += lut[p[k] as usize] as f64;
-                }
-                n += 1;
-            }
-            c.map(|v| (v / n.max(1) as f64) as f32)
-        })
-        .collect()
 }
 
 /// Split a convex polygon into fans of at most [`MAX_VERTS`] vertices.
@@ -704,17 +687,19 @@ pub(crate) fn split(verts: &[Vec3]) -> Vec<Vec<Vec3>> {
     out
 }
 
+/// Texture layer in a vertex's `info`, when `gt` has its albedo.
+fn albedo_layer(info: u32, gt: &GiTex) -> Option<usize> {
+    let layer = info & INFO_LAYER_MASK;
+    (layer != NO_LAYER && (layer as usize) < gt.albedo.len()).then_some(layer as usize)
+}
+
 /// Per mesh triangle: (albedo, chart or [`NO_CHART`]), for bounce hits.
 fn tri_albedo(mesh: &LevelMesh, atlas: &Atlas, gt: &GiTex) -> Vec<([f32; 3], u32)> {
     let mut out = vec![([0.0; 3], NO_CHART); mesh.indices.len() / 3];
     for p in &mesh.polys {
         let v = &mesh.vertices[p.first as usize];
-        let layer = v.info & INFO_LAYER_MASK;
-        let albedo = match (layer != NO_LAYER).then(|| gt.albedo.get(layer as usize)).flatten() {
-            Some(a) => *a,
-            None => v.color,
-        };
-        let chart = atlas.by_key.get(&p.key).copied().filter(|&k| atlas.charts[k as usize].n.dot(p.normal) > 0.99).unwrap_or(NO_CHART);
+        let albedo = albedo_layer(v.info, gt).map_or(v.color, |l| gt.albedo[l]);
+        let chart = atlas.chart_of(p.key, p.normal).unwrap_or(NO_CHART);
         let t0 = p.first_index / 3;
         for t in t0..t0 + p.count.saturating_sub(2) {
             if let Some(slot) = out.get_mut(t as usize) {
@@ -728,7 +713,6 @@ fn tri_albedo(mesh: &LevelMesh, atlas: &Atlas, gt: &GiTex) -> Vec<([f32; 3], u32
 /// The level's own light sources as area emitters (gain 1): `fixtures`, emissive surfaces and
 /// liquids, glow-mask blobs. Counts them in `stats`.
 pub(crate) fn extract_emitters(level: &Level, mesh: &LevelMesh, gt: &GiTex, fixtures: &[Fixture], stats: &mut GiStats) -> Vec<AreaEmitter> {
-    let albedo_img = &gt.albedo;
     let mut emitters: Vec<AreaEmitter> = Vec::new();
     for f in fixtures {
         let r = f.radius.max(0.02);
@@ -749,8 +733,7 @@ pub(crate) fn extract_emitters(level: &Level, mesh: &LevelMesh, gt: &GiTex, fixt
         });
         stats.fixtures += 1;
     }
-    let blobs = &gt.blobs;
-    for p in mesh.polys.iter() {
+    for p in &mesh.polys {
         if emitters.len() >= MAX_EMITTERS {
             break;
         }
@@ -762,15 +745,14 @@ pub(crate) fn extract_emitters(level: &Level, mesh: &LevelMesh, gt: &GiTex, fixt
             continue;
         }
         let verts: Vec<Vec3> = (p.first..p.first + p.count).map(|k| Vec3::from(mesh.vertices[k as usize].pos)).collect();
-        let light = if v0.light == crate::mesh::NO_LIGHT { NO_LIGHT } else { v0.light };
-        let cell = p.cell;
+        let (light, cell) = (v0.light, p.cell);
         if mode == MODE_LIQUID {
             // Up-facing surface of lava or an emissive medium.
             if p.normal.y < 0.5 {
                 continue;
             }
             let Some(med) = level.cells.get(cell as usize).and_then(|c| c.medium).and_then(|m| level.media.get(m as usize)) else { continue };
-            let mat_em = med.material.and_then(|m| level.materials.get(m as usize)).map_or(0.0, |m| m.emissive[0].max(m.emissive[1]).max(m.emissive[2]));
+            let mat_em = med.material.and_then(|m| level.materials.get(m as usize)).map_or(0.0, |m| max3(m.emissive));
             if med.kind != "lava" && mat_em <= 0.01 {
                 continue;
             }
@@ -782,13 +764,12 @@ pub(crate) fn extract_emitters(level: &Level, mesh: &LevelMesh, gt: &GiTex, fixt
             }
             continue;
         }
-        let layer = (v0.info & INFO_LAYER_MASK != NO_LAYER).then_some(v0.info & INFO_LAYER_MASK).filter(|&l| (l as usize) < gt.albedo.len());
         let Some(mat) = level.materials.get(v0.material as usize) else { continue };
-        let em = mat.emissive;
-        if em[0].max(em[1]).max(em[2]) > 0.25 {
+        let layer = albedo_layer(v0.info, gt);
+        if max3(mat.emissive) > 0.25 {
             // Emissive surface: its polygon is the light.
-            let tex = layer.map_or([1.0; 3], |l| albedo_img[l as usize]);
-            let rad: [f32; 3] = std::array::from_fn(|k| em[k] * tex[k]);
+            let tex = layer.map_or([1.0; 3], |l| gt.albedo[l]);
+            let rad: [f32; 3] = std::array::from_fn(|k| mat.emissive[k] * tex[k]);
             if lum(rad) > 0.02 {
                 for part in split(&verts) {
                     emitters.push(AreaEmitter::polygon(part, p.normal, rad, light, cell, EmitterKind::Surface));
@@ -797,66 +778,256 @@ pub(crate) fn extract_emitters(level: &Level, mesh: &LevelMesh, gt: &GiTex, fixt
                 continue;
             }
         }
-        // Glow-mask blobs: a small quad per texture repeat that lands on the polygon.
-        let Some(l) = layer.filter(|&l| !blobs[l as usize].is_empty()) else { continue };
+        let Some(blobs) = layer.map(|l| &gt.blobs[l]).filter(|b| !b.is_empty()) else { continue };
         let uvs: Vec<Vec2> = (p.first..p.first + p.count).map(|k| Vec2::from(mesh.vertices[k as usize].uv)).collect();
-        // Affine uv -> world from the best-conditioned corner.
-        let (du1, du2, dp1, dp2) = (uvs[1] - uvs[0], uvs[2] - uvs[0], verts[1] - verts[0], verts[2] - verts[0]);
-        let det = du1.perp_dot(du2);
-        if det.abs() < 1e-6 {
-            continue;
-        }
-        // p = p0 + a * dpdu + b * dpdv with [du1; du2] [dpdu; dpdv] = [dp1; dp2].
-        let dpdu = (dp1 * du2.y - dp2 * du1.y) / det;
-        let dpdv = (dp2 * du1.x - dp1 * du2.x) / det;
-        let to_world = |uv: Vec2| verts[0] + dpdu * (uv.x - uvs[0].x) + dpdv * (uv.y - uvs[0].y);
-        let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
-        for q in &uvs {
-            lo = lo.min(*q);
-            hi = hi.max(*q);
-        }
-        if (hi - lo).x * (hi - lo).y > 4096.0 {
-            continue;
-        }
-        let area_uv: f32 = (0..uvs.len()).map(|i| uvs[i].perp_dot(uvs[(i + 1) % uvs.len()])).sum();
-        let sign = area_uv.signum();
-        for b in &blobs[l as usize] {
-            let mut found = Vec::new();
-            for iv in lo.y.floor() as i32..=hi.y.ceil() as i32 {
-                for iu in lo.x.floor() as i32..=hi.x.ceil() as i32 {
-                    let q = Vec2::new(iu as f32 + b.uv.x, iv as f32 + b.uv.y);
-                    if inside2(&uvs, sign, q, 0.0) {
-                        found.push(q);
-                    }
-                }
-            }
-            let total = found.len();
-            if total == 0 {
-                continue;
-            }
-            let keep = total.min(MAX_GLOW_PER_POLY);
-            let share = total as f32 / keep as f32;
-            // Mean albedo under the mask (the blob colour is normalised).
-            let l0 = lum(b.color).max(1e-3);
-            let rad = b.color.map(|c| c * b.luma / l0 * GLOW_GAIN * share);
-            let half = 0.5 * b.area.max(0.0004).sqrt();
-            let (au, av) = (dpdu * half, dpdv * half);
-            for k in 0..keep {
-                let q = found[(k * total + total / 2) / keep];
-                let c = to_world(q);
-                let mut quad = vec![c - au - av, c + au - av, c + au + av, c - au + av];
-                // Wind counter-clockwise seen from the front.
-                if (quad[1] - quad[0]).cross(quad[2] - quad[0]).dot(p.normal) < 0.0 {
-                    quad.reverse();
-                }
-                if emitters.len() < MAX_EMITTERS {
-                    emitters.push(AreaEmitter::polygon(quad, p.normal, rad, light, cell, EmitterKind::Glow));
-                    stats.glows += 1;
-                }
-            }
+        for (quad, rad) in glow_quads(&verts, &uvs, p.normal, blobs).into_iter().take(MAX_EMITTERS - emitters.len()) {
+            emitters.push(AreaEmitter::polygon(quad, p.normal, rad, light, cell, EmitterKind::Glow));
+            stats.glows += 1;
         }
     }
     emitters
+}
+
+/// Glow-mask blobs on a polygon: a small quad (and its radiance) per texture repeat that lands
+/// on it, at most [`MAX_GLOW_PER_POLY`] per blob.
+fn glow_quads(verts: &[Vec3], uvs: &[Vec2], normal: Vec3, blobs: &[lights::Blob]) -> Vec<(Vec<Vec3>, [f32; 3])> {
+    let mut out = Vec::new();
+    // Affine uv -> world from the first corner:
+    // p = p0 + a * dpdu + b * dpdv with [du1; du2] [dpdu; dpdv] = [dp1; dp2].
+    let (du1, du2, dp1, dp2) = (uvs[1] - uvs[0], uvs[2] - uvs[0], verts[1] - verts[0], verts[2] - verts[0]);
+    let det = du1.perp_dot(du2);
+    if det.abs() < 1e-6 {
+        return out;
+    }
+    let dpdu = (dp1 * du2.y - dp2 * du1.y) / det;
+    let dpdv = (dp2 * du1.x - dp1 * du2.x) / det;
+    let to_world = |uv: Vec2| verts[0] + dpdu * (uv.x - uvs[0].x) + dpdv * (uv.y - uvs[0].y);
+    let (lo, hi) = lights::bounds(uvs.iter().copied());
+    if (hi - lo).x * (hi - lo).y > 4096.0 {
+        return out;
+    }
+    let sign = lights::signed_area2(uvs).signum();
+    for b in blobs {
+        let mut found = Vec::new();
+        for iv in lo.y.floor() as i32..=hi.y.ceil() as i32 {
+            for iu in lo.x.floor() as i32..=hi.x.ceil() as i32 {
+                let q = Vec2::new(iu as f32 + b.uv.x, iv as f32 + b.uv.y);
+                if inside2(uvs, sign, q, 0.0) {
+                    found.push(q);
+                }
+            }
+        }
+        let total = found.len();
+        if total == 0 {
+            continue;
+        }
+        let keep = total.min(MAX_GLOW_PER_POLY);
+        let share = total as f32 / keep as f32;
+        // Mean albedo under the mask (the blob colour is normalised).
+        let l0 = lum(b.color).max(1e-3);
+        let rad = b.color.map(|c| c * b.luma / l0 * GLOW_GAIN * share);
+        let half = 0.5 * b.area.max(0.0004).sqrt();
+        let (au, av) = (dpdu * half, dpdv * half);
+        for k in 0..keep {
+            let c = to_world(found[(k * total + total / 2) / keep]);
+            let mut quad = vec![c - au - av, c + au - av, c + au + av, c - au + av];
+            // Wind counter-clockwise seen from the front.
+            if (quad[1] - quad[0]).cross(quad[2] - quad[0]).dot(normal) < 0.0 {
+                quad.reverse();
+            }
+            out.push((quad, rad));
+        }
+    }
+    out
+}
+
+/// Mean luminance of the panorama over the upper hemisphere (as the bounce rays see it, before
+/// the sky gain).
+fn sky_luminance(img: &crate::textures::Image) -> f32 {
+    let lut = lights::lut();
+    let n = ((img.height / 2).max(1) * img.width) as usize;
+    let sum: f64 = img.rgba.chunks_exact(4).take(n).map(|p| lum([lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize]]) as f64).sum();
+    (sum / n as f64) as f32
+}
+
+/// Median of `(value, weight)` pairs by weight.
+pub(crate) fn weighted_median(mut values: Vec<(f32, f32)>) -> Option<f32> {
+    values.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: f32 = values.iter().map(|v| v.1).sum();
+    let mut acc = 0.0;
+    for v in &values {
+        acc += v.1;
+        if acc >= 0.5 * total {
+            return Some(v.0);
+        }
+    }
+    values.last().map(|v| v.0)
+}
+
+/// Emitters against the cells' sample points, while strengths are fitted and lists are made.
+struct Fit {
+    /// Per cell: sample points (position, normal) and their weights.
+    samp: Vec<Vec<(Vec3, Vec3)>>,
+    weights: Vec<Vec<f32>>,
+    /// Per cell: the light to reach (lifted), and floor area.
+    target: Vec<f32>,
+    area: Vec<f32>,
+    /// Cells the fit counts: with samples, not under sky.
+    lit_cells: Vec<usize>,
+    /// Per cell: emitters in range, and the mean light of each at scale 1.
+    lists: Vec<Vec<u32>>,
+    units: Vec<Vec<f32>>,
+}
+
+impl Fit {
+    /// Enter every emitter into the lists of the cells in range whose rays see the emitter's
+    /// overlap layer; what is in the way is up to the shadow rays. (No portal walk: a list that
+    /// changes from one cell to the next would draw the cell boundary into the light.)
+    fn fill_lists(&mut self, level: &Level, pts_of: &[Vec<Vec2>], emitters: &[AreaEmitter]) {
+        let (layer, ray_mask) = crate::rt::overlap_layers(level);
+        let bounds: Vec<(Vec3, Vec3)> = level
+            .cells
+            .iter()
+            .zip(pts_of)
+            .map(|(c, pts)| {
+                pts.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), &p| (lo.min(lights::w3(p, c.floor_h as f32)), hi.max(lights::w3(p, c.ceil_h as f32))))
+            })
+            .collect();
+        let reaches = |e: &AreaEmitter, c: usize| -> bool {
+            let start = e.cell as usize;
+            if c == start {
+                return true;
+            }
+            let (lo, hi) = bounds[c];
+            if ray_mask[c] & (1 << layer[start]) == 0 || lo.x > hi.x {
+                return false;
+            }
+            let near = e.center.clamp(lo, hi);
+            if (near - e.center).length() - e.radius >= e.range {
+                return false;
+            }
+            // Some corner of the cell in front of a one-sided emitter.
+            e.sphere != 0.0 || (0..8).any(|k| {
+                let q = Vec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z });
+                (q - e.center).dot(e.normal) > -0.02
+            })
+        };
+        for (i, e) in emitters.iter().enumerate().filter(|(_, e)| (e.cell as usize) < bounds.len()) {
+            for c in (0..bounds.len()).filter(|&c| reaches(e, c)) {
+                let unit = self.samp[c].iter().zip(&self.weights[c]).map(|((x, n), w)| w * unit_light(e, *x, *n)).sum::<f32>() * lum(e.radiance);
+                self.lists[c].push(i as u32);
+                self.units[c].push(unit);
+            }
+        }
+    }
+
+    /// Mean unshadowed direct light in cell `c`, guessed emitters times `gain`.
+    fn direct(&self, emitters: &[AreaEmitter], c: usize, gain: f32) -> f32 {
+        let k = |e: &AreaEmitter| if e.trusted() { 1.0 } else { gain * e.scale };
+        self.lists[c].iter().zip(&self.units[c]).map(|(&i, u)| u * k(&emitters[i as usize])).sum()
+    }
+
+    /// Scale the guessed emitters: one gain for all, then a bounded correction for each. Returns
+    /// the gain.
+    fn scale_emitters(&self, emitters: &mut [AreaEmitter]) -> f32 {
+        let mut logs: Vec<(f32, f32)> = Vec::new();
+        for &c in &self.lit_cells {
+            let trusted = self.direct(emitters, c, 0.0);
+            let guess = self.direct(emitters, c, 1.0) - trusted;
+            let want = DIRECT_SHARE * self.target[c] - trusted;
+            if guess > 1e-4 && want > 0.01 {
+                logs.push(((want / guess).ln(), self.area[c]));
+            }
+        }
+        let gain = weighted_median(logs).map_or(1.0, |m| m.exp().clamp(0.25, 24.0));
+        for e in emitters.iter_mut().filter(|e| !e.trusted()) {
+            e.scale = gain;
+        }
+        for _ in 0..16 {
+            let mut num = vec![0f32; emitters.len()];
+            let mut den = vec![0f32; emitters.len()];
+            for &c in &self.lit_cells {
+                let r = self.direct(emitters, c, 1.0);
+                if r < 1e-4 {
+                    continue;
+                }
+                let ratio = (DIRECT_SHARE * self.target[c].max(0.02) / r).clamp(0.25, 4.0).ln();
+                for (&i, u) in self.lists[c].iter().zip(&self.units[c]) {
+                    let w = u * emitters[i as usize].scale * self.area[c].sqrt();
+                    num[i as usize] += w * ratio;
+                    den[i as usize] += w;
+                }
+            }
+            for (i, e) in emitters.iter_mut().enumerate() {
+                if den[i] > 1e-9 && !e.trusted() {
+                    e.scale = (e.scale * (0.5 * num[i] / den[i]).exp()).clamp(0.6 * gain, 1.7 * gain);
+                }
+            }
+        }
+        gain
+    }
+
+    /// Mean |log(result / target)| over the lit cells: direct (unshadowed) plus the expected
+    /// bounce share.
+    fn mean_log_error(&self, emitters: &[AreaEmitter]) -> f32 {
+        let (mut err, mut n) = (0.0, 0);
+        for &c in &self.lit_cells {
+            let r = self.direct(emitters, c, 1.0) / DIRECT_SHARE;
+            if self.target[c] > 0.05 && r > 1e-4 {
+                err += (r / self.target[c]).ln().abs();
+                n += 1;
+            }
+        }
+        err / n.max(1) as f32
+    }
+
+    /// Per cell: the list the GPU gets (hard emitters first, then the soft ones, strongest first)
+    /// and its number of hard emitters.
+    ///
+    /// Hard emitters are small (fixture balls, lamp blobs) and strong somewhere. They are
+    /// evaluated per pixel wherever they reach noticeably, so one never switches to the soft path
+    /// at a cell boundary (only where its light is negligible).
+    fn final_lists(&self, emitters: &[AreaEmitter], stats: &mut GiStats) -> (Vec<Vec<u32>>, Vec<u32>) {
+        let hard_radius = env_f32("SL_GI_HARD_RADIUS", HARD_RADIUS);
+        let peak_at = |e: &AreaEmitter, c: usize| -> f32 { self.samp[c].iter().map(|(x, n)| unit_light(e, *x, *n)).fold(0.0, f32::max) * lum(e.radiance) * e.scale };
+        let peaks: Vec<Vec<f32>> = self.lists.iter().enumerate().map(|(c, l)| l.iter().map(|&i| peak_at(&emitters[i as usize], c)).collect()).collect();
+        let mut peak = vec![0f32; emitters.len()];
+        for (&i, &p) in self.lists.iter().flatten().zip(peaks.iter().flatten()) {
+            peak[i as usize] = peak[i as usize].max(p);
+        }
+        let hard: Vec<bool> = emitters
+            .iter()
+            .zip(&peak)
+            .map(|(e, &peak)| e.kind != EmitterKind::Liquid && (e.sphere > 0.0 || e.radius <= hard_radius) && peak >= HARD_PEAK)
+            .collect();
+        stats.hard = hard.iter().filter(|&&h| h).count();
+        let mut npix = Vec::with_capacity(self.lists.len());
+        let mut lists = Vec::with_capacity(self.lists.len());
+        for (c, list) in self.lists.iter().enumerate() {
+            let mut pix: Vec<(f32, u32)> = Vec::new();
+            let mut order: Vec<(f32, u32)> = Vec::new();
+            for ((&i, u), &p) in list.iter().zip(&self.units[c]).zip(&peaks[c]) {
+                if hard[i as usize] && p >= PIXEL_EPS {
+                    pix.push((p, i));
+                } else {
+                    order.push((u * emitters[i as usize].scale, i));
+                }
+            }
+            pix.sort_by(|a, b| b.0.total_cmp(&a.0));
+            // Too many: the weakest go soft (lightmap).
+            order.extend(pix.drain(PIXEL_MAX.min(pix.len())..));
+            order.sort_by(|a, b| b.0.total_cmp(&a.0));
+            // Drop negligible entries (their light is below the range epsilon everywhere).
+            order.retain(|(s, i)| *s > 0.25 * RANGE_EPS || emitters[*i as usize].cell == c as u32);
+            if pix.len() + order.len() > MAX_LIST {
+                stats.full_lists += 1;
+                order.truncate(MAX_LIST - pix.len());
+            }
+            npix.push(pix.len() as u32);
+            lists.push(pix.into_iter().chain(order).map(|(_, i)| i).collect());
+        }
+        (lists, npix)
+    }
 }
 
 impl GiScene {
@@ -865,274 +1036,70 @@ impl GiScene {
         self.tri_albedo = tri_albedo(mesh, &self.atlas, gt);
     }
 
-    /// `prim_tris`: mesh triangle of every acceleration-structure primitive (see
-    /// `rt::RayScene::prim_tris`). `fixtures` are trusted and used as given.
+    /// Light sources, per-cell lists and lightmap texels for `mesh`. `fixtures` are trusted and
+    /// used as given.
     pub fn build(level: &Level, mesh: &LevelMesh, atlas: Atlas, gt: &GiTex, fixtures: &[Fixture]) -> GiScene {
         let t0 = std::time::Instant::now();
         let ncell = level.cells.len();
         let mut stats = GiStats { atlas: (atlas.width, atlas.height), texel: atlas.texel, charts: atlas.charts.len(), ..Default::default() };
         let texels = texels(mesh, &atlas);
         stats.texels = texels.len();
-        let lref = |l: u32| level.lights.get(l as usize).map_or(1.0, |l| 1.0 / lights::light_ref(l).max(1e-3));
-
         let tri_albedo = tri_albedo(mesh, &atlas, gt);
 
         let mut emitters = extract_emitters(level, mesh, gt, fixtures, &mut stats);
+        for e in emitters.iter_mut() {
+            // Generous ranges: the fit's gain is not known yet.
+            let p = e.power().max(1e-6) * if e.trusted() { 1.0 } else { 6.0 };
+            e.range = ((p / (std::f32::consts::PI * RANGE_EPS)).sqrt()).clamp(1.5, 40.0);
+            e.inv_ref = level.lights.get(e.light as usize).map_or(1.0, |l| 1.0 / lights::light_ref(l).max(1e-3));
+        }
 
-        // ---- Sky and sun -----------------------------------------------------------------
-        let sky_cell: Vec<bool> = level.cells.iter().map(|c| c.ceiling.mode == SurfaceMode::Sky).collect();
-        let any_sky = level.cells.iter().any(|c| {
-            c.ceiling.mode == SurfaceMode::Sky || c.floor.mode == SurfaceMode::Sky || c.edges.iter().flat_map(|e| [&e.wall, &e.upper, &e.lower]).flatten().any(|s| s.mode == SurfaceMode::Sky)
-        });
-        let sky_layer = gt.sky_layer;
+        // Authored light per cell and its colour (max channel 1).
+        let authored: Vec<f32> = level.cells.iter().map(|c| lights::authored_light(level, c)).collect();
+        let light_color: Vec<[f32; 3]> = level
+            .cells
+            .iter()
+            .map(|c| {
+                c.floor.light.or(c.ceiling.light).and_then(|l| level.lights.get(l as usize)).map_or([1.0; 3], |l| {
+                    let m = max3(l.color);
+                    if m > 1e-3 { l.color.map(|x| (x / m).max(0.0)) } else { [1.0; 3] }
+                })
+            })
+            .collect();
+
+        let sky_cell = lights::sky_cells(level);
+        let pts_of: Vec<Vec<Vec2>> = level.cells.iter().map(|c| lights::cell_points(level, c)).collect();
+        let (samp, weights) = lights::level_samples(level, &pts_of);
+        let fit_cell: Vec<bool> = (0..ncell).map(|c| !samp[c].is_empty() && !sky_cell[c]).collect();
+        let mut fit = Fit {
+            target: authored.iter().map(|&a| lift(a)).collect(),
+            area: pts_of.iter().map(|pts| lights::footprint_area(pts).max(0.01)).collect(),
+            lit_cells: (0..ncell).filter(|&c| fit_cell[c]).collect(),
+            lists: vec![Vec::new(); ncell],
+            units: vec![Vec::new(); ncell],
+            samp,
+            weights,
+        };
+        fit.fill_lists(level, &pts_of, &emitters);
+        stats.gain = fit.scale_emitters(&mut emitters);
+        stats.mean_log_error = fit.mean_log_error(&emitters);
+        let (lists, npix) = fit.final_lists(&emitters, &mut stats);
+        let Fit { samp, target, .. } = fit;
+
+        // Sky and sun, as strong as the sky cells' targets ask.
+        let any_sky = lights::has_sky(level);
         let sky_img = gt.sky.as_ref();
-        let sky_mat_color = level
+        let sky_color = level
             .cells
             .iter()
             .flat_map(|c| [&c.ceiling, &c.floor])
             .find(|s| s.mode == SurfaceMode::Sky)
             .and_then(|s| level.materials.get(s.material as usize))
             .map_or([0.3, 0.4, 0.6], |m| m.color);
-        // Mean sky radiance over the upper hemisphere (as the bounce rays see it, before gain).
-        let sky_mean = match sky_img {
-            Some(img) => {
-                let lut = lights::lut();
-                let rows = (img.height / 2).max(1);
-                let mut c = 0f64;
-                for y in 0..rows {
-                    for x in 0..img.width {
-                        let p = &img.rgba[((y * img.width + x) * 4) as usize..][..4];
-                        c += (0.2126 * lut[p[0] as usize] + 0.7152 * lut[p[1] as usize] + 0.0722 * lut[p[2] as usize]) as f64;
-                    }
-                }
-                (c / (rows * img.width) as f64) as f32
-            }
-            None => lum(sky_mat_color) * 0.6,
-        }
-        .max(0.01);
-        let sky_tint = sky_img.map_or([0.72, 0.84, 1.0], lights::sky_ambient);
-        let sun = any_sky.then(|| match sky_img {
-            Some(img) => lights::find_sun(img),
-            None => Sun { dir: Vec3::new(0.5528, 0.6691, 0.4966), color: lights::mix3(sky_tint, [1.0, 0.95, 0.85], 0.4), from_sky: false, found_elevation: f32::NAN },
-        });
-
-        // ---- Lists: emitters reach cells through portals, within range -------------------
-        // Generous ranges for the fit (gain unknown yet); trimmed afterwards.
-        for e in emitters.iter_mut() {
-            let p = e.power().max(1e-6) * if e.kind == EmitterKind::Fixture { 1.0 } else { 6.0 };
-            e.range = ((p / (std::f32::consts::PI * RANGE_EPS)).sqrt()).clamp(1.5, 40.0);
-        }
-        let pts_of: Vec<Vec<Vec2>> = level.cells.iter().map(|c| lights::cell_points(level, c)).collect();
-        let u = UNITS as f32;
-        // Emitters reach every cell in range whose rays see the emitter's overlap layer; what is
-        // in the way is up to the shadow rays. (No portal walk: a list that changes from one cell
-        // to the next would draw the cell boundary into the light.)
-        let (layer, ray_mask) = crate::rt::overlap_layers(level);
-        let bounds: Vec<(Vec3, Vec3)> = level
-            .cells
-            .iter()
-            .enumerate()
-            .map(|(ci, c)| {
-                let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-                for p in &pts_of[ci] {
-                    lo = lo.min(Vec3::new(p.x / u, c.floor_h as f32 / u, -p.y / u));
-                    hi = hi.max(Vec3::new(p.x / u, c.ceil_h as f32 / u, -p.y / u));
-                }
-                (lo, hi)
-            })
-            .collect();
-        let reach = |e: &AreaEmitter| -> Vec<usize> {
-            let start = e.cell as usize;
-            if start >= ncell {
-                return Vec::new();
-            }
-            let bit = 1u8 << layer[start];
-            let candidates: Vec<usize> = (0..ncell).collect();
-            candidates
-                .into_iter()
-                .filter(|&c| {
-                    let (lo, hi) = bounds[c];
-                    if c != start && (ray_mask[c] & bit == 0 || lo.x > hi.x) {
-                        return false;
-                    }
-                    if c == start {
-                        return true;
-                    }
-                    let near = e.center.clamp(lo, hi);
-                    if (near - e.center).length() - e.radius >= e.range {
-                        return false;
-                    }
-                    // Some corner of the cell in front of a one-sided emitter.
-                    e.sphere != 0.0 || (0..8).any(|k| {
-                        let q = Vec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z });
-                        (q - e.center).dot(e.normal) > -0.02
-                    })
-                })
-                .collect()
-        };
-
-        // Solve samples and targets.
-        let samp: Vec<Vec<(Vec3, Vec3)>> = level.cells.iter().enumerate().map(|(ci, c)| if pts_of[ci].len() < 3 { Vec::new() } else { lights::samples(level, c, &pts_of[ci]) }).collect();
-        let weights: Vec<Vec<f32>> = samp.iter().map(|s| lights::sample_weights(s)).collect();
-        let cell_area: Vec<f32> = pts_of
-            .iter()
-            .map(|pts| {
-                let n = pts.len();
-                ((0..n).map(|k| pts[k].perp_dot(pts[(k + 1) % n])).sum::<f32>().abs() * 0.5 / (u * u)).max(0.01)
-            })
-            .collect();
-        let lref_opt = |id: Option<u32>| id.and_then(|l| level.lights.get(l as usize)).map(lights::light_ref);
-        let target: Vec<f32> = level
-            .cells
-            .iter()
-            .map(|c| match (lref_opt(c.floor.light), lref_opt(c.ceiling.light)) {
-                (Some(a), Some(b)) => 0.5 * (a + b),
-                (Some(a), None) | (None, Some(a)) => a,
-                (None, None) => 1.0,
-            })
-            .map(lift)
-            .collect();
-        for e in emitters.iter_mut() {
-            e.inv_ref = lref(e.light);
-        }
-
-        let mut lists: Vec<Vec<u32>> = vec![Vec::new(); ncell];
-        let mut units: Vec<Vec<f32>> = vec![Vec::new(); ncell];
-        let unit_at = |e: &AreaEmitter, c: usize| -> f32 { samp[c].iter().zip(&weights[c]).map(|((x, n), w)| w * unit_light(e, *x, *n)).sum::<f32>() * lum(e.radiance) };
-        let add_lists = |lists: &mut Vec<Vec<u32>>, units: &mut Vec<Vec<f32>>, emitters: &Vec<AreaEmitter>, range: std::ops::Range<usize>| {
-            for i in range {
-                for c in reach(&emitters[i]) {
-                    lists[c].push(i as u32);
-                    units[c].push(unit_at(&emitters[i], c));
-                }
-            }
-        };
-        add_lists(&mut lists, &mut units, &emitters, 0..emitters.len());
-
-        // ---- Fit: one gain for all guessed emitters, then a bounded per-emitter correction --
-        let trusted = |e: &AreaEmitter| e.kind == EmitterKind::Fixture;
-        let direct_of = |c: usize, emitters: &Vec<AreaEmitter>, lists: &Vec<Vec<u32>>, units: &Vec<Vec<f32>>, gain: f32| -> f32 {
-            lists[c].iter().zip(&units[c]).map(|(&i, u)| u * if trusted(&emitters[i as usize]) { 1.0 } else { gain * emitters[i as usize].scale }).sum()
-        };
-        let lit_cells: Vec<usize> = (0..ncell).filter(|&c| !sky_cell[c] && !samp[c].is_empty()).collect();
-        let mut logs: Vec<(f32, f32)> = Vec::new();
-        for &c in &lit_cells {
-            let tr = direct_of(c, &emitters, &lists, &units, 0.0);
-            let guess = direct_of(c, &emitters, &lists, &units, 1.0) - tr;
-            let want = DIRECT_SHARE * target[c] - tr;
-            if guess > 1e-4 && want > 0.01 {
-                logs.push(((want / guess).ln(), cell_area[c]));
-            }
-        }
-        let gain = if logs.is_empty() {
-            1.0
-        } else {
-            logs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let total: f32 = logs.iter().map(|l| l.1).sum();
-            let mut acc = 0.0;
-            let mut med = logs[0].0;
-            for l in &logs {
-                acc += l.1;
-                med = l.0;
-                if acc >= 0.5 * total {
-                    break;
-                }
-            }
-            med.exp().clamp(0.25, 24.0)
-        };
-        stats.gain = gain;
-        for e in emitters.iter_mut().filter(|e| !trusted(e)) {
-            e.scale = gain;
-        }
-        // Gentle correction toward the targets, per emitter, bounded.
-        let base_scale: Vec<f32> = emitters.iter().map(|e| e.scale).collect();
-        for _ in 0..16 {
-            let mut num = vec![0f32; emitters.len()];
-            let mut den = vec![0f32; emitters.len()];
-            for &c in &lit_cells {
-                let r = direct_of(c, &emitters, &lists, &units, 1.0);
-                if r < 1e-4 {
-                    continue;
-                }
-                let ratio = (DIRECT_SHARE * target[c].max(0.02) / r).clamp(0.25, 4.0).ln();
-                for (&i, u) in lists[c].iter().zip(&units[c]) {
-                    let w = u * emitters[i as usize].scale * cell_area[c].sqrt();
-                    num[i as usize] += w * ratio;
-                    den[i as usize] += w;
-                }
-            }
-            for (i, e) in emitters.iter_mut().enumerate() {
-                if den[i] > 1e-9 && !trusted(e) {
-                    e.scale = (e.scale * (0.5 * num[i] / den[i]).exp()).clamp(0.6 * base_scale[i], 1.7 * base_scale[i]);
-                }
-            }
-        }
-
-        // ---- Final ranges and lists --------------------------------------------------------
-        // Hard emitters: small (fixture balls, lamp blobs) and strong somewhere. Evaluated per
-        // pixel, wherever they reach noticeably, so a hard emitter never switches to the soft
-        // path at a cell boundary (only where its light is negligible).
-        let hard_radius = std::env::var("SL_GI_HARD_RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(HARD_RADIUS);
-        let peak_at = |e: &AreaEmitter, c: usize| -> f32 { samp[c].iter().map(|(x, n)| unit_light(e, *x, *n)).fold(0.0, f32::max) * lum(e.radiance) * e.scale };
-        let mut peak = vec![0f32; emitters.len()];
-        let mut peaks: Vec<Vec<f32>> = vec![Vec::new(); ncell];
-        for c in 0..ncell {
-            peaks[c] = lists[c].iter().map(|&i| peak_at(&emitters[i as usize], c)).collect();
-            for (&i, &p) in lists[c].iter().zip(&peaks[c]) {
-                peak[i as usize] = peak[i as usize].max(p);
-            }
-        }
-        let hard: Vec<bool> = emitters
-            .iter()
-            .enumerate()
-            .map(|(i, e)| e.kind != EmitterKind::Liquid && (e.sphere > 0.0 || e.radius <= hard_radius) && peak[i] >= HARD_PEAK)
-            .collect();
-        stats.hard = hard.iter().filter(|&&h| h).count();
-        let mut final_lists: Vec<Vec<u32>> = vec![Vec::new(); ncell];
-        let mut npix = vec![0u32; ncell];
-        for c in 0..ncell {
-            let mut pix: Vec<(f32, u32)> = Vec::new();
-            let mut order: Vec<(f32, u32)> = Vec::new();
-            for ((&i, u), &p) in lists[c].iter().zip(&units[c]).zip(&peaks[c]) {
-                if hard[i as usize] && p >= PIXEL_EPS {
-                    pix.push((p, i));
-                } else {
-                    order.push((u * emitters[i as usize].scale, i));
-                }
-            }
-            pix.sort_by(|a, b| b.0.total_cmp(&a.0));
-            if pix.len() > PIXEL_MAX {
-                // Too many: the weakest go soft (lightmap).
-                for &(p, i) in &pix[PIXEL_MAX..] {
-                    order.push((p, i));
-                }
-                pix.truncate(PIXEL_MAX);
-            }
-            order.sort_by(|a, b| b.0.total_cmp(&a.0));
-            // Drop negligible entries (their light is below the range epsilon everywhere).
-            order.retain(|(s, i)| *s > 0.25 * RANGE_EPS || emitters[*i as usize].cell == c as u32);
-            if pix.len() + order.len() > MAX_LIST {
-                stats.full_lists += 1;
-                order.truncate(MAX_LIST - pix.len());
-            }
-            npix[c] = pix.len() as u32;
-            final_lists[c] = pix.into_iter().chain(order).map(|(_, i)| i).collect();
-        }
-
-        // Error report: direct (unshadowed) plus the expected bounce share.
-        let (mut err, mut n) = (0.0, 0);
-        for &c in &lit_cells {
-            let r = direct_of(c, &emitters, &lists, &units, 1.0) / DIRECT_SHARE;
-            if target[c] > 0.05 && r > 1e-4 {
-                err += (r / target[c]).ln().abs();
-                n += 1;
-            }
-        }
-        stats.mean_log_error = err / n.max(1) as f32;
-
-        // Sky gain and sun strength from the sky cells' targets.
-        let sky_cells: Vec<usize> = (0..ncell).filter(|&c| sky_cell[c] && !samp[c].is_empty()).collect();
-        let t_sky = if sky_cells.is_empty() { 0.5 } else { sky_cells.iter().map(|&c| target[c]).sum::<f32>() / sky_cells.len() as f32 };
+        let sky_mean = sky_img.map_or_else(|| lum(sky_color) * 0.6, sky_luminance).max(0.01);
+        let sun = any_sky.then(|| sky_img.map_or_else(|| Sun::fallback(lights::mix3([0.72, 0.84, 1.0], [1.0, 0.95, 0.85], 0.4)), lights::find_sun));
+        let sky_targets: Vec<f32> = (0..ncell).filter(|&c| sky_cell[c] && !samp[c].is_empty()).map(|c| target[c]).collect();
+        let t_sky = if sky_targets.is_empty() { 0.5 } else { sky_targets.iter().sum::<f32>() / sky_targets.len() as f32 };
         let (sun_share, sky_share) = match &sun {
             Some(s) if s.from_sky => (0.55, 0.38),
             _ => (0.4, 0.5),
@@ -1140,45 +1107,24 @@ impl GiScene {
         let sun_k = sun.as_ref().map_or(0.0, |s| sun_share * t_sky / s.dir.y.max(0.35));
         let sky_gain = sky_share * t_sky / sky_mean / 0.8;
         stats.millis = t0.elapsed().as_secs_f64() * 1000.0;
-        let fit_cell = (0..ncell).map(|c| !samp[c].is_empty() && !sky_cell[c]).collect();
-        // Authored light per cell (unlifted, for the exposure match) and its colour (max channel 1).
-        let authored: Vec<f32> = level
-            .cells
-            .iter()
-            .map(|c| match (lref_opt(c.floor.light), lref_opt(c.ceiling.light)) {
-                (Some(a), Some(b)) => 0.5 * (a + b),
-                (Some(a), None) | (None, Some(a)) => a,
-                (None, None) => 1.0,
-            })
-            .collect();
-        let light_color: Vec<[f32; 3]> = level
-            .cells
-            .iter()
-            .map(|c| {
-                c.floor.light.or(c.ceiling.light).and_then(|l| level.lights.get(l as usize)).map_or([1.0; 3], |l| {
-                    let m = l.color[0].max(l.color[1]).max(l.color[2]);
-                    if m > 1e-3 { l.color.map(|x| (x / m).max(0.0)) } else { [1.0; 3] }
-                })
-            })
-            .collect();
         GiScene {
-            npix,
-            authored,
-            light_color,
-            fit_cell,
             atlas,
             texels,
             emitters,
-            lists: final_lists,
+            lists,
             sky_cell,
             sun,
             sun_k,
             sky_gain,
-            sky_color: sky_mat_color,
-            sky_layer,
+            sky_color,
+            sky_layer: gt.sky_layer,
             any_sky,
             tri_albedo,
             target,
+            fit_cell,
+            npix,
+            authored,
+            light_color,
             stats,
         }
     }
@@ -1188,7 +1134,7 @@ impl GiScene {
         let Some(list) = self.lists.get(c) else { return };
         eprintln!("gi cell {c}: {} emitters in list", list.len());
         let mut ids = list.clone();
-        ids.sort();
+        ids.sort_unstable();
         eprintln!("  ids {ids:?} sky {}", self.sky_cell.get(c).copied().unwrap_or(false));
         for &i in list.iter().take(12) {
             let e = &self.emitters[i as usize];
@@ -1204,29 +1150,26 @@ impl GiScene {
     /// (in vec4s) of vertices, primitives and charts.
     pub fn geo_words(&self, prim_tris: &[u32], tri_normal: &dyn Fn(u32) -> Vec3) -> (Vec<[f32; 4]>, [u32; 3]) {
         let mut out: Vec<[f32; 4]> = Vec::new();
-        let nverts: usize = self.emitters.iter().map(|e| e.verts.len()).sum();
         let vert_base = (self.emitters.len() * 4) as u32;
         let mut vk = vert_base;
         for e in &self.emitters {
             let kind = if e.sphere > 0.0 { 1u32 } else { 0 };
             let bits = kind | (e.verts.len() as u32) << 4 | vk << 8;
             vk += e.verts.len() as u32;
-            let r = e.inv_ref;
-            let s = e.scale;
             out.push([e.center.x, e.center.y, e.center.z, e.range]);
             out.push([e.normal.x, e.normal.y, e.normal.z, f32::from_bits(bits)]);
             // Guessed emitters light with a paler colour than they show (same luminance): a red
             // warning strip tints the room, it doesn't paint it red.
-            let c = if e.kind == EmitterKind::Fixture { e.radiance } else { lights::mix3([lum(e.radiance); 3], e.radiance, LIGHT_SATURATION) };
-            out.push([c[0] * s, c[1] * s, c[2] * s, f32::from_bits(e.light)]);
-            out.push([r, e.area, e.radius.max(e.sphere), e.sphere]);
+            let c = if e.trusted() { e.radiance } else { lights::mix3([lum(e.radiance); 3], e.radiance, LIGHT_SATURATION) };
+            out.push([c[0] * e.scale, c[1] * e.scale, c[2] * e.scale, f32::from_bits(e.light)]);
+            out.push([e.inv_ref, e.area, e.radius.max(e.sphere), e.sphere]);
         }
         for e in &self.emitters {
             for v in &e.verts {
                 out.push([v.x, v.y, v.z, 0.0]);
             }
         }
-        debug_assert_eq!(out.len(), vert_base as usize + nverts);
+        debug_assert_eq!(out.len(), vk as usize);
         let prim_base = out.len() as u32;
         for &t in prim_tris {
             let (a, chart) = self.tri_albedo.get(t as usize).copied().unwrap_or(([0.0; 3], NO_CHART));
@@ -1267,7 +1210,6 @@ impl GiScene {
         }
         out
     }
-
 }
 
 #[cfg(test)]

@@ -41,7 +41,7 @@ pub const REACH_DEPTH: u32 = 3;
 /// `CellLights::portal` / entry portal value for "own cell, no portal".
 pub const NO_PORTAL: u32 = u32::MAX;
 /// Emitter `light` value for "not animated".
-pub const NO_LIGHT: u32 = u32::MAX;
+pub use crate::mesh::NO_LIGHT;
 
 /// Inferred lights replace the camera fill light, which used to make even authored-black rooms
 /// readable near the player; the authored light is lifted by this much toward full before it
@@ -65,6 +65,7 @@ const SKY_REPEATS: f32 = 4.0;
 const SKY_SPAN: f32 = 1.85;
 /// Fallback sun direction (normalised): the old fixed key's azimuth, 42 degrees up.
 const FALLBACK_SUN: [f32; 3] = [0.5528, 0.6691, 0.4966];
+const FALLBACK_SUN_COLOR: [f32; 3] = [1.0, 0.93, 0.8];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmitterKind {
@@ -168,13 +169,31 @@ pub fn light_ref(l: &Light) -> f32 {
     }
 }
 
+/// Mean [`light_ref`] of a cell's floor and ceiling lights (full light without any).
+pub(crate) fn authored_light(level: &Level, c: &Cell) -> f32 {
+    let lref = |id: Option<u32>| id.and_then(|l| level.lights.get(l as usize)).map(light_ref);
+    match (lref(c.floor.light), lref(c.ceiling.light)) {
+        (Some(a), Some(b)) => 0.5 * (a + b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => 1.0,
+    }
+}
+
 pub(crate) fn lut() -> [f32; 256] {
     std::array::from_fn(|c| crate::textures::srgb_to_linear(c as u8))
 }
 
+pub(crate) fn lum(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+pub(crate) fn max3(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2])
+}
+
 /// Normalise to max channel 1 (black stays black).
 pub(crate) fn norm_max(c: [f32; 3]) -> [f32; 3] {
-    let m = c[0].max(c[1]).max(c[2]);
+    let m = max3(c);
     if m <= 1e-6 { [0.0; 3] } else { c.map(|v| v / m) }
 }
 
@@ -194,6 +213,12 @@ pub struct Blob {
     pub luma: f32,
 }
 
+/// Pixels cell `k` of `cells` covers along an image side of `size` pixels (at least one).
+fn grid_span(k: usize, cells: usize, size: u32) -> std::ops::Range<usize> {
+    let start = k * size as usize / cells;
+    start..((k + 1) * size as usize / cells).max(start + 1)
+}
+
 /// Connected bright regions of `mask` (sampled on a `G`x`G` grid), with colour from `albedo`.
 pub fn glow_blobs(mask: &Image, albedo: &Image) -> Vec<Blob> {
     const G: usize = 32;
@@ -204,12 +229,8 @@ pub fn glow_blobs(mask: &Image, albedo: &Image) -> Vec<Blob> {
         for gx in 0..G {
             let (mut acc, mut n) = (0.0, 0);
             let mut c = [0f32; 3];
-            let y0 = gy * mask.height as usize / G;
-            let y1 = ((gy + 1) * mask.height as usize / G).max(y0 + 1);
-            let x0 = gx * mask.width as usize / G;
-            let x1 = ((gx + 1) * mask.width as usize / G).max(x0 + 1);
-            for y in y0..y1 {
-                for x in x0..x1 {
+            for y in grid_span(gy, G, mask.height) {
+                for x in grid_span(gx, G, mask.width) {
                     let p = &mask.rgba[(y * mask.width as usize + x) * 4..][..4];
                     let v = p[0].max(p[1]).max(p[2]) as f32 / 255.0 * p[3] as f32 / 255.0;
                     acc += v;
@@ -267,13 +288,59 @@ pub fn glow_blobs(mask: &Image, albedo: &Image) -> Vec<Blob> {
         }
         let area = w / (G * G) as f32;
         let mean = c.map(|v| v / w.max(1e-6));
-        let luma = 0.2126 * mean[0] + 0.7152 * mean[1] + 0.0722 * mean[2];
-        blobs.push(Blob { uv: Vec2::new(su / w / G as f32, sv / w / G as f32), area, color: norm_max(mean), luma });
+        blobs.push(Blob { uv: Vec2::new(su / w / G as f32, sv / w / G as f32), area, color: norm_max(mean), luma: lum(mean) });
     }
     blobs.retain(|b| b.area >= 0.002);
     blobs.sort_by(|a, b| b.area.total_cmp(&a.area));
     blobs.truncate(6);
     blobs
+}
+
+/// Glow-mask blobs of every texture image (none for images without a mask).
+pub(crate) fn texture_blobs(textures: &LevelTextures) -> Vec<Vec<Blob>> {
+    let glow = textures.glow.iter().map(Option::as_ref).chain(std::iter::repeat(None));
+    textures.images.iter().zip(glow).map(|(img, g)| g.map_or_else(Vec::new, |g| glow_blobs(g, img))).collect()
+}
+
+/// Mean linear albedo of every texture image (large ones subsampled).
+pub(crate) fn mean_albedo(textures: &LevelTextures) -> Vec<[f32; 3]> {
+    let lut = lut();
+    textures
+        .images
+        .iter()
+        .map(|img| {
+            let mut c = [0f64; 3];
+            let step = ((img.width * img.height) as usize / 4096).max(1);
+            let mut n = 0;
+            for p in img.rgba.chunks_exact(4).step_by(step) {
+                for k in 0..3 {
+                    c[k] += lut[p[k] as usize] as f64;
+                }
+                n += 1;
+            }
+            c.map(|v| (v / n.max(1) as f64) as f32)
+        })
+        .collect()
+}
+
+/// Whether any surface of the level shows the sky.
+pub(crate) fn has_sky(level: &Level) -> bool {
+    level.cells.iter().any(|c| {
+        let edges = c.edges.iter().flat_map(|e| [&e.wall, &e.upper, &e.lower]).flatten();
+        [&c.ceiling, &c.floor].into_iter().chain(edges).any(|s| s.mode == SurfaceMode::Sky)
+    })
+}
+
+/// Per cell: whether its ceiling is sky.
+pub(crate) fn sky_cells(level: &Level) -> Vec<bool> {
+    level.cells.iter().map(|c| c.ceiling.mode == SurfaceMode::Sky).collect()
+}
+
+impl Sun {
+    /// The sun of a sky without a panorama, or without a bright spot in it.
+    pub(crate) fn fallback(color: [f32; 3]) -> Sun {
+        Sun { dir: Vec3::from(FALLBACK_SUN), color, from_sky: false, found_elevation: f32::NAN }
+    }
 }
 
 /// The sun from the sky panorama: brightest region between 8 and 75 degrees up.
@@ -285,36 +352,33 @@ pub fn find_sun(sky: &Image) -> Sun {
     for gy in 0..H {
         for gx in 0..W {
             let mut c = [0f32; 3];
-            let y0 = gy * sky.height as usize / H;
-            let y1 = ((gy + 1) * sky.height as usize / H).max(y0 + 1);
-            let x0 = gx * sky.width as usize / W;
-            let x1 = ((gx + 1) * sky.width as usize / W).max(x0 + 1);
-            for y in y0..y1 {
-                for x in x0..x1 {
+            let (ys, xs) = (grid_span(gy, H, sky.height), grid_span(gx, W, sky.width));
+            let n = (ys.len() * xs.len()) as f32;
+            for y in ys {
+                for x in xs.clone() {
                     let p = &sky.rgba[(y * sky.width as usize + x) * 4..][..4];
                     for k in 0..3 {
                         c[k] += lut[p[k] as usize];
                     }
                 }
             }
-            let n = ((y1 - y0) * (x1 - x0)) as f32;
             grid[gy * W + gx] = c.map(|v| v / n);
         }
     }
-    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     let row_of = |elev_deg: f32| ((0.5 - elev_deg.to_radians() / SKY_SPAN) * H as f32).clamp(0.0, H as f32 - 1.0) as usize;
     let (r0, r1) = (row_of(75.0), row_of(8.0));
-    let blur = |x: usize, y: usize| -> f32 {
-        let mut s = 0.0;
-        for dy in -1i32..=1 {
-            for dx in -1i32..=1 {
+    // The 3x3 grid cells around (x, y), wrapping around the horizon.
+    let grid = &grid;
+    let around = |x: usize, y: usize| {
+        (-1i32..=1).flat_map(move |dy| {
+            (-1i32..=1).map(move |dx| {
                 let yy = (y as i32 + dy).clamp(0, H as i32 - 1) as usize;
                 let xx = (x as i32 + dx).rem_euclid(W as i32) as usize;
-                s += luma(grid[yy * W + xx]);
-            }
-        }
-        s / 9.0
+                grid[yy * W + xx]
+            })
+        })
     };
+    let blur = |x: usize, y: usize| around(x, y).map(lum).sum::<f32>() / 9.0;
     let (mut best, mut bx, mut by, mut sum, mut n) = (0.0f32, 0, 0, 0.0f32, 0);
     for y in r0..=r1 {
         for x in 0..W {
@@ -328,7 +392,7 @@ pub fn find_sun(sky: &Image) -> Sun {
     }
     let mean = sum / n.max(1) as f32;
     if best < mean * 1.35 || best < 0.02 {
-        return Sun { dir: Vec3::from(FALLBACK_SUN), color: [1.0, 0.93, 0.8], from_sky: false, found_elevation: f32::NAN };
+        return Sun::fallback(FALLBACK_SUN_COLOR);
     }
     let u = (bx as f32 + 0.5) / W as f32;
     let v = (by as f32 + 0.5) / H as f32;
@@ -338,13 +402,9 @@ pub fn find_sun(sky: &Image) -> Sun {
     let az = u / SKY_REPEATS * std::f32::consts::TAU;
     let dir = Vec3::new(az.sin() * elev.cos(), elev.sin(), -az.cos() * elev.cos());
     let mut c = [0f32; 3];
-    for dy in -1i32..=1 {
-        for dx in -1i32..=1 {
-            let yy = (by as i32 + dy).clamp(0, H as i32 - 1) as usize;
-            let xx = (bx as i32 + dx).rem_euclid(W as i32) as usize;
-            for k in 0..3 {
-                c[k] += grid[yy * W + xx][k];
-            }
+    for g in around(bx, by) {
+        for k in 0..3 {
+            c[k] += g[k];
         }
     }
     Sun { dir, color: mix3(norm_max(c), [1.0, 0.94, 0.82], 0.35), from_sky: true, found_elevation: found }
@@ -412,7 +472,7 @@ pub(crate) fn cell_points(level: &Level, cell: &Cell) -> Vec<Vec2> {
 }
 
 /// Map xy (map units) and h to world.
-fn w3(p: Vec2, h: f32) -> Vec3 {
+pub(crate) fn w3(p: Vec2, h: f32) -> Vec3 {
     let u = UNITS as f32;
     Vec3::new(p.x / u, h / u, -p.y / u)
 }
@@ -426,42 +486,90 @@ pub(crate) fn centroid(pts: &[Vec2]) -> Vec2 {
     pts.iter().copied().sum::<Vec2>() / pts.len().max(1) as f32
 }
 
+/// Bounding box (low corner, high corner).
+pub(crate) fn bounds(pts: impl IntoIterator<Item = Vec2>) -> (Vec2, Vec2) {
+    pts.into_iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(lo, hi), p| (lo.min(p), hi.max(p)))
+}
+
+/// Twice the signed area of a polygon (positive when wound counter-clockwise).
+pub(crate) fn signed_area2(pts: &[Vec2]) -> f32 {
+    let n = pts.len();
+    (0..n).map(|k| pts[k].perp_dot(pts[(k + 1) % n])).sum()
+}
+
+/// Area of a footprint given in map units, in world units^2.
+pub(crate) fn footprint_area(pts: &[Vec2]) -> f32 {
+    let u = UNITS as f32;
+    signed_area2(pts).abs() * 0.5 / (u * u)
+}
+
 /// One surface of a cell, enough to place emitters on it.
 struct SurfaceGeo<'a> {
     s: &'a sl_map::Surface,
-    /// Wall: (a, b) map edge (cell on the left), heights lo..hi (map units). None: floor/ceiling.
-    wall: Option<(Vec2, Vec2, f32, f32)>,
-    /// Floor / ceiling height (map units) and normal sign.
-    flat: Option<(f32, f32)>,
+    shape: Shape,
+}
+
+/// Where a surface is, map units.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// Floor (`sign` 1) or ceiling (-1) at height `h`.
+    Flat { h: f32, sign: f32 },
+    /// Wall piece on the map edge `a`-`b` (cell on the left), heights `lo..hi`.
+    Wall { a: Vec2, b: Vec2, lo: f32, hi: f32 },
+}
+
+impl Shape {
+    /// World space, into the cell.
+    fn normal(&self) -> Vec3 {
+        match *self {
+            Shape::Flat { sign, .. } => Vec3::new(0.0, sign, 0.0),
+            Shape::Wall { a, b, .. } => {
+                let d = b - a;
+                let n = Vec2::new(-d.y, d.x) / d.length().max(1e-6);
+                Vec3::new(n.x, 0.0, -n.y)
+            }
+        }
+    }
+
+    /// World units^2; `pts` is the cell's footprint.
+    fn area(&self, pts: &[Vec2]) -> f32 {
+        match *self {
+            Shape::Flat { .. } => footprint_area(pts),
+            Shape::Wall { a, b, lo, hi } => (b - a).length() * (hi - lo) / (UNITS as f32 * UNITS as f32),
+        }
+    }
+
+    /// World position of the middle.
+    fn center(&self, pts: &[Vec2]) -> Vec3 {
+        match *self {
+            Shape::Flat { h, .. } => w3(centroid(pts), h),
+            Shape::Wall { a, b, lo, hi } => w3((a + b) * 0.5, (lo + hi) * 0.5),
+        }
+    }
 }
 
 fn surfaces<'a>(level: &Level, cell: &'a Cell, pts: &[Vec2]) -> Vec<SurfaceGeo<'a>> {
+    let (f, c) = (cell.floor_h as f32, cell.ceil_h as f32);
     let mut out = vec![
-        SurfaceGeo { s: &cell.floor, wall: None, flat: Some((cell.floor_h as f32, 1.0)) },
-        SurfaceGeo { s: &cell.ceiling, wall: None, flat: Some((cell.ceil_h as f32, -1.0)) },
+        SurfaceGeo { s: &cell.floor, shape: Shape::Flat { h: f, sign: 1.0 } },
+        SurfaceGeo { s: &cell.ceiling, shape: Shape::Flat { h: c, sign: -1.0 } },
     ];
     let n = pts.len();
-    let (f, c) = (cell.floor_h as f32, cell.ceil_h as f32);
     for (i, e) in cell.edges.iter().enumerate().take(n) {
         let (a, b) = (pts[i], pts[(i + 1) % n]);
+        let mut wall = |s: Option<&'a sl_map::Surface>, lo: f32, hi: f32| {
+            out.extend(s.map(|s| SurfaceGeo { s, shape: Shape::Wall { a, b, lo, hi } }));
+        };
         match e.neighbor.and_then(|nb| level.cells.get(nb as usize)) {
-            None => {
-                if let Some(s) = &e.wall {
-                    out.push(SurfaceGeo { s, wall: Some((a, b, f, c)), flat: None });
-                }
-            }
+            None => wall(e.wall.as_ref(), f, c),
             Some(nb) => {
                 let (lo, hi) = cell.opening(nb);
                 let (lo, hi) = (lo as f32, hi as f32);
                 if hi < c {
-                    if let Some(s) = e.upper.as_ref().or(e.wall.as_ref()) {
-                        out.push(SurfaceGeo { s, wall: Some((a, b, hi.max(f), c)), flat: None });
-                    }
+                    wall(e.upper.as_ref().or(e.wall.as_ref()), hi.max(f), c);
                 }
                 if lo > f {
-                    if let Some(s) = e.lower.as_ref().or(e.wall.as_ref()) {
-                        out.push(SurfaceGeo { s, wall: Some((a, b, f, lo.min(c))), flat: None });
-                    }
+                    wall(e.lower.as_ref().or(e.wall.as_ref()), f, lo.min(c));
                 }
             }
         }
@@ -469,69 +577,57 @@ fn surfaces<'a>(level: &Level, cell: &'a Cell, pts: &[Vec2]) -> Vec<SurfaceGeo<'
     out
 }
 
-/// Positions (world), surface normal (world) and one emitter's share of the surface area
-/// (world units^2) for every texture repeat of `uv` that lands on the surface; thinned to
-/// [`MAX_PER_SURFACE`].
-fn place_on_surface(sg: &SurfaceGeo, pts: &[Vec2], uv: Vec2) -> (Vec<Vec3>, Vec3, f32) {
+/// World positions (just in front of the surface) of every texture repeat of `uv` that lands on
+/// the surface, thinned to [`MAX_PER_SURFACE`], and how many repeats each one stands for.
+fn place_on_surface(sg: &SurfaceGeo, pts: &[Vec2], uv: Vec2) -> (Vec<Vec3>, f32) {
     let u = UNITS as f32;
     let off = Vec2::new(sg.s.offset[0] as f32, sg.s.offset[1] as f32);
+    let front = sg.shape.normal() * SURFACE_OFFSET;
     let mut found: Vec<Vec3> = Vec::new();
-    let normal;
-    if let Some((h, sign)) = sg.flat {
-        normal = Vec3::new(0.0, sign, 0.0);
-        // uv = (p + offset) / 1024.
-        let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
-        for &p in pts {
-            let q = (p + off) / u;
-            lo = lo.min(q);
-            hi = hi.max(q);
-        }
-        if (hi - lo).x * (hi - lo).y > 4096.0 {
-            return (Vec::new(), normal, 0.0);
-        }
-        for iy in lo.y.floor() as i32..=hi.y.ceil() as i32 {
-            for ix in lo.x.floor() as i32..=hi.x.ceil() as i32 {
-                let q = Vec2::new(ix as f32 + uv.x, iy as f32 + uv.y);
-                let p = q * u - off;
-                if inside_convex(pts, p) {
-                    found.push(w3(p, h) + normal * SURFACE_OFFSET);
+    match sg.shape {
+        Shape::Flat { h, .. } => {
+            // uv = (p + offset) / 1024.
+            let (lo, hi) = bounds(pts.iter().map(|&p| (p + off) / u));
+            if (hi - lo).x * (hi - lo).y > 4096.0 {
+                return (Vec::new(), 1.0);
+            }
+            for iy in lo.y.floor() as i32..=hi.y.ceil() as i32 {
+                for ix in lo.x.floor() as i32..=hi.x.ceil() as i32 {
+                    let p = Vec2::new(ix as f32 + uv.x, iy as f32 + uv.y) * u - off;
+                    if inside_convex(pts, p) {
+                        found.push(w3(p, h) + front);
+                    }
                 }
             }
         }
-    } else if let Some((a, b, lo, hi)) = sg.wall {
-        let d = b - a;
-        let len = d.length();
-        let nm = Vec2::new(-d.y, d.x) / len.max(1e-6);
-        normal = Vec3::new(nm.x, 0.0, -nm.y);
-        if len < 1.0 || hi <= lo {
-            return (Vec::new(), normal, 0.0);
-        }
-        // u runs from b toward a: along = u * 1024 - off.x; v down from hi: h = hi - (v * 1024 - off.y).
-        let (u0, u1) = (off.x / u, (len + off.x) / u);
-        let (v0, v1) = (off.y / u, (hi - lo + off.y) / u);
-        if (u1 - u0) * (v1 - v0) > 4096.0 {
-            return (Vec::new(), normal, 0.0);
-        }
-        for iv in v0.floor() as i32..=v1.ceil() as i32 {
-            for iu in u0.floor() as i32..=u1.ceil() as i32 {
-                let along = (iu as f32 + uv.x) * u - off.x;
-                let h = hi - ((iv as f32 + uv.y) * u - off.y);
-                if along >= 0.0 && along <= len && h >= lo && h <= hi {
-                    let p = b + (a - b) / len * along;
-                    found.push(w3(p, h) + normal * SURFACE_OFFSET);
+        Shape::Wall { a, b, lo, hi } => {
+            let len = (b - a).length();
+            if len < 1.0 || hi <= lo {
+                return (Vec::new(), 1.0);
+            }
+            // u runs from b toward a: along = u * 1024 - off.x; v down from hi: h = hi - (v * 1024 - off.y).
+            let (u0, u1) = (off.x / u, (len + off.x) / u);
+            let (v0, v1) = (off.y / u, (hi - lo + off.y) / u);
+            if (u1 - u0) * (v1 - v0) > 4096.0 {
+                return (Vec::new(), 1.0);
+            }
+            for iv in v0.floor() as i32..=v1.ceil() as i32 {
+                for iu in u0.floor() as i32..=u1.ceil() as i32 {
+                    let along = (iu as f32 + uv.x) * u - off.x;
+                    let h = hi - ((iv as f32 + uv.y) * u - off.y);
+                    if along >= 0.0 && along <= len && h >= lo && h <= hi {
+                        found.push(w3(b + (a - b) / len * along, h) + front);
+                    }
                 }
             }
         }
-    } else {
-        return (Vec::new(), Vec3::Y, 0.0);
     }
     let total = found.len();
-    if total > MAX_PER_SURFACE {
-        let kept: Vec<Vec3> = (0..MAX_PER_SURFACE).map(|k| found[(k * total + total / 2) / MAX_PER_SURFACE]).collect();
-        let share = total as f32 / MAX_PER_SURFACE as f32;
-        return (kept, normal, share);
+    if total <= MAX_PER_SURFACE {
+        return (found, 1.0);
     }
-    (found, normal, 1.0)
+    let kept = (0..MAX_PER_SURFACE).map(|k| found[(k * total + total / 2) / MAX_PER_SURFACE]).collect();
+    (kept, total as f32 / MAX_PER_SURFACE as f32)
 }
 
 /// Floor and wall sample points (world position, normal) of a cell, for the solve.
@@ -589,6 +685,14 @@ pub(crate) fn sample_weights(samples: &[(Vec3, Vec3)]) -> Vec<f32> {
         .collect()
 }
 
+/// [`samples`] and [`sample_weights`] of every cell (`pts_of`: footprints), empty for degenerate cells.
+#[allow(clippy::type_complexity)]
+pub(crate) fn level_samples(level: &Level, pts_of: &[Vec<Vec2>]) -> (Vec<Vec<(Vec3, Vec3)>>, Vec<Vec<f32>>) {
+    let samp: Vec<_> = level.cells.iter().zip(pts_of).map(|(c, pts)| if pts.len() < 3 { Vec::new() } else { samples(level, c, pts) }).collect();
+    let weights = samp.iter().map(|s| sample_weights(s)).collect();
+    (samp, weights)
+}
+
 /// Base (non-emitter) light at a sample as a fraction of the surface's authored light.
 fn base_factor(sky: f32, sun: Option<&Sun>, sky_scale: f32, n: Vec3) -> f32 {
     let amb = if sky >= 0.999 { AMBIENT_SKY } else { AMBIENT_INDOOR };
@@ -607,83 +711,46 @@ fn base_factor(sky: f32, sun: Option<&Sun>, sky_scale: f32, n: Vec3) -> f32 {
 /// The fixed world key direction used by the authored look (and the ambient gradient here).
 pub const KEY_DIR: [f32; 3] = [0.4468, 0.7745, 0.4170];
 
-/// Derive emitters for `level`. `textures` supplies glow masks, albedo and the sky panorama
-/// (CPU images); with [`LevelTextures::none`] only emissive materials, liquids, fills and a
-/// fallback sun are used.
-pub fn infer(level: &Level, textures: &LevelTextures) -> InferredLights {
-    let t0 = std::time::Instant::now();
-    let ncell = level.cells.len();
-    let lref = |id: Option<u32>| id.and_then(|l| level.lights.get(l as usize)).map(light_ref);
-    let anim_id = |id: Option<u32>| id.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT);
-    let pts_of: Vec<Vec<Vec2>> = level.cells.iter().map(|c| cell_points(level, c)).collect();
-
-    // Glow blobs per texture image.
-    let image_of = |m: u32| textures.material_layer.get(m as usize).copied().flatten();
-    let blobs: Vec<Vec<Blob>> = (0..textures.images.len())
-        .map(|i| match textures.glow.get(i).and_then(|g| g.as_ref()) {
-            Some(g) => glow_blobs(g, &textures.images[i]),
-            None => Vec::new(),
-        })
-        .collect();
-    let mean_albedo: Vec<[f32; 3]> = textures
-        .images
-        .iter()
-        .map(|img| {
-            let lut = lut();
-            let mut c = [0f64; 3];
-            let step = ((img.width * img.height) as usize / 4096).max(1);
-            let mut n = 0;
-            for p in img.rgba.chunks_exact(4).step_by(step) {
-                for k in 0..3 {
-                    c[k] += lut[p[k] as usize] as f64;
-                }
-                n += 1;
-            }
-            c.map(|v| (v / n.max(1) as f64) as f32)
-        })
-        .collect();
-
-    // Sky: sun and ambient colour from the first textured sky surface.
-    let is_sky_cell: Vec<bool> = level.cells.iter().map(|c| c.ceiling.mode == SurfaceMode::Sky).collect();
-    let any_sky = level.cells.iter().any(|c| {
-        c.ceiling.mode == SurfaceMode::Sky
-            || c.floor.mode == SurfaceMode::Sky
-            || c.edges.iter().flat_map(|e| [&e.wall, &e.upper, &e.lower]).flatten().any(|s| s.mode == SurfaceMode::Sky)
-    });
-    let sky_img = crate::sky_material_layer(level, &textures.material_layer).and_then(|l| textures.images.get(l as usize));
-    let sun = any_sky.then(|| match sky_img {
-        Some(img) => find_sun(img),
-        None => Sun { dir: Vec3::from(FALLBACK_SUN), color: [1.0, 0.93, 0.8], from_sky: false, found_elevation: f32::NAN },
-    });
-    let sky_color = sky_img.map_or([0.72, 0.84, 1.0], sky_ambient);
-
-    // Sky amount per cell: 1 under sky, halving per portal step for two steps.
-    let mut sky = vec![0f32; ncell];
-    let mut frontier: Vec<usize> = (0..ncell).filter(|&c| is_sky_cell[c]).collect();
-    for &c in &frontier {
-        sky[c] = 1.0;
-    }
-    for step in 1..=2 {
-        let amt = 0.5f32.powi(step);
+/// How much sky each cell sees: 1 under a sky ceiling, halving per portal step for two steps.
+fn sky_amounts(level: &Level, is_sky_cell: &[bool]) -> Vec<f32> {
+    let mut sky: Vec<f32> = is_sky_cell.iter().map(|&s| if s { 1.0 } else { 0.0 }).collect();
+    let mut frontier: Vec<usize> = (0..sky.len()).filter(|&c| is_sky_cell[c]).collect();
+    for amt in [0.5, 0.25] {
         let mut next = Vec::new();
         for &c in &frontier {
             let cell = &level.cells[c];
-            for e in &cell.edges {
-                let Some(nb) = e.neighbor else { continue };
-                let Some(nc) = level.cells.get(nb as usize) else { continue };
+            for nb in cell.edges.iter().filter_map(|e| e.neighbor).map(|nb| nb as usize) {
+                let Some(nc) = level.cells.get(nb) else { continue };
                 let (lo, hi) = cell.opening(nc);
-                if hi > lo && sky[nb as usize] < amt {
-                    sky[nb as usize] = amt;
-                    next.push(nb as usize);
+                if hi > lo && sky[nb] < amt {
+                    sky[nb] = amt;
+                    next.push(nb);
                 }
             }
         }
         frontier = next;
     }
+    sky
+}
 
-    // Emitters.
+/// The authored light an emitter animates with.
+fn anim_id(level: &Level, id: Option<u32>) -> u32 {
+    id.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT)
+}
+
+/// Emitters the art asks for: glow-mask blobs, emissive surfaces and emissive liquids.
+fn art_emitters(level: &Level, textures: &LevelTextures, pts_of: &[Vec<Vec2>], stats: &mut Stats) -> Vec<Emitter> {
+    /// Light a surface's material gives off, per texture repeat or for the whole surface.
+    struct Glow {
+        /// Where in the texture; `None`: one emitter in the middle of the surface.
+        uv: Option<Vec2>,
+        area: f32,
+        color: [f32; 3],
+        luma: f32,
+    }
+    let blobs = texture_blobs(textures);
+    let albedo = mean_albedo(textures);
     let mut emitters: Vec<Emitter> = Vec::new();
-    let mut stats = Stats::default();
     for (ci, cell) in level.cells.iter().enumerate() {
         let pts = &pts_of[ci];
         if pts.len() < 3 {
@@ -694,74 +761,40 @@ pub fn infer(level: &Level, textures: &LevelTextures) -> InferredLights {
                 continue;
             }
             let Some(mat) = level.materials.get(sg.s.material as usize) else { continue };
-            let img = image_of(sg.s.material);
-            let mut placed: Vec<(Vec2, f32, [f32; 3], f32)> = Vec::new(); // uv, area share, colour, brightness
+            let img = textures.material_layer.get(sg.s.material as usize).copied().flatten();
+            let mut glows: Vec<Glow> = Vec::new();
             if let Some(i) = img {
-                for b in &blobs[i as usize] {
-                    placed.push((b.uv, b.area, b.color, b.luma.max(0.15)));
-                }
-            }
-            let em = mat.emissive;
-            let emissive = em[0].max(em[1]).max(em[2]);
-            let surface_area;
-            {
-                // World area of the surface, for emissive surfaces.
-                let u = UNITS as f32;
-                surface_area = match (sg.flat, sg.wall) {
-                    (Some(_), _) => {
-                        let n = pts.len();
-                        (0..n).map(|k| pts[k].perp_dot(pts[(k + 1) % n])).sum::<f32>().abs() * 0.5 / (u * u)
-                    }
-                    (_, Some((a, b, lo, hi))) => (b - a).length() * (hi - lo) / (u * u),
-                    _ => 0.0,
-                };
+                glows.extend(blobs[i as usize].iter().map(|b| Glow { uv: Some(b.uv), area: b.area, color: b.color, luma: b.luma.max(0.15) }));
             }
             // Faintly self-lit paint is not a lamp.
-            if emissive > 0.25 && placed.is_empty() {
-                let tex = img.map_or([1.0; 3], |i| mean_albedo[i as usize]);
-                let c = std::array::from_fn(|k| em[k] * tex[k]);
-                let lum = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).clamp(0.1, 1.2);
+            if max3(mat.emissive) > 0.25 && glows.is_empty() {
+                let tex = img.map_or([1.0; 3], |i| albedo[i as usize]);
+                let c = std::array::from_fn(|k| mat.emissive[k] * tex[k]);
                 // One emitter per repeat at the centre, or at the surface centre for flat colour.
-                if img.is_some() && surface_area > 2.0 {
-                    placed.push((Vec2::splat(0.5), 1.0, norm_max(c), lum));
-                } else {
-                    placed.push((Vec2::splat(f32::NAN), surface_area, norm_max(c), lum));
-                }
+                let surface_area = sg.shape.area(pts);
+                let (uv, area) = if img.is_some() && surface_area > 2.0 { (Some(Vec2::splat(0.5)), 1.0) } else { (None, surface_area) };
+                glows.push(Glow { uv, area, color: norm_max(c), luma: lum(c).clamp(0.1, 1.2) });
             }
-            for (uv, area, color, lum) in placed {
-                let (positions, normal, share) = if uv.x.is_nan() {
-                    // Surface centre.
-                    let p = match (sg.flat, sg.wall) {
-                        (Some((h, sign)), _) => (w3(centroid(pts), h) + Vec3::new(0.0, sign, 0.0) * SURFACE_OFFSET, Vec3::new(0.0, sign, 0.0)),
-                        (_, Some((a, b, lo, hi))) => {
-                            let d = b - a;
-                            let nm = Vec2::new(-d.y, d.x).normalize_or_zero();
-                            let n3 = Vec3::new(nm.x, 0.0, -nm.y);
-                            (w3((a + b) * 0.5, (lo + hi) * 0.5) + n3 * SURFACE_OFFSET, n3)
-                        }
-                        _ => continue,
-                    };
-                    (vec![p.0], p.1, 1.0)
-                } else {
-                    place_on_surface(&sg, pts, uv)
+            let normal = sg.shape.normal();
+            for g in glows {
+                let (positions, share) = match g.uv {
+                    Some(uv) => place_on_surface(&sg, pts, uv),
+                    None => (vec![sg.shape.center(pts) + normal * SURFACE_OFFSET], 1.0),
                 };
-                let area_w = if uv.x.is_nan() { area } else { area * share };
-                for p in positions {
-                    if emitters.len() >= MAX_EMITTERS {
-                        break;
-                    }
-                    // Physical-ish estimate: power ~ area times brightness.
-                    // Exaggerated for small sources (sqrt of area) so lamps visibly pool.
-                    let s0 = (8.0 * area_w.clamp(0.005, 3.0).sqrt() * lum).max(0.05);
-                    let size = area_w.clamp(0.01, 4.0).sqrt();
+                // Physical-ish estimate: power ~ area times brightness.
+                // Exaggerated for small sources (sqrt of area) so lamps visibly pool.
+                let area = g.area * share;
+                let s0 = (8.0 * area.clamp(0.005, 3.0).sqrt() * g.luma).max(0.05);
+                let size = area.clamp(0.01, 4.0).sqrt();
+                for pos in positions.into_iter().take(MAX_EMITTERS - emitters.len()) {
                     emitters.push(Emitter {
-                        pos: p,
+                        pos,
                         range: (3.5 + 5.0 * size).min(10.0),
-                        color: mix3(color, [1.0, 0.95, 0.85], 0.35),
+                        color: mix3(g.color, [1.0, 0.95, 0.85], 0.35),
                         strength: s0,
                         soft2: (0.25 + 0.5 * size).powi(2),
                         lobe: normal * 0.7,
-                        light: anim_id(sg.s.light),
+                        light: anim_id(level, sg.s.light),
                         cell: ci as u32,
                         kind: EmitterKind::Fixture,
                         min_strength: 0.3 * s0,
@@ -772,39 +805,37 @@ pub fn infer(level: &Level, textures: &LevelTextures) -> InferredLights {
             }
         }
         // Emissive liquids.
-        if let Some(med) = cell.medium.and_then(|m| level.media.get(m as usize)) {
-            let mat_em = med.material.and_then(|m| level.materials.get(m as usize)).map_or(0.0, |m| m.emissive[0].max(m.emissive[1]).max(m.emissive[2]));
-            if (med.kind == "lava" || mat_em > 0.01) && med.height > cell.floor_h && emitters.len() < MAX_EMITTERS {
-                let h = med.height.min(cell.ceil_h) as f32 + 0.1 * UNITS as f32;
-                let c = centroid(pts);
-                let u = UNITS as f32;
-                let n = pts.len();
-                let area = (0..n).map(|k| pts[k].perp_dot(pts[(k + 1) % n])).sum::<f32>().abs() * 0.5 / (u * u);
-                let s0 = 1.2 * area.clamp(0.5, 12.0).sqrt();
-                emitters.push(Emitter {
-                    pos: w3(c, h),
-                    range: (4.0 + area.sqrt()).min(10.0),
-                    color: mix3(norm_max(med.color), [1.0, 0.5, 0.15], 0.3),
-                    strength: s0,
-                    soft2: (0.5 + 0.3 * area.sqrt()).powi(2),
-                    lobe: Vec3::Y * 0.6,
-                    light: anim_id(cell.floor.light),
-                    cell: ci as u32,
-                    kind: EmitterKind::Liquid,
-                    min_strength: 0.7 * s0,
-                    max_strength: 3.0 * s0,
-                });
-                stats.liquids += 1;
-            }
+        let Some(med) = cell.medium.and_then(|m| level.media.get(m as usize)) else { continue };
+        let mat_em = med.material.and_then(|m| level.materials.get(m as usize)).map_or(0.0, |m| max3(m.emissive));
+        if (med.kind == "lava" || mat_em > 0.01) && med.height > cell.floor_h && emitters.len() < MAX_EMITTERS {
+            let h = med.height.min(cell.ceil_h) as f32 + 0.1 * UNITS as f32;
+            let area = footprint_area(pts);
+            let s0 = 1.2 * area.clamp(0.5, 12.0).sqrt();
+            emitters.push(Emitter {
+                pos: w3(centroid(pts), h),
+                range: (4.0 + area.sqrt()).min(10.0),
+                color: mix3(norm_max(med.color), [1.0, 0.5, 0.15], 0.3),
+                strength: s0,
+                soft2: (0.5 + 0.3 * area.sqrt()).powi(2),
+                lobe: Vec3::Y * 0.6,
+                light: anim_id(level, cell.floor.light),
+                cell: ci as u32,
+                kind: EmitterKind::Liquid,
+                min_strength: 0.7 * s0,
+                max_strength: 3.0 * s0,
+            });
+            stats.liquids += 1;
         }
     }
+    emitters
+}
 
-    // Portal geometry (shared), and per-cell reach lists.
+/// Every open portal, and per cell and edge its index (or [`NO_PORTAL`]).
+fn open_portals(level: &Level, pts_of: &[Vec<Vec2>]) -> (Vec<Portal>, Vec<Vec<u32>>) {
+    let u = UNITS as f32;
     let mut portals: Vec<Portal> = Vec::new();
-    // portal_id[cell][edge]
-    let mut portal_id: Vec<Vec<u32>> = Vec::with_capacity(ncell);
-    for (ci, cell) in level.cells.iter().enumerate() {
-        let pts = &pts_of[ci];
+    let mut portal_id: Vec<Vec<u32>> = Vec::with_capacity(level.cells.len());
+    for (cell, pts) in level.cells.iter().zip(pts_of) {
         let n = pts.len();
         let mut ids = vec![NO_PORTAL; cell.edges.len()];
         for (i, e) in cell.edges.iter().enumerate().take(n) {
@@ -813,132 +844,113 @@ pub fn infer(level: &Level, textures: &LevelTextures) -> InferredLights {
             if hi <= lo {
                 continue;
             }
-            let u = UNITS as f32;
             let (a, b) = (pts[i], pts[(i + 1) % n]);
             ids[i] = portals.len() as u32;
             portals.push(Portal { a: Vec2::new(a.x / u, -a.y / u), b: Vec2::new(b.x / u, -b.y / u), lo: lo as f32 / u, hi: hi as f32 / u });
         }
         portal_id.push(ids);
     }
-    // Sets of portals a cell's light may enter through: every portal of the reached cell that
-    // leads to another cell the light reached.
-    let mut portal_sets: Vec<Vec<u32>> = Vec::new();
-    let reach = |e: &Emitter, lists: &mut Vec<Vec<(u32, u32)>>, sets: &mut Vec<Vec<u32>>, idx: u32| {
-        let mut seen: Vec<(usize, u32)> = vec![(e.cell as usize, NO_PORTAL)];
-        lists[e.cell as usize].push((idx, NO_PORTAL));
-        let mut frontier = vec![e.cell as usize];
+    (portals, portal_id)
+}
+
+/// Which emitters light which cells, and how much: the state the strengths are solved on.
+struct Solver<'a> {
+    level: &'a Level,
+    portals: Vec<Portal>,
+    /// Per cell and edge: index into `portals`, or [`NO_PORTAL`].
+    portal_id: Vec<Vec<u32>>,
+    /// Sets of portals a cell's light may enter through: every portal of the reached cell that
+    /// leads to another cell the light reached.
+    portal_sets: Vec<Vec<u32>>,
+    /// Per cell: sample points (position, normal) and their weights.
+    samp: Vec<Vec<(Vec3, Vec3)>>,
+    weights: Vec<Vec<f32>>,
+    /// Per cell: authored light to reach, and what it gets without emitters.
+    target: Vec<f32>,
+    base: Vec<f32>,
+    /// Per cell: (emitter, portal set or [`NO_PORTAL`]), and each entry's mean light over the
+    /// cell's samples at strength 1.
+    lists: Vec<Vec<(u32, u32)>>,
+    units: Vec<Vec<f32>>,
+}
+
+impl Solver<'_> {
+    /// Cells the light of `e` reaches through portals within its range, its own first.
+    fn reached(&self, e: &Emitter) -> Vec<usize> {
+        let mut seen = vec![e.cell as usize];
+        let mut frontier = seen.clone();
         for _ in 0..REACH_DEPTH {
             let mut next = Vec::new();
             for &c in &frontier {
-                for (i, ed) in level.cells[c].edges.iter().enumerate() {
-                    let pid = portal_id[c][i];
-                    if pid == NO_PORTAL {
-                        continue;
-                    }
-                    let nb = ed.neighbor.unwrap() as usize;
-                    if seen.iter().any(|s| s.0 == nb) {
-                        continue;
-                    }
-                    let pt = &portals[pid as usize];
-                    // Distance from the emitter to the portal rectangle.
+                for (ed, &pid) in self.level.cells[c].edges.iter().zip(&self.portal_id[c]) {
+                    let Some(nb) = ed.neighbor.map(|nb| nb as usize).filter(|nb| pid != NO_PORTAL && !seen.contains(nb)) else { continue };
+                    // Nearest point of the portal rectangle.
+                    let pt = &self.portals[pid as usize];
                     let p2 = Vec2::new(e.pos.x, e.pos.z);
                     let ab = pt.b - pt.a;
                     let t = ((p2 - pt.a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
                     let q = pt.a + ab * t;
-                    let y = e.pos.y.clamp(pt.lo, pt.hi);
-                    let dist = Vec3::new(q.x - e.pos.x, y - e.pos.y, q.y - e.pos.z).length();
-                    if dist >= e.range {
+                    let to = Vec3::new(q.x, e.pos.y.clamp(pt.lo, pt.hi), q.y) - e.pos;
+                    // Out of range, or behind the emitter's surface.
+                    if to.length() >= e.range || (e.lobe.length() > 0.5 && e.lobe.dot(to) < -0.05) {
                         continue;
                     }
-                    // Lobe: nothing behind the emitter's surface.
-                    let to = Vec3::new(q.x, y, q.y) - e.pos;
-                    if e.lobe.length() > 0.5 && e.lobe.dot(to) < -0.05 {
-                        continue;
-                    }
-                    seen.push((nb, pid));
+                    seen.push(nb);
                     next.push(nb);
                 }
             }
             frontier = next;
         }
-        for &(c, _) in seen.iter().skip(1) {
-            let set: Vec<u32> = level.cells[c]
-                .edges
-                .iter()
-                .enumerate()
-                .filter(|(j, ed)| portal_id[c][*j] != NO_PORTAL && ed.neighbor.is_some_and(|nb| seen.iter().any(|s| s.0 == nb as usize)))
-                .map(|(j, _)| portal_id[c][j])
-                .collect();
-            lists[c].push((idx, sets.len() as u32));
-            sets.push(set);
-        }
-    };
-    let mut lists: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ncell];
-    for (i, e) in emitters.iter().enumerate() {
-        reach(e, &mut lists, &mut portal_sets, i as u32);
+        seen
     }
 
-    let samp: Vec<Vec<(Vec3, Vec3)>> = level.cells.iter().enumerate().map(|(ci, c)| if pts_of[ci].len() < 3 { Vec::new() } else { samples(level, c, &pts_of[ci]) }).collect();
-    let weights: Vec<Vec<f32>> = samp.iter().map(|s| sample_weights(s)).collect();
-    let target: Vec<f32> = level
-        .cells
-        .iter()
-        .map(|c| match (lref(c.floor.light), lref(c.ceiling.light)) {
-            (Some(a), Some(b)) => 0.5 * (a + b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => 1.0,
-        })
-        .map(lift)
-        .collect();
-
-    // Sky scale: sky cells' base light averages 1 (times authored).
-    let mut sky_scale = 1.0;
-    if sun.is_some() {
-        let (mut acc, mut n) = (0.0, 0);
-        for c in (0..ncell).filter(|&c| is_sky_cell[c]) {
-            for (s, w) in samp[c].iter().zip(&weights[c]) {
-                acc += w * base_factor(1.0, sun.as_ref(), 1.0, s.1);
-            }
-            n += 1;
-        }
-        if n > 0 {
-            sky_scale = (1.0 / (acc / n as f32).max(0.1)).clamp(0.8, 1.6);
-        }
-        stats.sky_cells = n;
-    }
-    let base: Vec<f32> = (0..ncell)
-        .map(|c| samp[c].iter().zip(&weights[c]).map(|(s, w)| w * base_factor(sky[c], sun.as_ref(), sky_scale, s.1)).sum::<f32>() * target[c])
-        .collect();
-
-    // Unit contribution (strength 1) of each list entry, averaged over the cell's samples.
-    let unit = |e: &Emitter, c: usize, set: u32, sets: &Vec<Vec<u32>>| -> f32 {
-        samp[c]
+    /// Mean light of `e` at strength 1 over the samples of cell `c`, entering through `set`.
+    fn unit(&self, e: &Emitter, c: usize, set: u32) -> f32 {
+        self.samp[c]
             .iter()
-            .zip(&weights[c])
+            .zip(&self.weights[c])
             .map(|((x, n), w)| {
-                if set != NO_PORTAL && !sets[set as usize].iter().any(|&p| portal_pass(&portals[p as usize], *x, e.pos)) {
+                if set != NO_PORTAL && !self.portal_sets[set as usize].iter().any(|&p| portal_pass(&self.portals[p as usize], *x, e.pos)) {
                     return 0.0;
                 }
                 w * emitter_contrib(e, 1.0, *x, *n)
             })
             .sum()
-    };
-    let mut units: Vec<Vec<f32>> = (0..ncell).map(|c| lists[c].iter().map(|&(i, p)| unit(&emitters[i as usize], c, p, &portal_sets)).collect()).collect();
+    }
 
-    let solve = |emitters: &mut Vec<Emitter>, lists: &Vec<Vec<(u32, u32)>>, units: &Vec<Vec<f32>>, iters: usize| -> Vec<f32> {
-        let mut result = vec![0f32; ncell];
-        for it in 0..=iters {
-            for c in 0..ncell {
-                result[c] = base[c] + lists[c].iter().zip(&units[c]).map(|(&(i, _), u)| u * emitters[i as usize].strength).sum::<f32>();
-            }
-            if it == iters {
-                break;
-            }
+    /// Enter emitter number `idx` into the lists of the cells it reaches.
+    fn add(&mut self, e: &Emitter, idx: u32) {
+        let seen = self.reached(e);
+        for (k, &c) in seen.iter().enumerate() {
+            let set = if k == 0 {
+                NO_PORTAL
+            } else {
+                let from_seen = |nb: Option<u32>| nb.is_some_and(|nb| seen.contains(&(nb as usize)));
+                let edges = self.level.cells[c].edges.iter().zip(&self.portal_id[c]);
+                self.portal_sets.push(edges.filter(|&(ed, &pid)| pid != NO_PORTAL && from_seen(ed.neighbor)).map(|(_, &pid)| pid).collect());
+                self.portal_sets.len() as u32 - 1
+            };
+            let unit = self.unit(e, c, set);
+            self.lists[c].push((idx, set));
+            self.units[c].push(unit);
+        }
+    }
+
+    /// Mean light per cell.
+    fn light(&self, emitters: &[Emitter]) -> Vec<f32> {
+        let from = |c: usize| self.lists[c].iter().zip(&self.units[c]).map(|(&(i, _), u)| u * emitters[i as usize].strength).sum::<f32>();
+        (0..self.base.len()).map(|c| self.base[c] + from(c)).collect()
+    }
+
+    /// Move the strengths toward the cells' targets; returns the resulting mean light per cell.
+    fn solve(&self, emitters: &mut [Emitter], iters: usize) -> Vec<f32> {
+        for _ in 0..iters {
+            let result = self.light(emitters);
             let mut num = vec![0f32; emitters.len()];
             let mut den = vec![0f32; emitters.len()];
-            for c in 0..ncell {
-                let ratio = (target[c].max(0.02) / result[c].max(1e-3)).clamp(0.25, 4.0).ln();
-                for (&(i, _), u) in lists[c].iter().zip(&units[c]) {
+            for c in 0..result.len() {
+                let ratio = (self.target[c].max(0.02) / result[c].max(1e-3)).clamp(0.25, 4.0).ln();
+                for (&(i, _), u) in self.lists[c].iter().zip(&self.units[c]) {
                     let w = u * emitters[i as usize].strength;
                     num[i as usize] += w * ratio;
                     den[i as usize] += w;
@@ -950,149 +962,187 @@ pub fn infer(level: &Level, textures: &LevelTextures) -> InferredLights {
                 }
             }
         }
-        result
-    };
-    let result = solve(&mut emitters, &lists, &units, 24);
+        self.light(emitters)
+    }
 
-    // Fill lights where fixtures leave cells well below their authored light. Neighbouring
-    // short cells of one room (same floor and ceiling, similar light) share a regular grid of
-    // fills, like ceiling fixtures, instead of one light per (often sliver-shaped) cell.
-    let first_fill = emitters.len();
-    let u = UNITS as f32;
-    let needs: Vec<bool> = (0..ncell)
-        .map(|c| {
-            let deficit = target[c] - result[c];
-            pts_of[c].len() >= 3 && level.cells[c].ceil_h - level.cells[c].floor_h > 64 && deficit >= 0.06 && deficit >= 0.15 * target[c]
-        })
-        .collect();
-    let mut room = vec![usize::MAX; ncell];
-    let mut rooms: Vec<Vec<usize>> = Vec::new();
-    for c0 in 0..ncell {
-        if !needs[c0] || room[c0] != usize::MAX {
-            continue;
-        }
-        let id = rooms.len();
-        let mut members = vec![c0];
-        room[c0] = id;
-        let mut k = 0;
-        while k < members.len() {
-            let c = members[k];
-            k += 1;
-            let cell = &level.cells[c];
-            for ed in &cell.edges {
-                let Some(nb) = ed.neighbor.map(|n| n as usize) else { continue };
-                let Some(nc) = level.cells.get(nb) else { continue };
-                let same = (nc.floor_h - cell.floor_h).abs() <= 128 && (nc.ceil_h - cell.ceil_h).abs() <= 128;
-                if needs[nb] && room[nb] == usize::MAX && same && (target[nb] - target[c]).abs() <= 0.2 && is_sky_cell[nb] == is_sky_cell[c] {
-                    room[nb] = id;
-                    members.push(nb);
-                }
-            }
-        }
-        rooms.push(members);
-    }
-    for members in &rooms {
-        if emitters.len() >= MAX_EMITTERS {
-            break;
-        }
-        let cells: Vec<&Cell> = members.iter().map(|&c| &level.cells[c]).collect();
-        let height = cells.iter().map(|c| (c.ceil_h - c.floor_h) as f32).sum::<f32>() / cells.len() as f32 / u;
-        let spacing = (2.2 * height).clamp(2.5, 7.0) * u;
-        let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
-        for &c in members {
-            for p in &pts_of[c] {
-                lo = lo.min(*p);
-                hi = hi.max(*p);
-            }
-        }
-        let ext = hi - lo;
-        let nx = (ext.x / spacing).ceil().max(1.0) as i32;
-        let ny = (ext.y / spacing).ceil().max(1.0) as i32;
-        let mut spots: Vec<(usize, Vec2)> = Vec::new();
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let p = lo + Vec2::new((ix as f32 + 0.5) * ext.x / nx as f32, (iy as f32 + 0.5) * ext.y / ny as f32);
-                if let Some(&c) = members.iter().find(|&&c| inside_convex(&pts_of[c], p)) {
-                    spots.push((c, p));
-                }
-            }
-        }
-        // Cells the grid missed (narrow corridors, odd shapes) get their own fill when no spot
-        // is near their centre.
-        for &c in members {
-            let ctr = centroid(&pts_of[c]);
-            if !spots.is_empty() && spots.iter().all(|(_, p)| (*p - ctr).length() > 0.4 * spacing) {
-                spots.push((c, ctr));
-            }
-        }
-        if spots.is_empty() {
-            // Thin or scattered room: one fill at the centre of its biggest cell.
-            let area = |c: usize| {
-                let pts = &pts_of[c];
-                let n = pts.len();
-                (0..n).map(|k| pts[k].perp_dot(pts[(k + 1) % n])).sum::<f32>().abs()
-            };
-            let c = *members.iter().max_by(|&&a, &&b| area(a).total_cmp(&area(b))).unwrap();
-            spots.push((c, centroid(&pts_of[c])));
-        }
-        for (c, p) in spots {
-            let cell = &level.cells[c];
-            let h_cell = (cell.ceil_h - cell.floor_h) as f32 / u;
-            let h = cell.ceil_h as f32 / u - (0.3 * h_cell).min(0.6);
-            let drop = (h - cell.floor_h as f32 / u).max(0.2);
-            let mut e = Emitter {
-                pos: Vec3::new(p.x / u, h, -p.y / u),
-                range: (spacing / u * 1.6).max(h_cell * 1.8).clamp(3.0, 14.0),
-                color: [1.0, 0.95, 0.86],
-                strength: 1.0,
-                soft2: (0.5 * drop + 0.25 * spacing / u).powi(2),
-                lobe: Vec3::NEG_Y * 0.85,
-                light: anim_id(cell.ceiling.light.or(cell.floor.light)),
-                cell: c as u32,
-                kind: EmitterKind::Fill,
-                min_strength: 0.0,
-                max_strength: 400.0,
-            };
-            let u0 = unit(&e, c, NO_PORTAL, &portal_sets);
-            if u0 <= 1e-6 || emitters.len() >= MAX_EMITTERS {
-                continue;
-            }
-            e.strength = ((target[c] - result[c]).max(0.05) / u0).min(400.0);
-            emitters.push(e);
-            stats.fills += 1;
-        }
-    }
-    for i in first_fill..emitters.len() {
-        let e = emitters[i];
-        let before: Vec<usize> = lists.iter().map(|l| l.len()).collect();
-        reach(&e, &mut lists, &mut portal_sets, i as u32);
-        for c in 0..ncell {
-            for k in before[c]..lists[c].len() {
-                let (ei, p) = lists[c][k];
-                units[c].push(unit(&emitters[ei as usize], c, p, &portal_sets));
-            }
-        }
-    }
-    solve(&mut emitters, &lists, &units, 24);
-
-    // Cap the lists by contribution, then settle the strengths for the capped lists.
-    for c in 0..ncell {
-        if lists[c].len() > MAX_PER_CELL {
-            let mut order: Vec<usize> = (0..lists[c].len()).collect();
-            let score = |k: usize| units[c][k] * emitters[lists[c][k].0 as usize].strength + if lists[c][k].1 == NO_PORTAL { 1e-3 } else { 0.0 };
+    /// Sort the lists by contribution and cap them at [`MAX_PER_CELL`].
+    fn cap_lists(&mut self, emitters: &[Emitter]) {
+        for (list, units) in self.lists.iter_mut().zip(&mut self.units) {
+            // Where entries get dropped, the cell's own emitters go last.
+            let own_bonus = if list.len() > MAX_PER_CELL { 1e-3 } else { 0.0 };
+            let score = |k: usize| units[k] * emitters[list[k].0 as usize].strength + if list[k].1 == NO_PORTAL { own_bonus } else { 0.0 };
+            let mut order: Vec<usize> = (0..list.len()).collect();
             order.sort_by(|&a, &b| score(b).total_cmp(&score(a)));
             order.truncate(MAX_PER_CELL);
-            lists[c] = order.iter().map(|&k| lists[c][k]).collect();
-            units[c] = order.iter().map(|&k| units[c][k]).collect();
-        } else {
-            let mut order: Vec<usize> = (0..lists[c].len()).collect();
-            order.sort_by(|&a, &b| (units[c][b] * emitters[lists[c][b].0 as usize].strength).total_cmp(&(units[c][a] * emitters[lists[c][a].0 as usize].strength)));
-            lists[c] = order.iter().map(|&k| lists[c][k]).collect();
-            units[c] = order.iter().map(|&k| units[c][k]).collect();
+            *list = order.iter().map(|&k| list[k]).collect();
+            *units = order.iter().map(|&k| units[k]).collect();
         }
     }
-    let result = solve(&mut emitters, &lists, &units, 12);
 
+    /// Fill lights where the emitters so far leave cells (at `result`) well below their authored
+    /// light. Neighbouring short cells of one room (same floor and ceiling, similar light) share
+    /// a regular grid of fills, like ceiling fixtures, instead of one light per (often
+    /// sliver-shaped) cell. At most `room_for` of them.
+    fn fills(&self, pts_of: &[Vec<Vec2>], is_sky_cell: &[bool], result: &[f32], room_for: usize) -> Vec<Emitter> {
+        let u = UNITS as f32;
+        let mut fills = Vec::new();
+        for members in &self.dark_rooms(pts_of, is_sky_cell, result) {
+            if fills.len() >= room_for {
+                break;
+            }
+            let height = members.iter().map(|&c| (self.level.cells[c].ceil_h - self.level.cells[c].floor_h) as f32).sum::<f32>() / members.len() as f32 / u;
+            let spacing = (2.2 * height).clamp(2.5, 7.0) * u;
+            for (c, p) in fill_spots(members, pts_of, spacing) {
+                let cell = &self.level.cells[c];
+                let h_cell = (cell.ceil_h - cell.floor_h) as f32 / u;
+                let h = cell.ceil_h as f32 / u - (0.3 * h_cell).min(0.6);
+                let drop = (h - cell.floor_h as f32 / u).max(0.2);
+                let mut e = Emitter {
+                    pos: Vec3::new(p.x / u, h, -p.y / u),
+                    range: (spacing / u * 1.6).max(h_cell * 1.8).clamp(3.0, 14.0),
+                    color: [1.0, 0.95, 0.86],
+                    strength: 1.0,
+                    soft2: (0.5 * drop + 0.25 * spacing / u).powi(2),
+                    lobe: Vec3::NEG_Y * 0.85,
+                    light: anim_id(self.level, cell.ceiling.light.or(cell.floor.light)),
+                    cell: c as u32,
+                    kind: EmitterKind::Fill,
+                    min_strength: 0.0,
+                    max_strength: 400.0,
+                };
+                let u0 = self.unit(&e, c, NO_PORTAL);
+                if u0 <= 1e-6 || fills.len() >= room_for {
+                    continue;
+                }
+                e.strength = ((self.target[c] - result[c]).max(0.05) / u0).min(400.0);
+                fills.push(e);
+            }
+        }
+        fills
+    }
+
+    /// Cells that need fill light, grouped into rooms.
+    fn dark_rooms(&self, pts_of: &[Vec<Vec2>], is_sky_cell: &[bool], result: &[f32]) -> Vec<Vec<usize>> {
+        let (cells, target) = (&self.level.cells, &self.target);
+        // Cells still to be put in a room.
+        let mut needs: Vec<bool> = (0..cells.len())
+            .map(|c| {
+                let deficit = target[c] - result[c];
+                pts_of[c].len() >= 3 && cells[c].ceil_h - cells[c].floor_h > 64 && deficit >= 0.06 && deficit >= 0.15 * target[c]
+            })
+            .collect();
+        let mut rooms: Vec<Vec<usize>> = Vec::new();
+        for c0 in 0..cells.len() {
+            if !std::mem::take(&mut needs[c0]) {
+                continue;
+            }
+            let mut members = vec![c0];
+            let mut k = 0;
+            while k < members.len() {
+                let c = members[k];
+                k += 1;
+                let cell = &cells[c];
+                for nb in cell.edges.iter().filter_map(|ed| ed.neighbor).map(|n| n as usize) {
+                    let Some(nc) = cells.get(nb) else { continue };
+                    let same = (nc.floor_h - cell.floor_h).abs() <= 128 && (nc.ceil_h - cell.ceil_h).abs() <= 128;
+                    if needs[nb] && same && (target[nb] - target[c]).abs() <= 0.2 && is_sky_cell[nb] == is_sky_cell[c] {
+                        needs[nb] = false;
+                        members.push(nb);
+                    }
+                }
+            }
+            rooms.push(members);
+        }
+        rooms
+    }
+}
+
+/// Where a room (cells `members`) gets its fill lights: (cell, map position), on a grid
+/// `spacing` map units apart.
+fn fill_spots(members: &[usize], pts_of: &[Vec<Vec2>], spacing: f32) -> Vec<(usize, Vec2)> {
+    let (lo, hi) = bounds(members.iter().flat_map(|&c| pts_of[c].iter().copied()));
+    let ext = hi - lo;
+    let nx = (ext.x / spacing).ceil().max(1.0) as i32;
+    let ny = (ext.y / spacing).ceil().max(1.0) as i32;
+    let mut spots: Vec<(usize, Vec2)> = Vec::new();
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let p = lo + Vec2::new((ix as f32 + 0.5) * ext.x / nx as f32, (iy as f32 + 0.5) * ext.y / ny as f32);
+            if let Some(&c) = members.iter().find(|&&c| inside_convex(&pts_of[c], p)) {
+                spots.push((c, p));
+            }
+        }
+    }
+    if spots.is_empty() {
+        // Thin or scattered room: one fill at the centre of its biggest cell.
+        let biggest = members.iter().max_by(|&&a, &&b| footprint_area(&pts_of[a]).total_cmp(&footprint_area(&pts_of[b])));
+        return biggest.map(|&c| (c, centroid(&pts_of[c]))).into_iter().collect();
+    }
+    // Cells the grid missed (narrow corridors, odd shapes) get their own fill when no spot is
+    // near their centre.
+    for &c in members {
+        let ctr = centroid(&pts_of[c]);
+        if spots.iter().all(|(_, p)| (*p - ctr).length() > 0.4 * spacing) {
+            spots.push((c, ctr));
+        }
+    }
+    spots
+}
+
+/// Derive emitters for `level`. `textures` supplies glow masks, albedo and the sky panorama
+/// (CPU images); with [`LevelTextures::none`] only emissive materials, liquids, fills and a
+/// fallback sun are used.
+pub fn infer(level: &Level, textures: &LevelTextures) -> InferredLights {
+    let t0 = std::time::Instant::now();
+    let ncell = level.cells.len();
+    let pts_of: Vec<Vec<Vec2>> = level.cells.iter().map(|c| cell_points(level, c)).collect();
+
+    // Sky: sun and ambient colour from the first textured sky surface.
+    let is_sky_cell = sky_cells(level);
+    let sky_img = crate::sky_material_layer(level, &textures.material_layer).and_then(|l| textures.images.get(l as usize));
+    let sun = has_sky(level).then(|| sky_img.map_or_else(|| Sun::fallback(FALLBACK_SUN_COLOR), find_sun));
+    let sky_color = sky_img.map_or([0.72, 0.84, 1.0], sky_ambient);
+    let sky = sky_amounts(level, &is_sky_cell);
+
+    let mut stats = Stats::default();
+    let mut emitters = art_emitters(level, textures, &pts_of, &mut stats);
+
+    let (samp, weights) = level_samples(level, &pts_of);
+    let target: Vec<f32> = level.cells.iter().map(|c| lift(authored_light(level, c))).collect();
+    // Sky scale: sky cells' base light averages 1 (times authored).
+    let mut sky_scale = 1.0;
+    if sun.is_some() {
+        stats.sky_cells = is_sky_cell.iter().filter(|&&s| s).count();
+        if stats.sky_cells > 0 {
+            let sky_samples = (0..ncell).filter(|&c| is_sky_cell[c]).flat_map(|c| samp[c].iter().zip(&weights[c]));
+            let acc: f32 = sky_samples.map(|(s, w)| w * base_factor(1.0, sun.as_ref(), 1.0, s.1)).sum();
+            sky_scale = (1.0 / (acc / stats.sky_cells as f32).max(0.1)).clamp(0.8, 1.6);
+        }
+    }
+    let base: Vec<f32> = (0..ncell)
+        .map(|c| samp[c].iter().zip(&weights[c]).map(|(s, w)| w * base_factor(sky[c], sun.as_ref(), sky_scale, s.1)).sum::<f32>() * target[c])
+        .collect();
+
+    let (portals, portal_id) = open_portals(level, &pts_of);
+    let mut solver = Solver { level, portals, portal_id, portal_sets: Vec::new(), samp, weights, target, base, lists: vec![Vec::new(); ncell], units: vec![Vec::new(); ncell] };
+    for (i, e) in emitters.iter().enumerate() {
+        solver.add(e, i as u32);
+    }
+    let result = solver.solve(&mut emitters, 24);
+
+    let fills = solver.fills(&pts_of, &is_sky_cell, &result, MAX_EMITTERS - emitters.len());
+    stats.fills = fills.len();
+    for e in fills {
+        solver.add(&e, emitters.len() as u32);
+        emitters.push(e);
+    }
+    solver.solve(&mut emitters, 24);
+
+    // Cap the lists, then settle the strengths for the capped lists.
+    solver.cap_lists(&emitters);
+    let result = solver.solve(&mut emitters, 12);
+
+    let Solver { portals, portal_sets, samp, target, base, lists, units, .. } = solver;
     let (mut err, mut n) = (0.0, 0);
     for c in 0..ncell {
         if target[c] > 0.05 && !samp[c].is_empty() {
@@ -1101,16 +1151,17 @@ pub fn infer(level: &Level, textures: &LevelTextures) -> InferredLights {
         }
     }
     stats.mean_error = err / n.max(1) as f32;
-    let cells = (0..ncell).map(|c| CellLights { entries: lists[c].clone(), sky: sky[c], target: target[c], result: result[c] }).collect();
     stats.millis = t0.elapsed().as_secs_f64() * 1000.0;
     // SL_LIGHTS_DEBUG=<cell>: print what the solve did there.
     if let Some(c) = std::env::var("SL_LIGHTS_DEBUG").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&c| c < ncell) {
         eprintln!("cell {c}: target {:.2} base {:.2} result {:.2} sky {:.2}", target[c], base[c], result[c], sky[c]);
-        for (k, &(e, p)) in lists[c].iter().enumerate() {
+        for (&(e, p), unit) in lists[c].iter().zip(&units[c]) {
             let em = &emitters[e as usize];
-            eprintln!("  {:?} #{e} cell {} pos {:.1},{:.1},{:.1} s {:.2} unit {:.3} range {:.1} portals {}", em.kind, em.cell, em.pos.x, em.pos.y, em.pos.z, em.strength, units[c][k], em.range, if p == NO_PORTAL { 0 } else { portal_sets[p as usize].len() });
+            let portals = if p == NO_PORTAL { 0 } else { portal_sets[p as usize].len() };
+            eprintln!("  {:?} #{e} cell {} pos {:.1},{:.1},{:.1} s {:.2} unit {unit:.3} range {:.1} portals {portals}", em.kind, em.cell, em.pos.x, em.pos.y, em.pos.z, em.strength, em.range);
         }
     }
+    let cells = lists.into_iter().enumerate().map(|(c, entries)| CellLights { entries, sky: sky[c], target: target[c], result: result[c] }).collect();
     InferredLights { emitters, portals, portal_sets, cells, sun, sky_color, sky_scale, stats }
 }
 
