@@ -28,16 +28,6 @@ fn dither_rand() -> vec3<f32> {
 
 const BOUNCE_MAX: f32 = 12.0;
 
-struct Frame3 {
-    t: vec3<f32>,
-    b: vec3<f32>,
-};
-
-fn frame_of(n: vec3<f32>) -> Frame3 {
-    let t = normalize(select(cross(n, vec3<f32>(0.0, 1.0, 0.0)), cross(n, vec3<f32>(1.0, 0.0, 0.0)), abs(n.y) > 0.9));
-    return Frame3(t, cross(n, t));
-}
-
 fn cosine_dir(n: vec3<f32>) -> vec3<f32> {
     let r1 = rnd();
     let ph = 2.0 * PT_PI * rnd();
@@ -115,19 +105,8 @@ fn update_cache(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
 @group(1) @binding(14) var out_dir: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(15) var out_i: texture_storage_2d<rgba16float, write>;
 
-fn oct_dec(e: vec2<f32>) -> vec3<f32> {
-    var v = vec3<f32>(e, 1.0 - abs(e.x) - abs(e.y));
-    if v.z < 0.0 {
-        v = vec3<f32>((1.0 - abs(v.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), v.xy >= vec2<f32>(0.0)), v.z);
-    }
-    return normalize(v);
-}
-
-const DATA_CELL: u32 = 0xfffffu;
-const DATA_PROP: u32 = 0x100000u;
-
-// Only one pixel in `offs.w` (1, 2 or 4) is traced each frame, taking turns within 2x2 blocks:
-// column, row of block pixel `slot`.
+// Whether pixel `px` is traced this frame: only one in `offs.w` (1, 2 or 4) is, taking turns within
+// 2x2 blocks.
 fn turn(px: vec2<u32>) -> bool {
     let rate = max(pt.offs.w, 1u);
     let slot = (px.x & 1u) * 2u + ((px.x ^ px.y) & 1u);
@@ -155,10 +134,8 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     var n = oct_dec(unpack2x16snorm(g.w));
-    let pc = vec2<f32>(gid) + 0.5;
-    let ray = pt.ray0.xyz + pt.rayx.xyz * pc.x + pt.rayy.xyz * pc.y;
     // Pull back a touch along the view ray: depth rounding must not put the point behind the wall.
-    let x = pt.cam.xyz + ray * (z * 0.99995);
+    let x = pt.cam.xyz + pixel_ray(vec2<f32>(gid) + 0.5) * (z * 0.99995);
     let c = pt_cell(g.x & DATA_CELL);
     rng_seed = pt_hash(gid.x + gid.y * 8192u + 0x51633E2Du);
     rng_dim = 0u;
@@ -174,16 +151,13 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     var dl = pt_direct(x, n, c, u32(pt.knobs.x));
     dl.rgb *= k0;
     let sun = pt_sun(x, n, c) * k0;
-    var ind = vec3<f32>(0.0);
-    let nb = max(u32(pt.knobs.y), 1u);
-    for (var k = 0u; k < nb; k++) {
-        ind += bounce(x + n * 0.003, cosine_dir(n), c);
-    }
+    let ind = bounce(x + n * 0.003, cosine_dir(n), c);
     textureStore(out_d, px, vec4<f32>(dl.rgb + sun, 1.0));
     textureStore(out_dir, px, vec4<f32>(dl.dir + pt.sun_dir.xyz * pt_lum(sun), 0.0));
-    textureStore(out_i, px, vec4<f32>(ind / f32(nb), 1.0));
+    textureStore(out_i, px, vec4<f32>(ind, 1.0));
 }
 
+// Cache texel of the G-buffer's packed coordinates (`lm_bits` in pt_scene.wgsl).
 fn lm_of(v: u32) -> vec2<f32> {
     return vec2<f32>(f32(v & 0xffffu), f32(v >> 16u)) / 16.0;
 }
@@ -206,8 +180,7 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rdir = textureLoad(in_dir, px, 0);
     let ri = textureLoad(in_i, px, 0);
     let n = oct_dec(unpack2x16snorm(g.w));
-    let pc = vec2<f32>(gid.xy) + 0.5;
-    let x = pt.cam.xyz + (pt.ray0.xyz + pt.rayx.xyz * pc.x + pt.rayy.xyz * pc.y) * z;
+    let x = pt.cam.xyz + pixel_ray(vec2<f32>(gid.xy) + 0.5) * z;
     let layer = g.x >> 24u;
     let is_prop = (g.x & DATA_PROP) != 0u;
 
@@ -298,10 +271,9 @@ struct Atrous {
     // Distances of the taps in pixels (every other one near, far).
     near: f32,
     far: f32,
-    // 1 on the first pass: variance still to be worked out.
+    // 1 on the first pass: variance still to be worked out, and the light direction to be filtered
+    // too (its result stays in that texture).
     first: u32,
-    // Filter the light direction too (first pass only; its result stays in that texture).
-    dirs: u32,
 };
 @group(1) @binding(16) var<uniform> at: Atrous;
 
@@ -330,13 +302,12 @@ fn atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let ci = textureLoad(in_i, px, 0);
     var cdir = vec4<f32>(0.0);
-    if at.dirs != 0u {
+    if at.first != 0u {
         cdir = textureLoad(in_dir, px, 0);
     }
     let cd = load_d(px, cdir);
     let n = oct_dec(unpack2x16snorm(g.w));
-    let ray = pt.ray0.xyz + pt.rayx.xyz * (f32(px.x) + 0.5) + pt.rayy.xyz * (f32(px.y) + 0.5);
-    let x = pt.cam.xyz + ray * z;
+    let x = pt.cam.xyz + pixel_ray(vec2<f32>(px) + 0.5) * z;
     let cl = pt_lum(cd.rgb);
     let sigma = 3.0 * sqrt(max(cd.a, 0.0)) + 1e-4;
     // Bounced light is smooth: filter it by age only.
@@ -363,12 +334,12 @@ fn atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
             if qz <= 0.0 || (qg.x >> 24u) != (g.x >> 24u) {
                 continue;
             }
-            let y = pt.cam.xyz + (pt.ray0.xyz + pt.rayx.xyz * (f32(q.x) + 0.5) + pt.rayy.xyz * (f32(q.y) + 0.5)) * qz;
+            let y = pt.cam.xyz + pixel_ray(vec2<f32>(q) + 0.5) * qz;
             if abs(dot(y - x, n)) > tol || dot(oct_dec(unpack2x16snorm(qg.w)), n) < 0.95 {
                 continue;
             }
             var qdir = vec4<f32>(0.0);
-            if at.dirs != 0u {
+            if at.first != 0u {
                 qdir = textureLoad(in_dir, q, 0);
             }
             let qd = load_d(q, qdir);
@@ -384,7 +355,7 @@ fn atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     textureStore(out_d, px, vec4<f32>(sd / wd, sv / (wd * wd)));
-    if at.dirs != 0u {
+    if at.first != 0u {
         textureStore(out_dir, px, sm / wd);
     }
     textureStore(out_i, px, vec4<f32>(si / wi, ci.a));
@@ -420,8 +391,7 @@ fn expose(@builtin(local_invocation_index) li: u32) {
         let e = textureLoad(in_d, q, 0).rgb + textureLoad(in_i, q, 0).rgb;
         let a = textureLoad(g_albedo, q, 0).rgb;
         let l = pt_lum(e * (0.5 * a + 0.09));
-        // Look at the middle of the picture more than at its edges.
-        // And at what is lit more than at the dark: adapting is for the lit parts, a dark room with
+        // Look at the middle of the picture more than at its edges, and at what is lit more than at the dark: adapting is for the lit parts, a dark room with
         // one lamp stays dark around it.
         let w = (1.0 - 0.6 * length(f - 0.5)) * (0.03 + l / (l + 0.02));
         sum += w * log2(clamp(l, 0.0008, 1.5));

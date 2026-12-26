@@ -18,9 +18,6 @@ struct GOut {
 // Exposure: x.
 @group(3) @binding(30) var<storage, read> pt_expo: array<vec4<f32>>;
 
-// Ambient light of last resort: none, what no light reaches is black (the camera fill, `Look::fill`,
-// is there for finding the way).
-const PT_AMBIENT: vec3<f32> = vec3<f32>(0.0);
 // The sky is drawn this much brighter than its image, to sit right next to sunlit surfaces.
 const PT_SKY_LOOK: f32 = 1.2;
 
@@ -32,22 +29,13 @@ fn oct_enc(n: vec3<f32>) -> vec2<f32> {
     return (1.0 - abs(p.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
 }
 
-fn oct_dec2(e: vec2<f32>) -> vec3<f32> {
-    var v = vec3<f32>(e, 1.0 - abs(e.x) - abs(e.y));
-    if v.z < 0.0 {
-        v = vec3<f32>((1.0 - abs(v.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), v.xy >= vec2<f32>(0.0)), v.z);
-    }
-    return normalize(v);
-}
-
 fn view_z(x: vec3<f32>) -> f32 {
     // Rays are scaled to unit view depth, so depth is the projection on the central one.
-    let fwd = pt.ray0.xyz + pt.rayx.xyz * (f32(pt.size.x) * 0.5) + pt.rayy.xyz * (f32(pt.size.y) * 0.5);
-    return dot(x - pt.cam.xyz, fwd);
+    return dot(x - pt.cam.xyz, pixel_ray(vec2<f32>(pt.size.xy) * 0.5));
 }
 
 fn cell_bits(c: u32) -> u32 {
-    return (c & 0xfffffu) | (pt_cell(c).layer << 24u);
+    return (c & DATA_CELL) | (pt_cell(c).layer << 24u);
 }
 
 fn lm_bits(lm: vec2<f32>) -> u32 {
@@ -111,7 +99,7 @@ fn fs_gbuffer(i: VsOut) -> GOut {
     }
     var o: GOut;
     if is_sky {
-        let grad = mix(i.color, i.color * 0.35 + vec3<f32>(0.01, 0.015, 0.04), pow(max(dir.y, 0.0), 0.6)) * select(0.7, 1.0, dir.y >= 0.0);
+        let grad = pt_sky_gradient(i.color, dir);
         var sky = texel.rgb;
         if has_tex {
             sky = sky_tone(sky, dir, li);
@@ -119,8 +107,7 @@ fn fs_gbuffer(i: VsOut) -> GOut {
         o.albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         o.emit = vec4<f32>(select(grad, sky, has_tex) * PT_SKY_LOOK + i.emissive, 1.0);
         o.nrm = oct_enc(-dir);
-        // Bit 21: sky (for the composite's haze).
-        o.data = vec4<u32>(i.cell | 0x200000u, 0u, PT_NONE, 0u);
+        o.data = vec4<u32>(i.cell | DATA_SKY, 0u, PT_NONE, 0u);
         return o;
     }
     var nm = n;
@@ -132,12 +119,13 @@ fn fs_gbuffer(i: VsOut) -> GOut {
     }
     let albedo = select(i.color, texel.rgb, has_tex);
     var emit = i.emissive * select(vec3<f32>(1.0), texel.rgb, has_tex);
-    if has_tex && g.look3.z > 0.5 {
+    let glows = has_tex && g.look3.z > 0.5;
+    if glows {
         emit += glow_look(albedo, glow_m);
     }
     let lamp = lamp_look(i.cell, i.world, n);
     let kind = select(0.0, f32((i.pbr >> 16u) & 15u) + 1.0, (i.pbr & 0x100000u) != 0u);
-    let cover = select(0.0, GLOW_COVER * glow_m * glow_m, has_tex && g.look3.z > 0.5);
+    let cover = select(0.0, GLOW_COVER * glow_m * glow_m, glows);
     o.albedo = vec4<f32>(albedo * lamp.w * (1.0 - cover), f32(i.pbr & 255u) / 255.0);
     o.emit = vec4<f32>(emit + lamp.rgb, kind + f32((i.pbr >> 8u) & 255u) / 256.0);
     o.nrm = oct_enc(nm);
@@ -164,12 +152,12 @@ fn fs_gprop(i: PropOut) -> GOut {
     o.albedo = vec4<f32>(texel.rgb, 1.0);
     o.emit = vec4<f32>(texel.rgb * select(0.0, g.look3.w * (0.2 + 0.8 * mask) * clamp(lv.w * 3.0, 0.2, 1.0), self_lit), 0.0);
     o.nrm = oct_enc(n);
-    o.data = vec4<u32>(cell_bits(i.cell) | 0x100000u, bitcast<u32>(view_z(i.world)), PT_NONE, pack2x16snorm(oct_enc(n)));
+    o.data = vec4<u32>(cell_bits(i.cell) | DATA_PROP, bitcast<u32>(view_z(i.world)), PT_NONE, pack2x16snorm(oct_enc(n)));
     if (i.flags & PROP_BACKDROP) != 0u {
         // Planets and the like are part of the sky.
         o.emit = vec4<f32>(texel.rgb * PT_SKY_LOOK, 1.0);
         o.albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-        o.data = vec4<u32>(i.cell | 0x200000u, 0u, PT_NONE, 0u);
+        o.data = vec4<u32>(i.cell | DATA_SKY, 0u, PT_NONE, 0u);
     }
     return o;
 }
@@ -222,8 +210,7 @@ fn pt_debug(mode: u32, d: vec3<f32>, ind: vec3<f32>, x: vec3<f32>, z: f32, ray: 
     }
     let h = pt_trace(pt.cam.xyz, ray, 1000.0, pt_cell(bitcast<u32>(pt.ray0.w)).layer);
     if mode == 3u && h.prim < PT_BLOCKED {
-        let c = cache_hit(h.prim, x);
-        return c.direct + c.indirect;
+        return cache_hit(h.prim, x);
     }
     if h.prim == PT_BLOCKED {
         return vec3<f32>(1.0, 0.0, 0.0);
@@ -255,9 +242,8 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
     let ex = pt_expo[0].x;
     // Lamps and sky keep their looks when the eye adapts to a dark room, up to a point.
     let glow_ex = clamp(mix(1.0, ex, 0.5), 0.6, 1.25);
-    let dbg = u32(g.look5.y);
     let z = bitcast<f32>(gd.y);
-    let ray = pt.ray0.xyz + pt.rayx.xyz * i.clip.x + pt.rayy.xyz * i.clip.y;
+    let ray = pixel_ray(i.clip.xy);
     if z <= 0.0 {
         if gd.x == 0u {
             // No cell here: the level's sky, if it has one.
@@ -270,12 +256,12 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
     }
     let al4 = textureLoad(c_albedo, px, 0);
     let albedo = al4.rgb;
-    let ns = oct_dec2(textureLoad(c_nrm, px, 0).xy);
-    let ng = oct_dec2(unpack2x16snorm(gd.w));
+    let ns = oct_dec(textureLoad(c_nrm, px, 0).xy);
+    let ng = oct_dec(unpack2x16snorm(gd.w));
     let x = pt.cam.xyz + ray * z;
     let dist = length(ray) * z;
     var d = textureLoad(c_d, px, 0).rgb;
-    var ind = textureLoad(c_i, px, 0).rgb + PT_AMBIENT;
+    var ind = textureLoad(c_i, px, 0).rgb;
     let dm = textureLoad(c_dir, px, 0).xyz;
     if pt.cam.w > 0.5 {
         return vec4<f32>(pt_debug(u32(pt.cam.w), d, ind, x, z, ray), 1.0);
@@ -287,11 +273,12 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
     let focus = clamp(dl / max(luma(d), 1e-5), 0.0, 1.0);
     let rel = clamp((dot(ns, ldir) + 0.12) / (max(dot(ng, ldir), 0.0) + 0.12), 0.15, 2.2);
     d *= mix(1.0, rel, focus);
-    ind *= clamp(1.0 + 0.6 * (dot(ns, normalize(ng + vec3<f32>(0.0, 0.5, 0.0))) - dot(ng, normalize(ng + vec3<f32>(0.0, 0.5, 0.0)))), 0.5, 1.3);
+    let idir = normalize(ng + vec3<f32>(0.0, 0.5, 0.0));
+    ind *= clamp(1.0 + 0.6 * (dot(ns, idir) - dot(ng, idir)), 0.5, 1.3);
     var e = d + ind;
     // Stepped bands, on the filtered light only.
     if g.look0.x > 0.5 {
-        let v = max(e.r, max(e.g, e.b)) * ex;
+        let v = pt_max3(e) * ex;
         let w = clamp(fwidth(sqrt(v)) * g.look0.x, 0.2, 0.5);
         e *= band(v, g.look0.x, w) / max(v, 1e-5);
     }
@@ -315,11 +302,11 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
             c += fr * (d / max(luma(d), 1e-5)) * (luma(d) * focus * k);
         }
     }
-    if dbg == 1u {
+    if u32(g.look5.y) == 1u {
         return vec4<f32>(albedo, 1.0);
     }
     // Camera fill, on what is dark only.
-    let dark = clamp(1.0 - 2.5 * max(e.r, max(e.g, e.b)) * ex, 0.0, 1.0);
+    let dark = clamp(1.0 - 2.5 * pt_max3(e) * ex, 0.0, 1.0);
     let head = g.look0.z * 0.3 * dark * pow(clamp(1.0 - dist / max(g.look0.w, 1e-3), 0.0, 1.0), g.look3.x) * (0.4 + 0.6 * max(dot(ns, -normalize(ray)), 0.0));
     c = pt_grade(c * ex + albedo * (head + ego_light(x, ns)), dist);
     c += emit * glow_ex;
@@ -345,8 +332,7 @@ fn fs_underwater_pt(i: BackOut) -> @location(0) vec4<f32> {
     let h = pt_trace(pt.cam.xyz, vec3<f32>(0.0, -1.0, 0.0), 100.0, layer);
     var lit = 0.0;
     if h.prim < PT_BLOCKED && !h.sky {
-        let c = cache_hit(h.prim, pt.cam.xyz - vec3<f32>(0.0, h.t, 0.0));
-        lit = pt_lum(c.direct + c.indirect);
+        lit = pt_lum(cache_hit(h.prim, pt.cam.xyz - vec3<f32>(0.0, h.t, 0.0)));
     }
     return vec4<f32>(fog.rgb * min(lit * pt_expo[0].x * 5.0, 1.2), fog.a);
 }
@@ -422,10 +408,9 @@ fn fs_liquid_pt(i: VsOut) -> @location(0) vec4<f32> {
     let down = pt_trace(i.world - vec3<f32>(0.0, select(0.002, -0.002, below), 0.0), vec3<f32>(0.0, -1.0, 0.0), 100.0, cell.layer);
     var lit = vec3<f32>(0.0);
     if down.prim < PT_BLOCKED && !down.sky {
-        let c = cache_hit(down.prim, i.world - vec3<f32>(0.0, down.t, 0.0));
-        lit = c.direct + c.indirect;
+        lit = cache_hit(down.prim, i.world - vec3<f32>(0.0, down.t, 0.0));
     }
-    var prm = liquid_params(kind);
+    let prm = liquid_params(kind);
     let d = textureLoad(depth_tex, vec2<i32>(i.clip.xy), 0);
     let thick = select(length(world_at(i.clip.xy, d) - i.world), 1e3, d >= SKY_TEST);
     var opac = min(1.0 - (1.0 - 0.6 * prm.y) * exp(-thick * prm.x * 0.7), 0.97);
