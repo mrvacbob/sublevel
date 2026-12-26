@@ -49,22 +49,17 @@ fn doorway() -> Level {
         materials: [[0.25, 0.45, 0.65], [0.9, 0.35, 0.1]]
             .into_iter()
             .map(|color| Material {
-                name: String::new(),
                 color,
-                texture: None,
-                emissive: [0.; 3],
-                glow: None,
                 ..Default::default()
             })
             .collect(),
-        lights: vec![],
-        media: vec![],
-        spawns: vec![],
         ..Default::default()
     }
 }
 fn no_errors(l: &Level) -> bool {
-    l.validate().iter().all(|i| i.severity != sl_map::Severity::Error)
+    l.validate()
+        .iter()
+        .all(|i| i.severity != sl_map::Severity::Error)
 }
 fn camera(cell: u32) -> Camera {
     Camera {

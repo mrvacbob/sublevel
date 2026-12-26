@@ -44,7 +44,7 @@ fn main() {
             let denom = e.perp_dot(d.truncate()); // >0 moving inward for CCW
             if denom >= 0.0 { continue; }
             let t = e.perp_dot(a - eye.truncate()) / denom;
-            if t > t0 - 1e-9 && best.map_or(true, |(bt, _)| t < bt) { best = Some((t, i)); }
+            if t > t0 - 1e-9 && best.is_none_or(|(bt, _)| t < bt) { best = Some((t, i)); }
         }
         let Some((t, i)) = best else { println!("no exit"); break };
         let z = (eye.z + d.z * t) * u;
