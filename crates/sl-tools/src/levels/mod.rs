@@ -12,14 +12,17 @@ pub fn all() -> Vec<(&'static str, Level)> {
     vec![("hangar", hangar::build()), ("stacked", stacked::build()), ("overlap", overlap::build())]
 }
 
-/// Rectangular grid of cells between the cut lines. `f(col, row)` gives `(floor, ceil, style)`
-/// or `None` to leave a hole. Adjacent present cells are connected. Indexed `[row][col]`.
-fn grid(
+/// Cell ids of a rectangular tiling, indexed `[row][col]`; `None` is a hole.
+type Tiles = Vec<Vec<Option<CellId>>>;
+
+/// Rectangular tiling between cut lines (no portals). `f(col, row)` gives `(floor, ceil, style)`
+/// or `None` to leave a hole.
+fn tile(
     b: &mut LevelBuilder,
     xs: &[f64],
     ys: &[f64],
     mut f: impl FnMut(usize, usize) -> Option<(f64, f64, Style)>,
-) -> Vec<Vec<Option<CellId>>> {
+) -> Tiles {
     let mut ids = vec![vec![None; xs.len() - 1]; ys.len() - 1];
     for r in 0..ys.len() - 1 {
         for c in 0..xs.len() - 1 {
@@ -28,6 +31,12 @@ fn grid(
             }
         }
     }
+    ids
+}
+
+/// [`tile`], with adjacent cells connected.
+fn grid(b: &mut LevelBuilder, xs: &[f64], ys: &[f64], f: impl FnMut(usize, usize) -> Option<(f64, f64, Style)>) -> Tiles {
+    let ids = tile(b, xs, ys, f);
     for r in 0..ids.len() {
         for c in 0..ids[r].len() {
             let Some(a) = ids[r][c] else { continue };

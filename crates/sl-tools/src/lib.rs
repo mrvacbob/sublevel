@@ -1,4 +1,4 @@
-//! Level generators and helpers for Sublevel. The builder, a private sanity pass and an SVG
+//! Level generators and helpers for Sublevel. The builder, a sanity pass and an SVG
 //! preview writer live here; the actual level definitions are in `levels`.
 
 pub mod builder;

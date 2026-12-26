@@ -1,6 +1,6 @@
 //! Quick top-down SVG preview of a level, for a human to eyeball.
 
-use sl_map::{Level, UNITS};
+use sl_map::{Cell, Level, UNITS};
 use std::fmt::Write;
 
 pub fn to_svg(level: &Level) -> String {
@@ -23,34 +23,19 @@ pub fn to_svg(level: &Level) -> String {
     // Low floors first so higher cells draw over them where they overlap.
     let mut order: Vec<usize> = (0..level.cells.len()).collect();
     order.sort_by_key(|&i| level.cells[i].floor_h);
-    for &i in &order {
-        let c = &level.cells[i];
-        let col = level.materials[c.floor.material as usize].color;
-        let rgb = |c: f32| (c.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
-        let pts: Vec<String> = c
-            .verts
-            .iter()
-            .map(|&v| {
-                let (x, y) = px(level.vertices[v as usize]);
-                format!("{x:.1},{y:.1}")
-            })
-            .collect();
-        writeln!(
-            o,
-            r##"<polygon points="{}" fill="rgb({},{},{})" fill-opacity="0.6" stroke="none"/>"##,
-            pts.join(" "),
-            rgb(col[0]),
-            rgb(col[1]),
-            rgb(col[2])
-        )
-        .unwrap();
+    let corners_of = |c: &Cell| c.verts.iter().map(|&v| px(level.vertices[v as usize])).collect::<Vec<_>>();
+    let cells: Vec<_> = order.into_iter().map(|i| (i, &level.cells[i], corners_of(&level.cells[i]))).collect();
+    let rgb = |c: f32| (c.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
+    for (_, c, corners) in &cells {
+        let [r, g, b] = level.materials[c.floor.material as usize].color.map(rgb);
+        let points: Vec<String> = corners.iter().map(|(x, y)| format!("{x:.1},{y:.1}")).collect();
+        let points = points.join(" ");
+        writeln!(o, r##"<polygon points="{points}" fill="rgb({r},{g},{b})" fill-opacity="0.6" stroke="none"/>"##).unwrap();
     }
-    for &i in &order {
-        let c = &level.cells[i];
-        let n = c.verts.len();
+    for (_, c, corners) in &cells {
         for (k, e) in c.edges.iter().enumerate() {
-            let (ax, ay) = px(level.vertices[c.verts[k] as usize]);
-            let (bx, by) = px(level.vertices[c.verts[(k + 1) % n] as usize]);
+            let (ax, ay) = corners[k];
+            let (bx, by) = corners[(k + 1) % corners.len()];
             let style = if e.neighbor.is_some() {
                 r##"stroke="#58c878" stroke-width="0.8" stroke-dasharray="3,3" stroke-opacity="0.7""##
             } else {
@@ -59,15 +44,9 @@ pub fn to_svg(level: &Level) -> String {
             writeln!(o, r#"<line x1="{ax:.1}" y1="{ay:.1}" x2="{bx:.1}" y2="{by:.1}" {style}/>"#).unwrap();
         }
     }
-    for &i in &order {
-        let c = &level.cells[i];
-        let n = c.verts.len() as f64;
-        let (mut cx, mut cy) = (0.0, 0.0);
-        for &v in &c.verts {
-            let (x, y) = px(level.vertices[v as usize]);
-            cx += x / n;
-            cy += y / n;
-        }
+    for (i, c, corners) in &cells {
+        let n = corners.len() as f64;
+        let (cx, cy) = corners.iter().fold((0.0, 0.0), |(cx, cy), (x, y)| (cx + x / n, cy + y / n));
         let label = format!("{i}  z{:.2}", c.floor_h as f64 / UNITS as f64);
         writeln!(o, r##"<text x="{cx:.1}" y="{cy:.1}" font-size="6" fill="#ffd95a" text-anchor="middle" font-family="monospace">{label}</text>"##).unwrap();
     }

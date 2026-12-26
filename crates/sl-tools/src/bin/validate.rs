@@ -3,6 +3,11 @@
 
 use sl_map::{Level, Severity};
 
+fn load(path: &str) -> Result<Level, String> {
+    let json = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    Level::from_json(&json).map_err(|e| e.to_string())
+}
+
 fn main() {
     let mut failed = false;
     let paths: Vec<String> = std::env::args().skip(1).collect();
@@ -11,7 +16,7 @@ fn main() {
         std::process::exit(2);
     }
     for path in paths {
-        let level = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| Level::from_json(&s).map_err(|e| e.to_string())) {
+        let level = match load(&path) {
             Ok(l) => l,
             Err(e) => {
                 println!("{path}: cannot load: {e}");
