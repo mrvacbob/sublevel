@@ -205,10 +205,8 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
         if shadows && sv > 0.015 && sv < 0.985 {
             // A shadow edge is near: trace the sun per pixel, four samples over the pixel's
             // footprint, so the edge is crisp and antialiased.
-            sv = 0.0;
-            for (var k = 0u; k < 4u; k++) {
-                sv += 0.25 * shadow_ray(b + gi_subpixel(k, dx, dy), sd, 500.0, mask);
-            }
+            sv = 0.25 * (shadow_ray(b + dx * 0.375 + dy * 0.125, sd, 500.0, mask) + shadow_ray(b - dx * 0.375 - dy * 0.125, sd, 500.0, mask)
+                + shadow_ray(b + dx * 0.125 - dy * 0.375, sd, 500.0, mask) + shadow_ray(b - dx * 0.125 + dy * 0.375, sd, 500.0, mask));
         }
         let s = gp.sun_col.rgb * (max(dot(nm, sd), 0.0) * sv) * ex_k;
         direct += s;
