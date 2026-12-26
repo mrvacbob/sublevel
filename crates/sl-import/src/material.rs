@@ -13,7 +13,8 @@
 //!
 //! The kind then sets roughness, metalness and how strong the derived normal map is.
 
-use sl_map::{Level, SurfaceMode};
+use crate::pixels::{hsv, put, sobel, wrap, wrapped};
+use sl_map::{Level, Surface, SurfaceMode};
 use std::collections::{HashMap, HashSet};
 
 pub const KINDS: [&str; 9] = ["bare_metal", "painted_metal", "stone", "concrete", "organic", "glass", "liquid", "screen", "other"];
@@ -101,48 +102,46 @@ impl Authored {
 pub fn usage(level: &Level) -> Authored {
     let mut out: HashMap<String, Usage> = HashMap::new();
     let mut paths = HashSet::new();
-    {
-        let key_of = |m: u32| level.materials.get(m as usize).and_then(|m| m.texture.as_deref()).map(base_key);
-        let light_of = |s: &sl_map::Surface| s.light.and_then(|l| level.lights.get(l as usize)).map_or(1.0, |l| l.intensity);
-        let mut add = |s: &sl_map::Surface, f: &dyn Fn(&mut Usage), platform: bool| {
-            let Some(k) = key_of(s.material) else { return };
-            paths.extend(level.materials[s.material as usize].texture.clone());
-            let u = out.entry(k).or_default();
-            f(u);
-            if platform {
-                u.platform += 1;
-            }
-            match s.mode {
-                SurfaceMode::Sky => u.sky += 1,
-                SurfaceMode::Animated => u.animated += 1,
-                SurfaceMode::Normal => {}
-            }
-            u.light_sum += light_of(s) as f64;
-            u.light_n += 1;
-        };
-        for cell in &level.cells {
-            let plat = cell.platform.is_some();
-            add(&cell.floor, &|u| u.floor += 1, plat);
-            add(&cell.ceiling, &|u| u.ceiling += 1, plat);
-            for e in &cell.edges {
-                let nb_plat = e.neighbor.and_then(|n| level.cells.get(n as usize)).is_some_and(|c| c.platform.is_some());
-                let portal = e.neighbor.is_some();
-                if let Some(s) = &e.wall {
-                    if portal {
-                        add(s, &|u| u.middle += 1, plat || nb_plat);
-                    } else {
-                        add(s, &|u| u.wall += 1, plat);
-                    }
+    let key_of = |m: u32| level.materials.get(m as usize).and_then(|m| m.texture.as_deref()).map(base_key);
+    let light_of = |s: &Surface| s.light.and_then(|l| level.lights.get(l as usize)).map_or(1.0, |l| l.intensity);
+    let mut add = |s: &Surface, f: &dyn Fn(&mut Usage), platform: bool| {
+        let Some(k) = key_of(s.material) else { return };
+        paths.extend(level.materials[s.material as usize].texture.clone());
+        let u = out.entry(k).or_default();
+        f(u);
+        if platform {
+            u.platform += 1;
+        }
+        match s.mode {
+            SurfaceMode::Sky => u.sky += 1,
+            SurfaceMode::Animated => u.animated += 1,
+            SurfaceMode::Normal => {}
+        }
+        u.light_sum += light_of(s) as f64;
+        u.light_n += 1;
+    };
+    for cell in &level.cells {
+        let plat = cell.platform.is_some();
+        add(&cell.floor, &|u| u.floor += 1, plat);
+        add(&cell.ceiling, &|u| u.ceiling += 1, plat);
+        for e in &cell.edges {
+            let nb_plat = e.neighbor.and_then(|n| level.cells.get(n as usize)).is_some_and(|c| c.platform.is_some());
+            let portal = e.neighbor.is_some();
+            if let Some(s) = &e.wall {
+                if portal {
+                    add(s, &|u| u.middle += 1, plat || nb_plat);
+                } else {
+                    add(s, &|u| u.wall += 1, plat);
                 }
-                for s in [&e.upper, &e.lower].into_iter().flatten() {
-                    add(s, &|u| u.wall += 1, plat || nb_plat);
-                }
+            }
+            for s in [&e.upper, &e.lower].into_iter().flatten() {
+                add(s, &|u| u.wall += 1, plat || nb_plat);
             }
         }
-        for m in &level.media {
-            if let Some(k) = m.material.and_then(key_of) {
-                out.entry(k).or_default().liquid += 1;
-            }
+    }
+    for m in &level.media {
+        if let Some(k) = m.material.and_then(key_of) {
+            out.entry(k).or_default().liquid += 1;
         }
     }
     Authored { usage: out, paths }
@@ -176,24 +175,6 @@ pub struct Stats {
     pub molten: bool,
 }
 
-pub(crate) fn hsv(p: &[u8]) -> (f32, f32, f32) {
-    let [r, g, b] = [p[0], p[1], p[2]].map(|v| v as f32 / 255.0);
-    let mx = r.max(g).max(b);
-    let mn = r.min(g).min(b);
-    let d = mx - mn;
-    let s = if mx > 0.0 { d / mx } else { 0.0 };
-    let h = if d <= 1e-6 {
-        0.0
-    } else if mx == r {
-        60.0 * (((g - b) / d).rem_euclid(6.0))
-    } else if mx == g {
-        60.0 * ((b - r) / d + 2.0)
-    } else {
-        60.0 * ((r - g) / d + 4.0)
-    };
-    (h, s, mx)
-}
-
 pub fn stats(w: usize, h: usize, rgba: &[u8], glow: Option<&crate::tex::Glow>) -> Stats {
     let n = w * h;
     let mut st = Stats { screen: glow.map_or(0.0, |g| g.screen), molten: glow.is_some_and(|g| g.molten), ..Default::default() };
@@ -204,7 +185,7 @@ pub fn stats(w: usize, h: usize, rgba: &[u8], glow: Option<&crate::tex::Glow>) -
         rgba.chunks_exact(4).take(n).map(|p| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0).collect();
     let opaque: Vec<bool> = rgba.chunks_exact(4).take(n).map(|p| p[3] >= 128).collect();
     let cnt = opaque.iter().filter(|&&o| o).count().max(1) as f32;
-    let at = |x: isize, y: isize| lum[(y.rem_euclid(h as isize) as usize) * w + x.rem_euclid(w as isize) as usize];
+    let at = wrapped(&lum, w, h);
     let mut sum = 0.0;
     let mut sum2 = 0.0;
     for (i, p) in rgba.chunks_exact(4).take(n).enumerate() {
@@ -243,7 +224,7 @@ pub fn stats(w: usize, h: usize, rgba: &[u8], glow: Option<&crate::tex::Glow>) -
     let (mut extrema, mut flat, mut hi_cnt) = (0usize, 0usize, 0usize);
     let hi_t = st.mean_l + 1.8 * st.std_l;
     let is_hi = |x: isize, y: isize| {
-        let i = (y.rem_euclid(h as isize) as usize) * w + x.rem_euclid(w as isize) as usize;
+        let i = wrap(w, h, x, y);
         let (_, s, _) = hsv(&rgba[i * 4..i * 4 + 4]);
         lum[i] > hi_t && s < 0.3
     };
@@ -253,8 +234,8 @@ pub fn stats(w: usize, h: usize, rgba: &[u8], glow: Option<&crate::tex::Glow>) -
             if !opaque[i] {
                 continue;
             }
-            let gx = (at(x + 1, y - 1) + 2.0 * at(x + 1, y) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2.0 * at(x - 1, y) - at(x - 1, y + 1)) / 4.0;
-            let gy = (at(x - 1, y + 1) + 2.0 * at(x, y + 1) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2.0 * at(x, y - 1) - at(x + 1, y - 1)) / 4.0;
+            let (gx, gy) = sobel(&at, x, y);
+            let (gx, gy) = (gx / 4.0, gy / 4.0);
             let e = gx * gx + gy * gy;
             e_all += e;
             if gx.abs() > 4.7 * gy.abs() || gy.abs() > 4.7 * gx.abs() {
@@ -293,10 +274,9 @@ pub fn stats(w: usize, h: usize, rgba: &[u8], glow: Option<&crate::tex::Glow>) -
         }
     }
     st.axis = if e_all > 1e-9 { e_axis / e_all } else { 0.5 };
-    let mut ob = obins;
-    ob.sort_by(|a, b| b.total_cmp(a));
-    st.oriented = if e_all > 1e-9 { (((ob[0] + ob[1]) / e_all - 0.25) / 0.75).clamp(0.0, 1.0) } else { 0.0 };
-    let concentration = |v: &mut Vec<f32>| {
+    obins.sort_by(|a, b| b.total_cmp(a));
+    st.oriented = if e_all > 1e-9 { (((obins[0] + obins[1]) / e_all - 0.25) / 0.75).clamp(0.0, 1.0) } else { 0.0 };
+    let concentration = |v: &mut [f32]| {
         let total: f32 = v.iter().sum();
         if total <= 1e-9 || v.len() < 8 {
             return 0.0;
@@ -395,26 +375,29 @@ pub fn decide(sc: &[f32; 9], s: &Stats, u: &Usage) -> Guess {
 /// the mean scores of the other textures in the same collection, of those the maps use themselves.
 pub fn classify(items: &[(String, Stats, Usage)]) -> HashMap<String, Guess> {
     let raw: Vec<[f32; 9]> = items.iter().map(|(_, s, u)| scores(s, u)).collect();
-    let mut by_coll: HashMap<Option<u32>, ([f32; 9], usize)> = HashMap::new();
+    /// Totals over the used textures of one collection.
+    #[derive(Clone, Copy, Default)]
+    struct Collection {
+        sum: [f32; 9],
+        n: usize,
+        /// How many look like stone or concrete on their own.
+        rocks: usize,
+    }
+    let mut by_coll: HashMap<Option<u32>, Collection> = HashMap::new();
     let used = |u: &Usage| u.total() + u.liquid > 0;
     for ((k, _, _), sc) in items.iter().zip(&raw).filter(|((_, _, u), _)| used(u)) {
-        let e = by_coll.entry(collection_of(k)).or_insert(([0.0; 9], 0));
+        let e = by_coll.entry(collection_of(k)).or_default();
         for i in 0..9 {
-            e.0[i] += sc[i];
+            e.sum[i] += sc[i];
         }
-        e.1 += 1;
-    }
-    // Share of each collection that looks like stone or concrete on its own.
-    let rock = |sc: &[f32; 9]| sc[2].max(sc[3]) >= sc.iter().copied().fold(f32::MIN, f32::max);
-    let mut rocks: HashMap<Option<u32>, usize> = HashMap::new();
-    for ((k, _, _), sc) in items.iter().zip(&raw).filter(|((_, _, u), _)| used(u)) {
-        *rocks.entry(collection_of(k)).or_default() += rock(sc) as usize;
+        e.n += 1;
+        e.rocks += (sc[2].max(sc[3]) >= sc.iter().copied().fold(f32::MIN, f32::max)) as usize;
     }
     items
         .iter()
         .zip(&raw)
         .map(|((k, s, u), sc)| {
-            let (sum, n) = by_coll.get(&collection_of(k)).copied().unwrap_or(([0.0; 9], 0));
+            let Collection { sum, n, rocks } = by_coll.get(&collection_of(k)).copied().unwrap_or_default();
             // This texture's own share of the sums.
             let own = used(u) as usize;
             let mut blended = *sc;
@@ -426,7 +409,7 @@ pub fn classify(items: &[(String, Stats, Usage)]) -> HashMap<String, Guess> {
             }
             // Columns and carved slabs in a masonry set have the straight lines of metal panels:
             // there, metal needs clearly better evidence, or marble gets a metallic sparkle.
-            if rocks.get(&collection_of(k)).copied().unwrap_or(0) * 2 >= n && n >= 8 {
+            if rocks * 2 >= n && n >= 8 {
                 blended[0] -= 0.5;
                 blended[1] -= 0.3;
             }
@@ -511,7 +494,7 @@ pub fn draw_text(img: &mut [u8], w: usize, h: usize, x: usize, y: usize, text: &
                 if row & (16 >> rx) != 0 {
                     let (px, py) = (x + ci * 6 + rx, y + ry);
                     if px < w && py < h {
-                        img[(py * w + px) * 4..][..4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                        put(img, w, px, py, [rgb[0], rgb[1], rgb[2], 255]);
                     }
                 }
             }
@@ -538,11 +521,8 @@ pub fn material_sheet(items: &[SheetItem], cols: usize) -> (usize, usize, Vec<u8
     let (cw, ch) = (200usize, 150usize);
     let rows = items.len().div_ceil(cols).max(1);
     let (w, h) = (cols * cw, rows * ch);
-    let mut img = vec![0u8; w * h * 4];
-    for p in img.chunks_mut(4) {
-        p.copy_from_slice(&[24, 24, 28, 255]);
-    }
-    let blit = |img: &mut Vec<u8>, src: &[u8], sw: usize, sh: usize, ox: usize, oy: usize, size: usize, opaque: bool| {
+    let mut img = [24, 24, 28, 255].repeat(w * h);
+    let blit = |img: &mut [u8], src: &[u8], sw: usize, sh: usize, ox: usize, oy: usize, size: usize, opaque: bool| {
         let scale = sw.max(sh).max(1);
         for y in 0..size {
             for x in 0..size {
@@ -551,12 +531,8 @@ pub fn material_sheet(items: &[SheetItem], cols: usize) -> (usize, usize, Vec<u8
                     continue;
                 }
                 let s = &src[(sy * sw + sx) * 4..][..4];
-                let d = &mut img[((oy + y) * w + ox + x) * 4..][..4];
-                if s[3] < 128 && !opaque {
-                    d.copy_from_slice(&[255, 0, 255, 255]);
-                } else {
-                    d.copy_from_slice(&[s[0], s[1], s[2], 255]);
-                }
+                let shown = if s[3] < 128 && !opaque { [255, 0, 255, 255] } else { [s[0], s[1], s[2], 255] };
+                put(img, w, ox + x, oy + y, shown);
             }
         }
     };
@@ -569,7 +545,7 @@ pub fn material_sheet(items: &[SheetItem], cols: usize) -> (usize, usize, Vec<u8
         let col = kind_color(it.guess.kind);
         for y in oy + 132..oy + 148 {
             for x in ox + 2..ox + cw - 2 {
-                img[(y * w + x) * 4..][..4].copy_from_slice(&[col[0] / 3, col[1] / 3, col[2] / 3, 255]);
+                put(&mut img, w, x, y, [col[0] / 3, col[1] / 3, col[2] / 3, 255]);
             }
         }
         let unsure = if it.guess.margin < 0.15 { "?" } else { "" };

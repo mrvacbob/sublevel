@@ -9,7 +9,7 @@
 //! scaled down to at most [`MAX_SIZE`] texels. Untrusted input: every read is checked and
 //! problems are reported, never panicked on.
 
-use crate::enhance::{downsample, Img};
+use crate::enhance::{downsample, half, Img};
 use crate::tex::{decode_png, Orient, TexKey};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -158,27 +158,9 @@ fn fit(mut img: Img, normal: bool) -> Img {
             }
             img = Img { w, h, px: (0..w * h).map(|i| img.px[(i / w) * img.w + i % w]).collect() };
         }
-        img = if normal { downsample_plain(&img) } else { downsample(&img, 2) };
+        img = if normal { half(&img) } else { downsample(&img, 2) };
     }
     img
-}
-
-fn downsample_plain(img: &Img) -> Img {
-    let (w, h) = (img.w / 2, img.h / 2);
-    let mut px = Vec::with_capacity(w * h);
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = [0f32; 4];
-            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let p = img.px[(2 * y + dy) * img.w + 2 * x + dx];
-                for k in 0..4 {
-                    acc[k] += p[k] * 0.25;
-                }
-            }
-            px.push(acc);
-        }
-    }
-    Img { w, h, px }
 }
 
 /// Image laid out like the original export for orientation `o` (replacements are drawn

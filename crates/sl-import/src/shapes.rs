@@ -3,7 +3,7 @@
 //!
 //! Everything is bounds-checked; malformed input yields `ImportError`, never a panic.
 
-use crate::wad::{macbinary_data_fork, macbinary_resource_fork, ImportError, Reader, Result};
+use crate::wad::{c_string, macbinary_data_fork, macbinary_resource_fork, ImportError, Reader, Result};
 
 pub const COLLECTIONS: usize = 32;
 const HEADER_BYTES: usize = 32;
@@ -38,8 +38,6 @@ pub struct Collection<'a> {
     pub clut_count: usize,
     /// `clut_count * color_count` entries, table-major.
     pub colors: Vec<Rgb>,
-    /// Parallel to `colors`: the entry is flagged self-luminescent (0x80), i.e. lit parts.
-    pub luminous: Vec<bool>,
     hl_offsets: Vec<u32>,
     ll_offsets: Vec<u32>,
     /// bitmap index per low-level shape.
@@ -76,23 +74,23 @@ fn bad(msg: impl Into<String>) -> ImportError {
 
 impl ShapesFile {
     pub fn parse(data: Vec<u8>) -> Result<ShapesFile> {
-        match Self::parse_plain(data.clone()) {
-            Ok(f) => Ok(f),
-            Err(first) => {
-                let fork = macbinary_data_fork(&data).and_then(|f| Self::parse_plain(f.to_vec()).ok());
-                if let Some(f) = fork {
-                    return Ok(f);
-                }
-                // First-game files keep everything in the resource fork (MacBinary-wrapped, or
-                // a bare resource fork).
-                if let Some(rf) = macbinary_resource_fork(&data) {
-                    if let Ok(f) = Self::parse_m1(rf) {
-                        return Ok(f);
-                    }
-                }
-                Self::parse_m1(&data).map_err(|_| first)
-            }
+        let first = match Self::parse_headers(&data) {
+            Ok(headers) => return Ok(ShapesFile { data, headers, m1: false }),
+            Err(e) => e,
+        };
+        if let Some(fork) = macbinary_data_fork(&data)
+            && let Ok(headers) = Self::parse_headers(fork)
+        {
+            return Ok(ShapesFile { data: fork.to_vec(), headers, m1: false });
         }
+        // First-game files keep everything in the resource fork (MacBinary-wrapped, or a bare
+        // resource fork).
+        if let Some(rf) = macbinary_resource_fork(&data)
+            && let Ok(f) = Self::parse_m1(rf)
+        {
+            return Ok(f);
+        }
+        Self::parse_m1(&data).map_err(|_| first)
     }
 
     /// Resource fork: 16-byte header (data offset, map offset, data length, map length), data
@@ -145,8 +143,9 @@ impl ShapesFile {
         Ok(ShapesFile { data: rf.to_vec(), headers, m1: true })
     }
 
-    fn parse_plain(data: Vec<u8>) -> Result<ShapesFile> {
-        let mut r = Reader::new(&data, "shapes collection headers");
+    /// The 32 collection headers a later-format file starts with.
+    fn parse_headers(data: &[u8]) -> Result<Vec<Header>> {
+        let mut r = Reader::new(data, "shapes collection headers");
         let mut headers = Vec::with_capacity(COLLECTIONS);
         let mut present = 0;
         for _ in 0..COLLECTIONS {
@@ -167,7 +166,7 @@ impl ShapesFile {
         if present == 0 {
             return Err(bad("not a recognised shapes file (no collections)"));
         }
-        Ok(ShapesFile { data, headers, m1: false })
+        Ok(headers)
     }
 
     /// Whether the file has 8-bit data for this collection.
@@ -204,37 +203,36 @@ impl ShapesFile {
         };
         let (color_count, clut_count) = (count(color_count, "colour")?.min(256), count(clut_count, "clut")?);
         let (ll_count, bm_count) = (count(ll_count, "shape")?, count(bm_count, "bitmap")?);
+        let hl_count = count(hl_count, "high-level shape")?;
         let at = |off: i32| usize::try_from(off).ok().filter(|&o| o <= data.len()).ok_or(ImportError::Truncated("collection table"));
 
-        let hl_count = count(hl_count, "high-level shape")?;
         let mut colors = Vec::with_capacity(color_count * clut_count);
-        let mut luminous = Vec::with_capacity(color_count * clut_count);
         if color_count * clut_count > 0 {
             let mut c = Reader::new(&data[at(color_off)?..], "colour table");
             for _ in 0..color_count * clut_count {
-                luminous.push(c.take(2)?[0] & 0x80 != 0); // flags, value
+                c.skip(2)?; // flags, value
                 colors.push([(c.u16()? >> 8) as u8, (c.u16()? >> 8) as u8, (c.u16()? >> 8) as u8]);
             }
         }
 
         let offsets = |off: i32, n: usize, what: &'static str| -> Result<Vec<u32>> {
+            if n == 0 {
+                return Ok(Vec::new());
+            }
             let mut t = Reader::new(&data[at(off)?..], what);
             (0..n).map(|_| t.u32()).collect()
         };
-        let hl_offsets = if hl_count > 0 { offsets(hl_off, hl_count, "high-level shape offset table")? } else { Vec::new() };
+        let hl_offsets = offsets(hl_off, hl_count, "high-level shape offset table")?;
+        let ll_offsets = offsets(ll_off, ll_count, "shape offset table")?;
         let mut shape_bitmap = Vec::with_capacity(ll_count);
-        let mut ll_offsets = Vec::new();
-        if ll_count > 0 {
-            ll_offsets = offsets(ll_off, ll_count, "shape offset table")?;
-            for &o in &ll_offsets {
-                let rec = data.get(o as usize..).ok_or(ImportError::Truncated("low-level shape"))?;
-                let mut s = Reader::new(rec, "low-level shape");
-                s.skip(2 + 4)?; // flags, minimum light
-                shape_bitmap.push(s.i16()?);
-            }
+        for &o in &ll_offsets {
+            let rec = data.get(o as usize..).ok_or(ImportError::Truncated("low-level shape"))?;
+            let mut s = Reader::new(rec, "low-level shape");
+            s.skip(2 + 4)?; // flags, minimum light
+            shape_bitmap.push(s.i16()?);
         }
-        let bitmap_offsets = if bm_count > 0 { offsets(bm_off, bm_count, "bitmap offset table")? } else { Vec::new() };
-        Ok(Collection { data, color_count, clut_count, colors, luminous, hl_offsets, ll_offsets, shape_bitmap, bitmap_offsets, m1: self.m1 })
+        let bitmap_offsets = offsets(bm_off, bm_count, "bitmap offset table")?;
+        Ok(Collection { data, color_count, clut_count, colors, hl_offsets, ll_offsets, shape_bitmap, bitmap_offsets, m1: self.m1 })
     }
 }
 
@@ -259,16 +257,12 @@ pub struct LowShape {
 }
 
 impl Collection<'_> {
-    pub fn high_shape_count(&self) -> usize {
-        self.hl_offsets.len()
-    }
-
     /// High-level shape `index` (what object shape descriptors name), first view and frame.
     pub fn high_shape(&self, index: usize) -> Option<HighShape> {
         let off = *self.hl_offsets.get(index)? as usize;
         let mut r = Reader::new(self.data.get(off..)?, "high-level shape");
         r.skip(4).ok()?; // type, flags
-        let name = crate::wad::c_string(r.take(34).ok()?.get(1..).unwrap_or(&[]));
+        let name = c_string(r.take(34).ok()?.get(1..).unwrap_or(&[]));
         r.skip(2 + 2 + 2 + 2 + 2 + 2 + 6 + 2 + 2 + 28).ok()?; // views .. unused
         let low = usize::try_from(r.i16().ok()?).ok().filter(|&l| l < self.ll_offsets.len())?;
         Some(HighShape { name, low })
@@ -283,10 +277,6 @@ impl Collection<'_> {
         r.skip(8).ok()?; // origin, key point
         let (left, right, top, bottom) = (r.i16().ok()?, r.i16().ok()?, r.i16().ok()?, r.i16().ok()?);
         Some(LowShape { bitmap, x_mirrored: flags & 0x8000 != 0, left, right, top, bottom })
-    }
-
-    pub fn shape_count(&self) -> usize {
-        self.shape_bitmap.len()
     }
 
     /// Bitmap index used by a low-level shape.
@@ -317,8 +307,7 @@ impl Collection<'_> {
         let mut stored = vec![0u8; rows * row_len];
         if rle && self.m1 {
             // Per row: opcodes until 0; n > 0 copies n bytes, n < 0 skips -n transparent pixels.
-            for row in 0..rows {
-                let line = &mut stored[row * row_len..(row + 1) * row_len];
+            for line in stored.chunks_exact_mut(row_len) {
                 let mut x = 0usize;
                 loop {
                     let op = r.i16()?;
@@ -336,7 +325,7 @@ impl Collection<'_> {
                 }
             }
         } else if rle {
-            for row in 0..rows {
+            for line in stored.chunks_exact_mut(row_len) {
                 let first = r.i16()?;
                 let last = r.i16()?;
                 let (Ok(first), Ok(last)) = (usize::try_from(first), usize::try_from(last)) else {
@@ -345,12 +334,12 @@ impl Collection<'_> {
                 if first > last || last > row_len {
                     return Err(bad("run bounds outside bitmap row"));
                 }
-                stored[row * row_len + first..row * row_len + last].copy_from_slice(r.take(last - first)?);
+                line[first..last].copy_from_slice(r.take(last - first)?);
             }
         } else {
             let bpr = usize::try_from(bytes_per_row).ok().filter(|&b| b >= row_len).ok_or_else(|| bad("bad bytes per row"))?;
-            for row in 0..rows {
-                stored[row * row_len..(row + 1) * row_len].copy_from_slice(&r.take(bpr)?[..row_len]);
+            for line in stored.chunks_exact_mut(row_len) {
+                line.copy_from_slice(&r.take(bpr)?[..row_len]);
             }
         }
         Ok(Bitmap { width, height, column_order, rle, stored })
