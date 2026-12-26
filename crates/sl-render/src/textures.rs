@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use glam::Vec3;
 use sl_map::{Level, SurfaceMode};
 
 use crate::props::PropSprites;
@@ -195,10 +196,49 @@ pub(crate) fn srgb_to_linear(c: u8) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
-fn linear_to_srgb(c: f32) -> u8 {
+pub(crate) fn linear_to_srgb(c: f32) -> u8 {
     let c = c.clamp(0.0, 1.0);
-    let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
-    (s * 255.0 + 0.5) as u8
+    unorm8(if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 })
+}
+
+/// `v` (0..1) as a byte, rounded.
+pub(crate) fn unorm8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// Mip chain of `img` resampled to `size`x`size`: level 0 first, down to 1x1. Upscaling is nearest,
+/// downscaling and mips are box filters: `texel` decodes a source texel (RGBA bytes), `mean`
+/// combines the ones a destination texel covers, `encode` packs one into `N` bytes.
+fn box_chain<T: Copy, const N: usize>(img: &Image, size: u32, texel: impl Fn(&[u8]) -> T, mean: impl Fn(&[T]) -> T, encode: impl Fn(T) -> [u8; N]) -> Vec<Vec<u8>> {
+    let mut cur: Vec<T> = Vec::with_capacity((size * size) as usize);
+    let mut covered = Vec::new();
+    for y in 0..size {
+        let (y0, y1) = span(y, size, img.height);
+        for x in 0..size {
+            let (x0, x1) = span(x, size, img.width);
+            covered.clear();
+            for sy in y0..y1 {
+                let row = &img.rgba[((sy * img.width + x0) * 4) as usize..((sy * img.width + x1) * 4) as usize];
+                covered.extend(row.chunks_exact(4).map(&texel));
+            }
+            cur.push(mean(&covered));
+        }
+    }
+    let encode_level = |px: &[T]| -> Vec<u8> { px.iter().flat_map(|&p| encode(p)).collect() };
+    let mut levels = vec![encode_level(&cur)];
+    let mut s = size as usize;
+    while s > 1 {
+        let n = s / 2;
+        cur = (0..n * n)
+            .map(|i| {
+                let at = (i / n * s + i % n) * 2;
+                mean(&[cur[at], cur[at + 1], cur[at + s], cur[at + s + 1]])
+            })
+            .collect();
+        levels.push(encode_level(&cur));
+        s = n;
+    }
+    levels
 }
 
 /// Mip chain for `img` resampled to `size`x`size`: level 0 first, down to 1x1, each as 8-bit
@@ -208,148 +248,45 @@ fn linear_to_srgb(c: f32) -> u8 {
 /// straddling a cutout's edge mixes in the colour bled there by the importer, not black.
 pub fn mip_chain(img: &Image, size: u32) -> Vec<Vec<u8>> {
     let lut: Vec<f32> = (0..=255u8).map(srgb_to_linear).collect();
-    let texel = |x: u32, y: u32| -> [f32; 4] {
-        let i = ((y * img.width + x) * 4) as usize;
-        let p = &img.rgba[i..i + 4];
-        [lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize], p[3] as f32 / 255.0]
-    };
+    let texel = |p: &[u8]| [lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize], p[3] as f32 / 255.0];
     // Alpha-weighted mean of straight-alpha linear colours.
-    let mean = |px: &mut dyn Iterator<Item = [f32; 4]>| -> [f32; 4] {
-        let (mut pre, mut plain, mut n) = ([0.0f32; 3], [0.0f32; 3], 0.0f32);
-        let mut a = 0.0f32;
+    let mean = |px: &[[f32; 4]]| -> [f32; 4] {
+        let (mut pre, mut plain, mut a) = ([0.0f32; 3], [0.0f32; 3], 0.0f32);
         for p in px {
             for k in 0..3 {
                 pre[k] += p[k] * p[3];
                 plain[k] += p[k];
             }
             a += p[3];
-            n += 1.0;
         }
+        let n = px.len() as f32;
         let c = |k: usize| if a > 1e-5 { pre[k] / a } else { plain[k] / n };
         [c(0), c(1), c(2), a / n]
     };
-    let mut cur: Vec<[f32; 4]> = Vec::with_capacity((size * size) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let (x0, x1) = span(x, size, img.width);
-            let (y0, y1) = span(y, size, img.height);
-            cur.push(mean(&mut (y0..y1).flat_map(|sy| (x0..x1).map(move |sx| (sx, sy))).map(|(sx, sy)| texel(sx, sy))));
-        }
-    }
-    let encode = |px: &[[f32; 4]]| -> Vec<u8> {
-        px.iter()
-            .flat_map(|p| [linear_to_srgb(p[0]), linear_to_srgb(p[1]), linear_to_srgb(p[2]), (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8])
-            .collect()
-    };
-    let mut levels = vec![encode(&cur)];
-    let mut s = size;
-    while s > 1 {
-        let n = s / 2;
-        let next: Vec<[f32; 4]> = (0..n * n)
-            .map(|i| {
-                let (x, y) = ((i % n) * 2, (i / n) * 2);
-                let at = |dx: u32, dy: u32| cur[((y + dy) * s + x + dx) as usize];
-                mean(&mut [at(0, 0), at(1, 0), at(0, 1), at(1, 1)].into_iter())
-            })
-            .collect();
-        levels.push(encode(&next));
-        cur = next;
-        s = n;
-    }
-    levels
+    let encode = |p: [f32; 4]| [linear_to_srgb(p[0]), linear_to_srgb(p[1]), linear_to_srgb(p[2]), unorm8(p[3])];
+    box_chain(img, size, texel, mean, encode)
 }
 
 /// Mip chain of a glow mask resampled to `size`x`size`, one byte per texel (max(r, g, b) times
 /// alpha), nearest upscaling and box-filtered mips like [`mip_chain`].
 pub fn mask_chain(img: &Image, size: u32) -> Vec<Vec<u8>> {
-    let texel = |x: u32, y: u32| -> f32 {
-        let p = &img.rgba[((y * img.width + x) * 4) as usize..][..4];
-        p[0].max(p[1]).max(p[2]) as f32 / 255.0 * p[3] as f32 / 255.0
-    };
-    let mut cur: Vec<f32> = Vec::with_capacity((size * size) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let (x0, x1) = span(x, size, img.width);
-            let (y0, y1) = span(y, size, img.height);
-            let mut acc = 0.0;
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    acc += texel(sx, sy);
-                }
-            }
-            cur.push(acc / ((x1 - x0) * (y1 - y0)) as f32);
-        }
-    }
-    let encode = |v: &[f32]| v.iter().map(|&m| (m.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect::<Vec<u8>>();
-    let mut levels = vec![encode(&cur)];
-    let mut s = size;
-    while s > 1 {
-        let n = s / 2;
-        let next: Vec<f32> = (0..n * n)
-            .map(|i| {
-                let (x, y) = ((i % n) * 2, (i / n) * 2);
-                let at = |dx: u32, dy: u32| cur[((y + dy) * s + x + dx) as usize];
-                (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) * 0.25
-            })
-            .collect();
-        levels.push(encode(&next));
-        cur = next;
-        s = n;
-    }
-    levels
+    let texel = |p: &[u8]| p[0].max(p[1]).max(p[2]) as f32 / 255.0 * p[3] as f32 / 255.0;
+    let mean = |px: &[f32]| px.iter().fold(0.0, |a, v| a + v) / px.len() as f32;
+    box_chain(img, size, texel, mean, |m| [unorm8(m)])
 }
 
 /// Mip chain of a tangent-space normal map resampled to `size`x`size`, two bytes per texel
 /// (x, y as unorm; z is rebuilt in the shader). Vectors are averaged and renormalised per level,
 /// so bumps flatten out with distance instead of aliasing.
 pub fn normal_chain(img: &Image, size: u32) -> Vec<Vec<u8>> {
-    let texel = |x: u32, y: u32| -> [f32; 3] {
-        let p = &img.rgba[((y * img.width + x) * 4) as usize..][..4];
-        [p[0] as f32 / 127.5 - 1.0, p[1] as f32 / 127.5 - 1.0, p[2] as f32 / 127.5 - 1.0]
+    let texel = |p: &[u8]| Vec3::from([p[0], p[1], p[2]].map(|c| c as f32 / 127.5 - 1.0));
+    // Only the direction matters, so the sum will do.
+    let sum = |px: &[Vec3]| px.iter().fold(Vec3::ZERO, |a, v| a + v);
+    let encode = |n: Vec3| {
+        let len = (n.x * n.x + n.y * n.y + n.z * n.z).sqrt().max(1e-6);
+        [n.x, n.y].map(|c| unorm8(c / len * 0.5 + 0.5))
     };
-    let mut cur: Vec<[f32; 3]> = Vec::with_capacity((size * size) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let (x0, x1) = span(x, size, img.width);
-            let (y0, y1) = span(y, size, img.height);
-            let mut acc = [0.0f32; 3];
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    let t = texel(sx, sy);
-                    for k in 0..3 {
-                        acc[k] += t[k];
-                    }
-                }
-            }
-            cur.push(acc);
-        }
-    }
-    let encode = |v: &[[f32; 3]]| -> Vec<u8> {
-        v.iter()
-            .flat_map(|n| {
-                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
-                let e = |c: f32| ((c / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                [e(n[0]), e(n[1])]
-            })
-            .collect()
-    };
-    let mut levels = vec![encode(&cur)];
-    let mut s = size;
-    while s > 1 {
-        let n = s / 2;
-        let next: Vec<[f32; 3]> = (0..n * n)
-            .map(|i| {
-                let (x, y) = ((i % n) * 2, (i / n) * 2);
-                let at = |dx: u32, dy: u32| cur[((y + dy) * s + x + dx) as usize];
-                let (a, b, c, d) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
-                std::array::from_fn(|k| a[k] + b[k] + c[k] + d[k])
-            })
-            .collect();
-        levels.push(encode(&next));
-        cur = next;
-        s = n;
-    }
-    levels
+    box_chain(img, size, texel, sum, encode)
 }
 
 /// Source texel range covered by destination texel `d` of `dst`, at least one texel wide.
