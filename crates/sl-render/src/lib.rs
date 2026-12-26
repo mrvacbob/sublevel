@@ -943,16 +943,20 @@ fn shader_lights(level: &Level) -> Vec<Light> {
     level.lights.iter().take(MAX_LIGHTS).cloned().collect()
 }
 
+/// What the shaders share, put in front of each (after its `enable` line).
+pub(crate) const COMMON_WGSL: &str = include_str!("common.wgsl");
+pub(crate) const RAY_QUERY: &str = "enable wgpu_ray_query;\n";
+
 fn scene_shader(device: &wgpu::Device, rq: bool) -> wgpu::ShaderModule {
     // The lightmap's entry points are there whenever ray queries are.
     let (enable, shadow, gi) = if rq {
-        ("enable wgpu_ray_query;\n", include_str!("shadow_rq.wgsl"), include_str!("scene_gi.wgsl"))
+        (RAY_QUERY, include_str!("shadow_rq.wgsl"), concat!(include_str!("gi_common.wgsl"), include_str!("scene_gi.wgsl")))
     } else {
         ("", include_str!("shadow_none.wgsl"), include_str!("gi_none.wgsl"))
     };
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("scene.wgsl"),
-        source: wgpu::ShaderSource::Wgsl(format!("{enable}{}{shadow}{gi}", include_str!("scene.wgsl")).into()),
+        source: wgpu::ShaderSource::Wgsl(format!("{enable}{COMMON_WGSL}{}{shadow}{gi}", include_str!("scene.wgsl")).into()),
     })
 }
 

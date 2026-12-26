@@ -197,7 +197,8 @@ fn pipelines(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::ComputePipe
     let storage = |binding, read_only| storage_entry(binding, COMPUTE, read_only);
     let texture = |binding, dim| texture_entry(binding, COMPUTE, FILTERED, dim);
     let sampler = |binding| sampler_entry(binding, COMPUTE);
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gi.wgsl"), source: wgpu::ShaderSource::Wgsl(include_str!("gi.wgsl").into()) });
+    let source = [crate::RAY_QUERY, crate::COMMON_WGSL, include_str!("gi_common.wgsl"), include_str!("gi.wgsl")].concat();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gi.wgsl"), source: wgpu::ShaderSource::Wgsl(source.into()) });
     let pipeline = |label, entry_point, entries: &[wgpu::BindGroupLayoutEntry]| {
         compute_pipeline(device, label, &[Some(&bind_group_layout(device, label, entries))], &module, entry_point)
     };

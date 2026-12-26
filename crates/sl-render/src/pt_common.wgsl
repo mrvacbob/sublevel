@@ -57,11 +57,8 @@ struct Pt {
 @group(PTG) @binding(28) var pt_sky: texture_2d_array<f32>;
 @group(PTG) @binding(29) var pt_samp: sampler;
 
-const PT_PI: f32 = 3.14159265;
 const PT_NONE: u32 = 0xffffffffu;
 const PT_BLOCKED: u32 = 0xfffffffeu;
-const PT_SKY_REPEATS: f32 = 4.0;
-const PT_SKY_SPAN: f32 = 1.85;
 const CELL_OUTDOOR: u32 = 1u;
 const CELL_SUN: u32 = 2u;
 // How bright an invented lamp looks, as a share of the light it casts (it would clip to flat white).
@@ -75,14 +72,6 @@ const BOUNCE_LIFT: f32 = 0.65;
 const DATA_CELL: u32 = 0xfffffu;
 const DATA_PROP: u32 = 0x100000u;
 const DATA_SKY: u32 = 0x200000u;
-
-fn pt_lum(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-
-fn pt_max3(c: vec3<f32>) -> f32 {
-    return max(c.r, max(c.g, c.b));
-}
 
 // View ray through `p` (pixels), scaled to unit view depth.
 fn pixel_ray(p: vec2<f32>) -> vec3<f32> {
@@ -104,7 +93,7 @@ struct Frame3 {
 
 // Two directions perpendicular to `n` and each other.
 fn frame_of(n: vec3<f32>) -> Frame3 {
-    let t = normalize(select(cross(n, vec3<f32>(0.0, 1.0, 0.0)), cross(n, vec3<f32>(1.0, 0.0, 0.0)), abs(n.y) > 0.9));
+    let t = tangent_of(n);
     return Frame3(t, cross(n, t));
 }
 
@@ -128,12 +117,6 @@ var<private> rng_seed: u32;
 var<private> rng_dim: u32;
 var<private> rng_step: f32;
 
-fn pt_hash(x: u32) -> u32 {
-    var v = x * 747796405u + 2891336453u;
-    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
-    return (v >> 22u) ^ v;
-}
-
 // Nested uniform scramble of the reversed bits (Laine and Karras).
 fn scramble(v: u32, seed: u32) -> u32 {
     var x = v ^ (v * 0x3d20adeau);
@@ -146,9 +129,9 @@ fn scramble(v: u32, seed: u32) -> u32 {
 
 fn rnd() -> f32 {
     rng_dim += 1u;
-    let s = pt_hash(rng_seed ^ (rng_dim * 0x9E3779B9u));
+    let s = hash(rng_seed ^ (rng_dim * 0x9E3779B9u));
     let v = scramble(reverseBits(u32(rng_step)), s);
-    return f32(reverseBits(scramble(reverseBits(v), pt_hash(s))) >> 8u) / 16777216.0;
+    return f32(reverseBits(scramble(reverseBits(v), hash(s))) >> 8u) / 16777216.0;
 }
 
 // ---- Rays --------------------------------------------------------------------------------------
@@ -242,7 +225,7 @@ fn pt_unit(eb: u32, x: vec3<f32>, n: vec3<f32>) -> f32 {
     if d2 > 40.0 * e3.z * e3.z {
         // Far away: a point with the light's area.
         let dl = dv / sqrt(d2);
-        return e3.y / (PT_PI * d2) * max(dot(n, dl), 0.0) * max(-dot(e1.xyz, dl), 0.0);
+        return e3.y / (PI * d2) * max(dot(n, dl), 0.0) * max(-dot(e1.xyz, dl), 0.0);
     }
     let cnt = min((bits >> 4u) & 15u, 8u);
     let fv = bits >> 8u;
@@ -283,7 +266,7 @@ fn pt_unit(eb: u32, x: vec3<f32>, n: vec3<f32>) -> f32 {
         }
         pa = pb;
     }
-    return abs(s) / (2.0 * PT_PI);
+    return abs(s) / (2.0 * PI);
 }
 
 // A random point on light `eb` as seen from `x`.
@@ -297,7 +280,7 @@ fn pt_point(eb: u32, x: vec3<f32>) -> vec3<f32> {
         let w = normalize(x - e0.xyz);
         let f = frame_of(w);
         let r = e0.w * sqrt(r1);
-        let ph = 2.0 * PT_PI * r2;
+        let ph = 2.0 * PI * r2;
         return e0.xyz + (f.t * cos(ph) + f.b * sin(ph)) * r;
     }
     let cnt = min((bits >> 4u) & 15u, 8u);
@@ -351,7 +334,7 @@ fn pt_direct(x: vec3<f32>, n: vec3<f32>, c: PtCell, ns: u32) -> PtDirect {
         let eb = pt_cells[c.first + li] * 4u;
         let e2 = geo[eb + 2u];
         let sky = (bitcast<u32>(geo[eb + 1u].w) & 15u) == 2u;
-        var v = pt_unit(eb, x, n) * pt_anim(e2, geo[eb + 3u]) * pt_lum(e2.rgb) * select(1.0, pt.star.w, sky);
+        var v = pt_unit(eb, x, n) * pt_anim(e2, geo[eb + 3u]) * luma(e2.rgb) * select(1.0, pt.star.w, sky);
         v *= w / (1.0 + v / LIGHT_CAP);
         id[i] = eb;
         val[i] = v;
@@ -379,7 +362,7 @@ fn pt_direct(x: vec3<f32>, n: vec3<f32>, c: PtCell, ns: u32) -> PtDirect {
             continue;
         }
         let e2 = geo[eb + 2u];
-        out.rgb += e2.rgb * (total / (f32(ns) * max(pt_lum(e2.rgb), 1e-6)));
+        out.rgb += e2.rgb * (total / (f32(ns) * max(luma(e2.rgb), 1e-6)));
         out.dir += d * (total / f32(ns));
     }
     return out;
@@ -391,7 +374,7 @@ fn pt_sun(x: vec3<f32>, n: vec3<f32>, c: PtCell) -> vec3<f32> {
     if pt.sun_dir.w < 0.5 || (c.flags & CELL_SUN) == 0u || ndl <= 0.0 {
         return vec3<f32>(0.0);
     }
-    let a = rnd() * 2.0 * PT_PI;
+    let a = rnd() * 2.0 * PI;
     let r = sqrt(rnd()) * pt.sun_col.w;
     let sd = pt.sun_dir.xyz;
     let t = normalize(cross(sd, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(1e-5, 0.0, 0.0));
@@ -404,20 +387,16 @@ fn pt_sky_light(d: vec3<f32>) -> vec3<f32> {
     return (pt_sky_look(d, 4.0) + pt.star.rgb) * (pt.misc.x * pt.star.w);
 }
 
-// Untextured sky of colour `c` along `d`.
-fn pt_sky_gradient(c: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
-    return mix(c, c * 0.35 + vec3<f32>(0.01, 0.015, 0.04), pow(max(d.y, 0.0), 0.6)) * select(0.7, 1.0, d.y >= 0.0);
-}
-
 // The sky as pictured along `d`.
 fn pt_sky_look(d: vec3<f32>, lod: f32) -> vec3<f32> {
     if pt.sky.w < -1.5 {
         return vec3<f32>(0.0);
     }
     if pt.sky.w < -0.5 || pt.knobs2.y < 0.5 {
-        return pt_sky_gradient(pt.sky.rgb, d);
+        return sky_gradient(pt.sky.rgb, d);
     }
-    let uv = vec2<f32>(atan2(d.x, -d.z) / (2.0 * PT_PI) * PT_SKY_REPEATS, clamp(0.5 - asin(clamp(d.y, -1.0, 1.0)) / PT_SKY_SPAN, 0.004, 0.996));
+    let at = sky_image_uv(d);
+    let uv = vec2<f32>(at.x, clamp(at.y, 0.004, 0.996));
     if pt.knobs.z > 0.5 {
         return textureSampleLevel(pt_sky, pt_samp, uv, i32(pt.sky.w), lod).rgb;
     }
@@ -425,15 +404,6 @@ fn pt_sky_look(d: vec3<f32>, lod: f32) -> vec3<f32> {
 }
 
 // ---- Radiance cache ----------------------------------------------------------------------------
-
-fn unpack4(a: u32, b: u32) -> vec4<f32> {
-    return vec4<f32>(unpack2x16float(a), unpack2x16float(b));
-}
-
-fn pack4(c: vec4<f32>) -> vec2<u32> {
-    let x = clamp(c, vec4<f32>(-65000.0), vec4<f32>(65000.0));
-    return vec2<u32>(pack2x16float(x.xy), pack2x16float(x.zw));
-}
 
 struct Cached {
     direct: vec3<f32>,
@@ -454,8 +424,8 @@ fn cache_at(t: vec2<f32>) -> Cached {
         let q = vec2<u32>(u32(b.x) + (k & 1u), u32(b.y) + (k >> 1u));
         let wt = mix(1.0 - f.x, f.x, f32(k & 1u)) * mix(1.0 - f.y, f.y, f32(k >> 1u));
         let v = cache[min(min(q.y, h - 1u) * w + min(q.x, w - 1u), arrayLength(&cache) - 1u)];
-        d += unpack4(v.x, v.y).rgb * wt;
-        i += unpack4(v.z, v.w).rgb * wt;
+        d += unpack4(v.xy).rgb * wt;
+        i += unpack4(v.zw).rgb * wt;
     }
     return Cached(d, i);
 }
@@ -477,7 +447,7 @@ fn cache_hit(prim: u32, p: vec3<f32>) -> vec3<f32> {
 // Diffuse light leaving the surface hit (its mean colour).
 fn hit_diffuse(h: PtHit, p: vec3<f32>) -> vec3<f32> {
     let al = geo[h.prim].rgb;
-    let y = max(pt_lum(al), 1e-4);
+    let y = max(luma(al), 1e-4);
     // Old textures were painted dark for flat full-bright rooms; as reflectances they would swallow
     // nearly all light at the first bounce. Bounced light sees them paler (0.1 -> 0.22, 0.5 -> 0.63).
     let a = min(mix(vec3<f32>(y), al, pt.knobs2.w) * pow(y, BOUNCE_LIFT - 1.0), vec3<f32>(0.85));
@@ -510,7 +480,7 @@ fn lamp_look(cell: u32, p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     if e > 0.0 {
         return vec4<f32>(0.0, 0.0, 0.0, 0.25);
     }
-    let core = mix(e2.rgb / max(pt_max3(e2.rgb), 1e-4), vec3<f32>(1.0), 0.35);
+    let core = mix(e2.rgb / max(max_rgb(e2.rgb), 1e-4), vec3<f32>(1.0), 0.35);
     return vec4<f32>(core * (LAMP_LOOK * pt_anim(e2, geo[eb + 3u])), 0.0);
 }
 
@@ -520,7 +490,7 @@ const GLOW_COVER: f32 = 0.7;
 // Glow of a masked texel. Paler parts glow more than in proportion, so a lamp panel keeps the shading
 // painted on it instead of filling up with white.
 fn glow_look(albedo: vec3<f32>, mask: f32) -> vec3<f32> {
-    let m = pt_max3(albedo);
+    let m = max_rgb(albedo);
     // Squared: the mask's stepped rim fades into the lit surface.
     return albedo * (pt.knobs2.x * 0.85 * mask * mask * (0.3 + 0.7 * m));
 }

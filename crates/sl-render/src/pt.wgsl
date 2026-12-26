@@ -15,7 +15,7 @@ fn half_dither(v: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
 }
 
 fn dither_rand() -> vec3<f32> {
-    let h = pt_hash(rng_seed ^ (u32(rng_step) * 0x85EBCA6Bu));
+    let h = hash(rng_seed ^ (u32(rng_step) * 0x85EBCA6Bu));
     return vec3<f32>(vec3<u32>(h, h >> 10u, h >> 20u) & vec3<u32>(1023u)) / 1024.0;
 }
 
@@ -30,7 +30,7 @@ const BOUNCE_MAX: f32 = 12.0;
 
 fn cosine_dir(n: vec3<f32>) -> vec3<f32> {
     let r1 = rnd();
-    let ph = 2.0 * PT_PI * rnd();
+    let ph = 2.0 * PI * rnd();
     let sr = sqrt(r1);
     let f = frame_of(n);
     return normalize(f.t * (cos(ph) * sr) + f.b * (sin(ph) * sr) + n * sqrt(max(1.0 - r1, 0.0)));
@@ -51,7 +51,7 @@ fn bounce(o: vec3<f32>, d: vec3<f32>, c: PtCell) -> vec3<f32> {
     } else {
         l = hit_diffuse(h, o + d * h.t);
     }
-    return l * min(1.0, BOUNCE_MAX / max(pt_lum(l), 1e-6));
+    return l * min(1.0, BOUNCE_MAX / max(luma(l), 1e-6));
 }
 
 @compute @workgroup_size(64)
@@ -68,13 +68,13 @@ fn update_cache(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     let av = geo[cb + 1u].xyz * h;
     let idx = bitcast<u32>(t1.y);
     let old = acc[idx];
-    let od = unpack4(old.x, old.y);
-    let oi = unpack4(old.z, old.w);
+    let od = unpack4(old.xy);
+    let oi = unpack4(old.zw);
     let n = t1.zw;
     let ng = vec3<f32>(n.x, select(0.0, n.y, abs(n.y) > 1.5), select(n.y, 0.0, abs(n.y) > 1.5));
     // Normals are packed as (x, z) for walls and (0, +-2) for floors and ceilings.
     let nn = normalize(ng);
-    rng_seed = pt_hash(ti * 0x9E3779B9u + 0x632BE5ABu);
+    rng_seed = hash(ti * 0x9E3779B9u + 0x632BE5ABu);
     rng_dim = 0u;
     // Updates so far (kept apart from the sample count, which stops growing).
     rng_step = oi.a;
@@ -137,14 +137,14 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     // Pull back a touch along the view ray: depth rounding must not put the point behind the wall.
     let x = pt.cam.xyz + pixel_ray(vec2<f32>(gid) + 0.5) * (z * 0.99995);
     let c = pt_cell(g.x & DATA_CELL);
-    rng_seed = pt_hash(gid.x + gid.y * 8192u + 0x51633E2Du);
+    rng_seed = hash(gid.x + gid.y * 8192u + 0x51633E2Du);
     rng_dim = 0u;
     rng_step = f32(pt.size.z / rate);
     // Sprites have no real back: light from behind counts too (a little less), or one between the
     // eye and a lamp would be a black cutout.
     var k0 = 1.0;
     if (g.x & DATA_PROP) != 0u {
-        let back = (pt_hash(rng_seed ^ (u32(rng_step) >> 1u)) + u32(rng_step)) & 1u;
+        let back = (hash(rng_seed ^ (u32(rng_step) >> 1u)) + u32(rng_step)) & 1u;
         k0 = select(1.2, 0.8, back == 1u);
         n = select(n, -n * vec3<f32>(1.0, -1.0, 1.0), back == 1u);
     }
@@ -153,7 +153,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     let sun = pt_sun(x, n, c) * k0;
     let ind = bounce(x + n * 0.003, cosine_dir(n), c);
     textureStore(out_d, px, vec4<f32>(dl.rgb + sun, 1.0));
-    textureStore(out_dir, px, vec4<f32>(dl.dir + pt.sun_dir.xyz * pt_lum(sun), 0.0));
+    textureStore(out_dir, px, vec4<f32>(dl.dir + pt.sun_dir.xyz * luma(sun), 0.0));
     textureStore(out_i, px, vec4<f32>(ind, 1.0));
 }
 
@@ -238,7 +238,7 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         si = vec4<f32>(0.0);
         if g.z != PT_NONE {
             let c = cache_at(lm_of(g.z));
-            let l = pt_lum(c.direct);
+            let l = luma(c.direct);
             sd = vec4<f32>(c.direct, 3.0);
             sm = vec4<f32>(n * (0.5 * l), l * l * 1.5);
             si = vec4<f32>(c.indirect, 6.0);
@@ -253,8 +253,8 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let nd = min(sd.a, cap) + 1.0;
-    let l = pt_lum(rd.rgb);
-    rng_seed = pt_hash(gid.x + gid.y * 8192u + 0x2545F491u);
+    let l = luma(rd.rgb);
+    rng_seed = hash(gid.x + gid.y * 8192u + 0x2545F491u);
     rng_step = f32(pt.size.z);
     let dr = dither_rand();
     let d = half_dither(mix(sd.rgb, rd.rgb, 1.0 / nd), dr);
@@ -283,7 +283,7 @@ fn load_d(q: vec2<i32>, dm: vec4<f32>) -> vec4<f32> {
     if at.first == 0u {
         return d;
     }
-    let l = pt_lum(d.rgb);
+    let l = luma(d.rgb);
     let v = max(dm.a - l * l, 0.0) / max(d.a, 1.0);
     // Few samples say little about their own variance.
     return vec4<f32>(d.rgb, max(v, l * l * 0.25 * clamp((8.0 - d.a) / 8.0, 0.0, 1.0)));
@@ -308,7 +308,7 @@ fn atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cd = load_d(px, cdir);
     let n = oct_dec(unpack2x16snorm(g.w));
     let x = pt.cam.xyz + pixel_ray(vec2<f32>(px) + 0.5) * z;
-    let cl = pt_lum(cd.rgb);
+    let cl = luma(cd.rgb);
     let sigma = 3.0 * sqrt(max(cd.a, 0.0)) + 1e-4;
     // Bounced light is smooth: filter it by age only.
     let age = clamp(32.0 / max(ci.a, 1.0), 0.0, 1.0);
@@ -322,7 +322,7 @@ fn atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     if sigma > 0.02 * cl + 2e-4 || age > 0.2 {
         let tol = 0.004 + 0.002 * z;
         // A ring of taps turned a little differently at every pixel, so no pattern shows.
-        let turn0 = f32(pt_hash(gid.x + gid.y * 8192u + u32(at.near)) & 1023u) / 1024.0 * 0.7853982;
+        let turn0 = f32(hash(gid.x + gid.y * 8192u + u32(at.near)) & 1023u) / 1024.0 * 0.7853982;
         for (var k = 0; k < 8; k++) {
             let ph = turn0 + f32(k) * 0.7853982;
             let q = px + vec2<i32>(round(vec2<f32>(cos(ph), sin(ph)) * select(at.far, at.near, (k & 1) == 0)));
@@ -343,7 +343,7 @@ fn atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
                 qdir = textureLoad(in_dir, q, 0);
             }
             let qd = load_d(q, qdir);
-            let w = 0.7 * exp(-abs(pt_lum(qd.rgb) - cl) / sigma);
+            let w = 0.7 * exp(-abs(luma(qd.rgb) - cl) / sigma);
             sd += qd.rgb * w;
             sv += qd.a * w * w;
             sm += qdir * w;
@@ -390,7 +390,7 @@ fn expose(@builtin(local_invocation_index) li: u32) {
         // Mostly the light itself, a little of the surface colour: dark textures stay dark.
         let e = textureLoad(in_d, q, 0).rgb + textureLoad(in_i, q, 0).rgb;
         let a = textureLoad(g_albedo, q, 0).rgb;
-        let l = pt_lum(e * (0.5 * a + 0.09));
+        let l = luma(e * (0.5 * a + 0.09));
         // Look at the middle of the picture more than at its edges, and at what is lit more than at the dark: adapting is for the lit parts, a dark room with
         // one lamp stays dark around it.
         let w = (1.0 - 0.6 * length(f - 0.5)) * (0.03 + l / (l + 0.02));

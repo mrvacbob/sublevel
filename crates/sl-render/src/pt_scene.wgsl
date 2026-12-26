@@ -46,16 +46,6 @@ fn lm_bits(lm: vec2<f32>) -> u32 {
     return q.x | (q.y << 16u);
 }
 
-fn clipped(frag: vec2<f32>) -> bool {
-    for (var k = 0u; k < min(clip.count.x, MAX_CLIP_PLANES); k++) {
-        let p = clip.planes[k];
-        if dot(p.xy, frag) + p.z < 0.0 {
-            return true;
-        }
-    }
-    return false;
-}
-
 @fragment
 fn fs_gbuffer(i: VsOut) -> GOut {
     let time = g.cam_pos.w;
@@ -64,14 +54,10 @@ fn fs_gbuffer(i: VsOut) -> GOut {
     let dir = normalize(i.world - g.cam_pos.xyz);
     let n = normalize(i.normal);
     let uv = i.uv + select(vec2<f32>(0.0), vec2<f32>(time * 0.125, 0.0), mode == MODE_ANIMATED);
-    let sc = sky_coords(dir);
-    let daz = vec2<f32>(dpdx(sc.x), dpdy(sc.x));
-    let daz2 = vec2<f32>(dpdx(sc.z), dpdy(sc.z));
-    let dsv = vec2<f32>(dpdx(sc.y), dpdy(sc.y));
-    let dazs = select(daz, daz2, abs(daz2.x) + abs(daz2.y) < abs(daz.x) + abs(daz.y));
-    let duv_dx = select(dpdx(uv), vec2<f32>(dazs.x, dsv.x), is_sky);
-    let duv_dy = select(dpdy(uv), vec2<f32>(dazs.y, dsv.y), is_sky);
-    let suv = select(uv, vec2<f32>(sc.x, clamp(sc.y, 0.002, 0.998)), is_sky);
+    let at_sky = sky_uv(dir);
+    let duv_dx = select(dpdx(uv), at_sky.dx, is_sky);
+    let duv_dy = select(dpdy(uv), at_sky.dy, is_sky);
+    let suv = select(uv, at_sky.uv, is_sky);
 
     let layer = i.info & NO_LAYER;
     let in_sky_tex = is_sky && layer != NO_LAYER && layer >= u32(g.look7.w);
@@ -88,7 +74,7 @@ fn fs_gbuffer(i: VsOut) -> GOut {
     let nraw = textureSampleGrad(normal_tex, samp, fuv, i32(min(layer, textureNumLayers(normal_tex) - 1u)), duv_dx, duv_dy).rg;
     let glow_m = textureSampleGrad(glow_tex, samp, fuv, i32(min(layer, textureNumLayers(glow_tex) - 1u)), duv_dx, duv_dy).r;
 
-    if clipped(i.clip.xy) {
+    if outside_clip(i.clip.xy) {
         discard;
     }
     if g.look5.z > 0.5 && (i.info & INFO_BLEND) != 0u {
@@ -99,7 +85,7 @@ fn fs_gbuffer(i: VsOut) -> GOut {
     }
     var o: GOut;
     if is_sky {
-        let grad = pt_sky_gradient(i.color, dir);
+        let grad = sky_gradient(i.color, dir);
         var sky = texel.rgb;
         if has_tex {
             sky = sky_tone(sky, dir, li);
@@ -124,7 +110,7 @@ fn fs_gbuffer(i: VsOut) -> GOut {
         emit += glow_look(albedo, glow_m);
     }
     let lamp = lamp_look(i.cell, i.world, n);
-    let kind = select(0.0, f32((i.pbr >> 16u) & 15u) + 1.0, (i.pbr & 0x100000u) != 0u);
+    let kind = select(0.0, f32(material_kind(i.pbr)) + 1.0, (i.pbr & PBR_PRESENT) != 0u);
     let cover = select(0.0, GLOW_COVER * glow_m * glow_m, glows);
     o.albedo = vec4<f32>(albedo * lamp.w * (1.0 - cover), f32(i.pbr & 255u) / 255.0);
     o.emit = vec4<f32>(emit + lamp.rgb, kind + f32((i.pbr >> 8u) & 255u) / 256.0);
@@ -141,12 +127,12 @@ fn fs_gprop(i: PropOut) -> GOut {
     let uv = clamp(sharp_uv(i.uv, size, dx, dy), 0.5 / size, 1.0 - 0.5 / size);
     let texel = textureSampleGrad(sprite_tex, samp, uv, dx, dy);
     let mask = textureSampleGrad(sprite_mask, samp, uv, dx, dy).r;
-    if clipped(i.clip.xy) || texel.a < 0.5 {
+    if outside_clip(i.clip.xy) || texel.a < 0.5 {
         discard;
     }
     let dir = normalize(i.world - g.cam_pos.xyz);
     let n = normalize(vec3<f32>(-dir.x, 0.0, -dir.z) + vec3<f32>(0.0, 0.6001, 0.0));
-    let lv = select(vec4<f32>(1.0), lights[min(i.light, MAX_LIGHTS - 1u)], i.light < min(MAX_LIGHTS, u32(g.look1.w)));
+    let lv = surface_light(i.light);
     let self_lit = (i.flags & PROP_SELF_LIT) != 0u && g.look3.z > 0.5;
     var o: GOut;
     o.albedo = vec4<f32>(texel.rgb, 1.0);
@@ -278,7 +264,7 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
     var e = d + ind;
     // Stepped bands, on the filtered light only.
     if g.look0.x > 0.5 {
-        let v = pt_max3(e) * ex;
+        let v = max_rgb(e) * ex;
         let w = clamp(fwidth(sqrt(v)) * g.look0.x, 0.2, 0.5);
         e *= band(v, g.look0.x, w) / max(v, 1e-5);
     }
@@ -288,7 +274,7 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
         let metal = fract(emit4.a);
         let rough = clamp(al4.a, 0.12, 1.0);
         c *= 1.0 - 0.35 * metal;
-        if kind != 5u /* organic */ {
+        if kind != KIND_ORGANIC {
             // Highlight of the mean light direction (GGX).
             let v = -normalize(ray);
             let h = normalize(ldir + v);
@@ -306,7 +292,7 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
         return vec4<f32>(albedo, 1.0);
     }
     // Camera fill, on what is dark only.
-    let dark = clamp(1.0 - 2.5 * pt_max3(e) * ex, 0.0, 1.0);
+    let dark = clamp(1.0 - 2.5 * max_rgb(e) * ex, 0.0, 1.0);
     let head = g.look0.z * 0.3 * dark * pow(clamp(1.0 - dist / max(g.look0.w, 1e-3), 0.0, 1.0), g.look3.x) * (0.4 + 0.6 * max(dot(ns, -normalize(ray)), 0.0));
     c = pt_grade(c * ex + albedo * (head + ego_light(x, ns)), dist);
     c += emit * glow_ex;
@@ -316,23 +302,15 @@ fn fs_composite(i: BackOut) -> @location(0) vec4<f32> {
 // Inside a liquid: it is only as bright as the light on the bottom under the eye (lava glows).
 @fragment
 fn fs_underwater_pt(i: BackOut) -> @location(0) vec4<f32> {
-    let d = textureLoad(depth_tex, vec2<i32>(i.clip.xy), 0);
-    let v = world_at(i.clip.xy, d) - g.cam_pos.xyz;
-    let dir = normalize(v);
-    var wd = select(length(v), 1e4, d >= SKY_TEST);
-    if dir.y > 1e-4 {
-        wd = min(wd, (g.look7.x - g.cam_pos.y) / dir.y);
-    }
-    let kind = u32(max(g.look7.y, 0.0));
-    let fog = underwater_fog(wd, 0.5);
-    if kind == 1u {
+    let fog = underwater_fog(underwater_travel(i.clip.xy), 0.5);
+    if underwater_kind() == 1u {
         return fog;
     }
     let layer = pt_cell(bitcast<u32>(pt.ray0.w)).layer;
     let h = pt_trace(pt.cam.xyz, vec3<f32>(0.0, -1.0, 0.0), 100.0, layer);
     var lit = 0.0;
     if h.prim < PT_BLOCKED && !h.sky {
-        lit = pt_lum(cache_hit(h.prim, pt.cam.xyz - vec3<f32>(0.0, h.t, 0.0)));
+        lit = luma(cache_hit(h.prim, pt.cam.xyz - vec3<f32>(0.0, h.t, 0.0)));
     }
     return vec4<f32>(fog.rgb * min(lit * pt_expo[0].x * 5.0, 1.2), fog.a);
 }
@@ -362,7 +340,7 @@ fn fs_liquid_pt(i: VsOut) -> @location(0) vec4<f32> {
     let kind = i.pbr & 15u;
     let lava = kind == 1u;
     let foot = length(dpdx(i.world)) + length(dpdy(i.world));
-    if clipped(i.clip.xy) {
+    if outside_clip(i.clip.xy) {
         discard;
     }
     if lava {
@@ -435,7 +413,7 @@ fn fs_glass_pt(i: VsOut) -> @location(0) vec4<f32> {
     let has_tex = layer != NO_LAYER && g.look1.z > 0.5;
     let texel = textureSample(tex, samp, i.uv, i32(min(layer, textureNumLayers(tex) - 1u)));
     let foot = (length(dpdx(i.world)) + length(dpdy(i.world))) / dist * 0.5;
-    if clipped(i.clip.xy) || (has_tex && texel.a < 0.02) {
+    if outside_clip(i.clip.xy) || (has_tex && texel.a < 0.02) {
         discard;
     }
     let ex = pt_expo[0].x;
@@ -447,7 +425,7 @@ fn fs_glass_pt(i: VsOut) -> @location(0) vec4<f32> {
     }
     let albedo = select(i.color, texel.rgb, has_tex);
     let emit = i.emissive * select(vec3<f32>(1.0), texel.rgb, has_tex);
-    if ((i.pbr >> 16u) & 15u) != KIND_GLASS {
+    if material_kind(i.pbr) != KIND_GLASS {
         return vec4<f32>(pt_grade(albedo * (lit * ex + ego_light(i.world, n)), dist) + emit, texel.a);
     }
     // A pane: thin tint, both faces mirror (twice the usual share).

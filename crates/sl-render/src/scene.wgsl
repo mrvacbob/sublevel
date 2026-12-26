@@ -119,11 +119,6 @@ struct Emitter {
 @group(3) @binding(4) var<storage, read> portals: array<vec4<f32>>;
 @group(3) @binding(6) var<storage, read> portal_refs: array<u32>;
 
-// Largest channel of a colour.
-fn max_rgb(c: vec3<f32>) -> f32 {
-    return max(c.r, max(c.g, c.b));
-}
-
 // The surface's authored light: rgb colour, a animated intensity (white and full without one).
 fn surface_light(id: u32) -> vec4<f32> {
     return select(vec4<f32>(1.0), lights[min(id, MAX_LIGHTS - 1u)], id < min(MAX_LIGHTS, u32(g.look1.w)));
@@ -283,11 +278,6 @@ const KIND_ORGANIC: u32 = 5u;
 const KIND_GLASS: u32 = 6u;
 const KIND_LIQUID: u32 = 7u;
 const KIND_SCREEN: u32 = 8u;
-const PI: f32 = 3.14159265;
-const SKY_REPEATS: f32 = 4.0;
-// Vertical angle (radians) the sky image spans, centred on the horizon. Wide enough that the
-// image isn't stretched near the top of a 75 degree view.
-const SKY_SPAN: f32 = 1.85;
 // Fixed world-space key direction for per-surface shade (half-Lambert).
 const KEY_DIR: vec3<f32> = vec3<f32>(0.4468, 0.7745, 0.4170);
 // Shadow-band tint, normalised to unit luma, and how far shadow bands go toward it.
@@ -324,14 +314,6 @@ struct VsOut {
     @location(10) lm: vec2<f32>,
 };
 
-// Sky lookup for a view direction: cylindrical, `SKY_SPAN` radians tall. Returns uv and the
-// derivative-friendly second azimuth (seam moved) for gradient selection.
-fn sky_coords(dir: vec3<f32>) -> vec3<f32> {
-    let az = atan2(dir.x, -dir.z) / (2.0 * PI) * SKY_REPEATS;
-    let sky_v = 0.5 - asin(clamp(dir.y, -1.0, 1.0)) / SKY_SPAN;
-    return vec3<f32>(az, sky_v, fract(az + 0.5) - 0.5);
-}
-
 struct SkyUv {
     uv: vec2<f32>,
     // Screen-space derivatives of `uv`.
@@ -339,12 +321,13 @@ struct SkyUv {
     dy: vec2<f32>,
 };
 
-// `sky_coords` with derivatives that ignore the azimuth's wrap-around (of the two azimuths,
-// whichever is smooth here). Beyond the span the image's edge rows extend.
+// `sky_image_uv` with derivatives that ignore the azimuth's wrap-around (of the azimuth and one
+// with its seam moved, whichever is smooth here). Beyond the span the image's edge rows extend.
 fn sky_uv(dir: vec3<f32>) -> SkyUv {
-    let sc = sky_coords(dir);
+    let sc = sky_image_uv(dir);
+    let az2 = fract(sc.x + 0.5) - 0.5;
     let daz = vec2<f32>(dpdx(sc.x), dpdy(sc.x));
-    let daz2 = vec2<f32>(dpdx(sc.z), dpdy(sc.z));
+    let daz2 = vec2<f32>(dpdx(az2), dpdy(az2));
     let dv = vec2<f32>(dpdx(sc.y), dpdy(sc.y));
     let du = select(daz, daz2, abs(daz2.x) + abs(daz2.y) < abs(daz.x) + abs(daz.y));
     return SkyUv(vec2<f32>(sc.x, clamp(sc.y, 0.002, 0.998)), vec2<f32>(du.x, dv.x), vec2<f32>(du.y, dv.y));
@@ -524,10 +507,6 @@ fn haze_amount(dist: f32) -> f32 {
 
 fn material_kind(pbr: u32) -> u32 {
     return (pbr >> 16u) & 15u;
-}
-
-fn luma(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
 // Crisp-but-antialiased texel filter ("sharp bilinear"): nearest-looking when magnified, with a
@@ -733,8 +712,7 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
 
     if is_sky {
         // Untextured sky: vertical gradient from the material colour at the horizon.
-        let up = max(dir.y, 0.0);
-        let grad = mix(i.color, i.color * 0.35 + vec3<f32>(0.01, 0.015, 0.04), pow(up, 0.6)) * select(0.7, 1.0, dir.y >= 0.0);
+        let grad = sky_gradient(i.color, dir);
         var sky = texel.rgb;
         if has_tex {
             sky = sky_tone(sky, dir, li);
@@ -948,18 +926,22 @@ fn underwater_fog(wd: f32, e: f32) -> vec4<f32> {
     return vec4<f32>(g.look6.rgb * glow, 0.22 + 0.74 * st);
 }
 
-@fragment
-fn fs_underwater(i: BackOut) -> @location(0) vec4<f32> {
-    let d = textureLoad(depth_tex, vec2<i32>(i.clip.xy), 0);
-    let far = world_at(i.clip.xy, d);
-    let v = far - g.cam_pos.xyz;
+// World units the view ray through framebuffer pixel `frag` travels inside the camera's liquid: to
+// the opaque scene, or to where it leaves through the surface plane.
+fn underwater_travel(frag: vec2<f32>) -> f32 {
+    let d = textureLoad(depth_tex, vec2<i32>(frag), 0);
+    let v = world_at(frag, d) - g.cam_pos.xyz;
     let dist = select(length(v), 1e4, d >= SKY_TEST);
     let dir = normalize(v);
-    // Travel inside the liquid ends where the ray leaves through the surface plane.
-    var wd = dist;
     if dir.y > 1e-4 {
-        wd = min(dist, (g.look7.x - g.cam_pos.y) / dir.y);
+        return min(dist, (g.look7.x - g.cam_pos.y) / dir.y);
     }
+    return dist;
+}
+
+@fragment
+fn fs_underwater(i: BackOut) -> @location(0) vec4<f32> {
+    let wd = underwater_travel(i.clip.xy);
     return underwater_fog(wd, fwidth(underwater_opacity(wd)));
 }
 

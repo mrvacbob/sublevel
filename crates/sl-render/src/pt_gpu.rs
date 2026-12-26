@@ -20,9 +20,9 @@ use crate::mesh::LevelMesh;
 use crate::pt::{self, PtScene, PtStats};
 use crate::rt::{self, RayScene};
 use crate::props;
-use crate::{Camera, HDR_FORMAT, LEVEL_VERTICES, Renderer};
+use crate::{COMMON_WGSL, Camera, HDR_FORMAT, LEVEL_VERTICES, RAY_QUERY, Renderer};
 
-const COMMON_WGSL: &str = include_str!("pt_common.wgsl");
+const PT_COMMON_WGSL: &str = include_str!("pt_common.wgsl");
 
 const ALBEDO: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const NORMAL: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
@@ -300,7 +300,7 @@ impl ComputePipes {
     fn new(device: &wgpu::Device, common: &wgpu::BindGroupLayout, bgls: &Bgls) -> ComputePipes {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pt.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(format!("enable wgpu_ray_query;\n{}{}", COMMON_WGSL.replace("PTG", "0"), include_str!("pt.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{RAY_QUERY}{COMMON_WGSL}{}{}", PT_COMMON_WGSL.replace("PTG", "0"), include_str!("pt.wgsl")).into()),
         });
         let pipe = |entry: &str, bgl: &wgpu::BindGroupLayout| compute_pipeline(device, entry, &[Some(common), Some(bgl)], &module, entry);
         ComputePipes {
@@ -328,11 +328,11 @@ impl RasterPipes {
             label: Some("pt_scene.wgsl"),
             source: wgpu::ShaderSource::Wgsl(
                 format!(
-                    "enable wgpu_ray_query;\n{}{}{}{}{}",
+                    "{RAY_QUERY}{COMMON_WGSL}{}{}{}{}{}",
                     include_str!("scene.wgsl"),
                     include_str!("shadow_none.wgsl"),
                     include_str!("gi_none.wgsl"),
-                    COMMON_WGSL.replace("PTG", "3"),
+                    PT_COMMON_WGSL.replace("PTG", "3"),
                     include_str!("pt_scene.wgsl")
                 )
                 .into(),

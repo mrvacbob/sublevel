@@ -9,25 +9,6 @@
 // average per texel (rgba16f packed in u32 pairs), copied to the textures the next update and
 // the scene shader sample.
 
-enable wgpu_ray_query;
-
-struct GiParams {
-    // xyz toward the sun, w 1 when the level has one.
-    sun_dir: vec4<f32>,
-    // rgb sun colour times its strength.
-    sun_col: vec4<f32>,
-    // rgb untextured sky colour, w sky texture layer (>= 0), -1 untextured sky, -2 no sky.
-    sky: vec4<f32>,
-    // x sky radiance gain, y authored light count, z atlas width, w atlas height.
-    misc: vec4<f32>,
-    // x emitter vertex base, y primitive base, z chart base (vec4 offsets into `geo`), w texels.
-    offs: vec4<u32>,
-    // Scene shader only (scene_gi.wgsl), except w (exposure on the emitters).
-    style: vec4<f32>,
-    // Scene shader only: x display exposure, y ambient occlusion on (0/1), z show it (debug).
-    post: vec4<f32>,
-};
-
 struct GiFrame {
     frame: u32,
     first: u32,
@@ -41,7 +22,7 @@ struct GiFrame {
     _p1: u32,
 };
 
-@group(0) @binding(0) var<uniform> P: GiParams;
+@group(0) @binding(0) var<uniform> gp: GiParams;
 @group(0) @binding(1) var<uniform> F: GiFrame;
 // Four vec4 per texel: (pos, cell bits), (normal, atlas index bits), jitter u, jitter v.
 @group(0) @binding(2) var<storage, read> texels: array<vec4<f32>>;
@@ -67,27 +48,17 @@ struct GiFrame {
 @group(0) @binding(18) var<storage, read_write> acc_x: array<vec2<u32>>;
 @group(0) @binding(19) var lm_x: texture_2d<f32>;
 
-const PI: f32 = 3.14159265;
 const MAX_LIST: u32 = 64u;
 // Saturation kept in sky light.
 const SKY_SATURATION: f32 = 0.12;
 // Bounce hits closer than this (world units) occlude.
 const AO_RADIUS: f32 = 0.8;
-const NO_LIGHT: u32 = 0xffffffffu;
 const NO_CHART: u32 = 0xffffffffu;
-const SKY_REPEATS: f32 = 4.0;
-const SKY_SPAN: f32 = 1.85;
 
 // ---- Random numbers: per-texel hash + golden-ratio sequence over updates --------------------
 var<private> seed: u32;
 var<private> dim: u32;
 var<private> step_k: f32;
-
-fn hash(x: u32) -> u32 {
-    var v = x * 747796405u + 2891336453u;
-    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
-    return (v >> 22u) ^ v;
-}
 
 // Next dimension: Cranley-Patterson rotated additive recurrence (stratified over updates).
 fn rnd() -> f32 {
@@ -95,15 +66,6 @@ fn rnd() -> f32 {
     let off = f32(hash(seed ^ (dim * 0x9E3779B9u)) >> 8u) / 16777216.0;
     let alpha = fract(f32(dim) * 0.7548776662 + 0.5698402910 * f32(dim * dim));
     return fract(off + step_k * (0.6180339887 + alpha));
-}
-
-fn lum3(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-
-// A unit vector perpendicular to `w`.
-fn tangent(w: vec3<f32>) -> vec3<f32> {
-    return normalize(select(cross(w, vec3<f32>(0.0, 1.0, 0.0)), cross(w, vec3<f32>(1.0, 0.0, 0.0)), abs(w.y) > 0.9));
 }
 
 fn shadow(o: vec3<f32>, d: vec3<f32>, tmax: f32, mask: u32) -> f32 {
@@ -120,78 +82,6 @@ fn shadow(o: vec3<f32>, d: vec3<f32>, tmax: f32, mask: u32) -> f32 {
     return select(1.0, 0.0, rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE);
 }
 
-// ---- Emitters ---------------------------------------------------------------------------------
-// e0 (centre, range), e1 (normal, bits: kind | count << 4 | first vertex << 8),
-// e2 (radiance * gain, light id bits), e3 (1 / reference intensity, area, radius, sphere radius).
-
-fn anim_of(e2: vec4<f32>, e3: vec4<f32>) -> f32 {
-    let lid = bitcast<u32>(e2.w);
-    let nl = u32(P.misc.y);
-    if lid == NO_LIGHT || lid >= nl {
-        return 1.0;
-    }
-    return clamp(lights[min(lid, 1023u)].w * e3.x, 0.0, 4.0);
-}
-
-// Unshadowed light per unit radiance (mirrors gi::unit_light).
-fn unit_light(eb: u32, x: vec3<f32>, n: vec3<f32>) -> f32 {
-    let e0 = geo[eb];
-    let e1 = geo[eb + 1u];
-    let e3 = geo[eb + 3u];
-    let q = max(length(x - e0.xyz) - e3.z, 0.0) / e0.w;
-    if q >= 1.0 {
-        return 0.0;
-    }
-    let w1 = 1.0 - q * q * q * q;
-    let win = w1 * w1;
-    let bits = bitcast<u32>(e1.w);
-    if (bits & 15u) == 1u {
-        let d = e0.xyz - x;
-        let r2 = e3.w * e3.w;
-        let d2 = max(dot(d, d), r2);
-        return win * r2 / d2 * max(dot(n, normalize(d)), 0.0);
-    }
-    if dot(x - e0.xyz, e1.xyz) <= 1e-4 {
-        return 0.0;
-    }
-    let cnt = (bits >> 4u) & 15u;
-    let first = bits >> 8u;
-    // Clip to the horizon, then Lambert's formula.
-    var qv: array<vec3<f32>, 10>;
-    var m = 0u;
-    var a = geo[first + cnt - 1u].xyz - x;
-    var da = dot(a, n);
-    for (var i = 0u; i < cnt; i++) {
-        let b = geo[first + i].xyz - x;
-        let db = dot(b, n);
-        if (da >= 1e-4) != (db >= 1e-4) {
-            qv[m] = a + (b - a) * ((1e-4 - da) / (db - da));
-            m++;
-        }
-        if db >= 1e-4 {
-            qv[m] = b;
-            m++;
-        }
-        a = b;
-        da = db;
-    }
-    if m < 3u {
-        return 0.0;
-    }
-    var s = 0.0;
-    var pa = normalize(qv[0]);
-    for (var i = 0u; i < m; i++) {
-        let pb = normalize(qv[(i + 1u) % m]);
-        let c = cross(pa, pb);
-        let l = length(c);
-        if l > 1e-7 {
-            s += atan2(l, dot(pa, pb)) * dot(c, n) / l;
-        }
-        pa = pb;
-    }
-    return win * abs(s) / (2.0 * PI);
-}
-
 // A uniformly random point on emitter `eb`, as seen from `x`.
 fn emitter_point(eb: u32, x: vec3<f32>) -> vec3<f32> {
     let e0 = geo[eb];
@@ -204,7 +94,7 @@ fn emitter_point(eb: u32, x: vec3<f32>) -> vec3<f32> {
     if (bits & 15u) == 1u {
         // Disc facing x.
         let w = normalize(x - e0.xyz);
-        let t = tangent(w);
+        let t = tangent_of(w);
         let b = cross(w, t);
         let r = e3.w * sqrt(r1);
         let ph = 2.0 * PI * r2;
@@ -236,28 +126,25 @@ fn sampled_light(eb: u32, x: vec3<f32>, o: vec3<f32>, l: f32, mask: u32) -> vec3
     let dist = length(dv);
     let vis = shadow(o, dv / max(dist, 1e-6), dist - 0.003, mask);
     let color = geo[eb + 2u].rgb;
-    return color * (l / max(lum3(color), 1e-6)) * vis;
+    return color * (l / max(luma(color), 1e-6)) * vis;
 }
 
 // ---- Sky and lightmap lookups ------------------------------------------------------------------
 
 fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
     let s = sky_radiance_raw(d);
-    return mix(vec3<f32>(lum3(s)), s, SKY_SATURATION);
+    return mix(vec3<f32>(luma(s)), s, SKY_SATURATION);
 }
 
 fn sky_radiance_raw(d: vec3<f32>) -> vec3<f32> {
-    if P.sky.w < -1.5 {
+    if gp.sky.w < -1.5 {
         return vec3<f32>(0.0);
     }
-    if P.sky.w < -0.5 {
-        let up = max(d.y, 0.0);
-        let c = P.sky.rgb;
-        return mix(c, c * 0.35 + vec3<f32>(0.01, 0.015, 0.04), pow(up, 0.6)) * select(0.7, 1.0, d.y >= 0.0) * P.misc.x;
+    if gp.sky.w < -0.5 {
+        return sky_gradient(gp.sky.rgb, d) * gp.misc.x;
     }
-    let az = atan2(d.x, -d.z) / (2.0 * PI) * SKY_REPEATS;
-    let v = clamp(0.5 - asin(clamp(d.y, -1.0, 1.0)) / SKY_SPAN, 0.002, 0.998);
-    return textureSampleLevel(sky_tex, sky_samp, vec2<f32>(az, v), i32(P.sky.w), 3.0).rgb * P.misc.x;
+    let uv = sky_image_uv(d);
+    return textureSampleLevel(sky_tex, sky_samp, vec2<f32>(uv.x, clamp(uv.y, 0.002, 0.998)), i32(gp.sky.w), 3.0).rgb * gp.misc.x;
 }
 
 // Light leaving a surface hit at `p` (normal `hn`, primitive record `pr`): albedo times the
@@ -267,33 +154,23 @@ fn hit_radiance(p: vec3<f32>, pr: vec4<f32>, hn: vec3<f32>) -> vec3<f32> {
     if ch == NO_CHART {
         return vec3<f32>(0.0);
     }
-    let cb = P.offs.z + ch * 3u;
+    let cb = gp.offs.z + ch * 3u;
     let cu = geo[cb];
     let cv = geo[cb + 1u];
     let rect = geo[cb + 2u];
     let t = clamp(vec2<f32>(dot(cu.xyz, p) + cu.w, dot(cv.xyz, p) + cv.w), rect.xy, rect.zw);
-    let uv = t / P.misc.zw;
+    let uv = t / gp.misc.zw;
     let d = textureSampleLevel(lm_d, lm_samp, uv, 0.0);
     let ind = textureSampleLevel(lm_i, lm_samp, uv, 0.0);
     let ex = textureSampleLevel(lm_x, lm_samp, uv, 0.0);
-    let sun = P.sun_col.rgb * (d.a * max(dot(hn, P.sun_dir.xyz), 0.0) * P.sun_dir.w);
+    let sun = gp.sun_col.rgb * (d.a * max(dot(hn, gp.sun_dir.xyz), 0.0) * gp.sun_dir.w);
     return pr.rgb * (d.rgb + ex.gba + ind.rgb + sun);
-}
-
-fn unpack4(v: vec2<u32>) -> vec4<f32> {
-    return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));
-}
-
-fn pack4(c: vec4<f32>) -> vec2<u32> {
-    let m = vec4<f32>(65000.0);
-    let x = clamp(c, -m, m);
-    return vec2<u32>(pack2x16float(x.xy), pack2x16float(x.zw));
 }
 
 @compute @workgroup_size(64)
 fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
     let k = gid.x + gid.y * ng.x * 64u;
-    let total = P.offs.w;
+    let total = gp.offs.w;
     if k >= F.count || total == 0u {
         return;
     }
@@ -325,7 +202,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     for (var i = 0u; i < cnt; i++) {
         let eb = lists[first + i] * 4u;
         let e2 = geo[eb + 2u];
-        let l = unit_light(eb, x, n) * anim_of(e2, geo[eb + 3u]) * lum3(e2.rgb);
+        let l = unit_light(eb, x, n) * emitter_anim(e2, geo[eb + 3u]) * luma(e2.rgb);
         lumk[i] = l;
         if i < npix {
             head += l;
@@ -384,17 +261,17 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
 
     // Sun visibility over the texel.
     var sunv = 0.0;
-    if P.sun_dir.w > 0.5 && dot(n, P.sun_dir.xyz) > 0.0 {
+    if gp.sun_dir.w > 0.5 && dot(n, gp.sun_dir.xyz) > 0.0 {
         let a = rnd() * 2.0 * PI;
         let r = sqrt(rnd()) * 0.004;
-        let sd = normalize(P.sun_dir.xyz + vec3<f32>(cos(a) * r, 0.0, sin(a) * r));
+        let sd = normalize(gp.sun_dir.xyz + vec3<f32>(cos(a) * r, 0.0, sin(a) * r));
         sunv = shadow(o, sd, 500.0, mask);
     }
 
     // Bounce, and ambient occlusion from the bounce rays' hit distances.
     var ind = vec3<f32>(0.0);
     var ao = 0.0;
-    let tb = tangent(n);
+    let tb = tangent_of(n);
     let bb = cross(n, tb);
     for (var b = 0u; b < F.nb; b++) {
         let r1 = rnd();
@@ -415,7 +292,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
             ao += 1.0;
         } else {
             ao += min(hit.t / AO_RADIUS, 1.0);
-            let pi = P.offs.y + (hit.instance_custom_data + hit.primitive_index) * 2u;
+            let pi = gp.offs.y + (hit.instance_custom_data + hit.primitive_index) * 2u;
             let pr = geo[pi];
             let hn = geo[pi + 1u].xyz;
             // Back faces (light leaking through a gap) stay dark.
@@ -424,7 +301,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
             }
         }
         // Firefly clamp.
-        let ll = lum3(l);
+        let ll = luma(l);
         ind += l * min(1.0, 6.0 / max(ll, 1e-6));
     }
     ind /= f32(max(F.nb, 1u));
@@ -437,9 +314,9 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     let a = max(1.0 / f32(cnt0 + 1u), bitcast<f32>(F.alpha_min));
     // style.w: exposure on the emitters (see `GiGpu::calibrate_gain`); the per-pixel head stays
     // unscaled, so the scene shader's visible fraction carries it.
-    acc_d[idx] = pack4(mix(old_d, vec4<f32>(direct * P.style.w, sunv), a));
+    acc_d[idx] = pack4(mix(old_d, vec4<f32>(direct * gp.style.w, sunv), a));
     acc_i[idx] = pack4(mix(old_i, vec4<f32>(ind, head), a));
-    acc_x[idx] = pack4(mix(old_x, vec4<f32>(ao, hard * P.style.w), a));
+    acc_x[idx] = pack4(mix(old_x, vec4<f32>(ao, hard * gp.style.w), a));
     acc_n[ti] = min(cnt0 + 1u, 1000000u);
 }
 
@@ -454,8 +331,8 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
 
 @compute @workgroup_size(8, 8)
 fn publish(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = u32(P.misc.z);
-    let h = u32(P.misc.w);
+    let w = u32(gp.misc.z);
+    let h = u32(gp.misc.w);
     if gid.x >= w || gid.y >= h {
         return;
     }
@@ -467,7 +344,7 @@ fn publish(@builtin(global_invocation_id) gid: vec3<u32>) {
         pub_x[idx] = vec2<u32>(0u);
         return;
     }
-    let rect = geo[P.offs.z + ch * 3u + 2u];
+    let rect = geo[gp.offs.z + ch * 3u + 2u];
     let lo = vec2<i32>(rect.xy);
     let hi = vec2<i32>(rect.zw);
     var sd = vec4<f32>(0.0);

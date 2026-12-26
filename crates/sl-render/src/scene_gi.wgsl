@@ -6,24 +6,11 @@
 // per pixel where their shadows have an edge, so cast shadows stay crisp; everything else is
 // smooth.
 
-struct GiParams {
-    sun_dir: vec4<f32>,
-    sun_col: vec4<f32>,
-    sky: vec4<f32>,
-    // x sky radiance gain, y authored light count, z atlas width, w atlas height.
-    misc: vec4<f32>,
-    offs: vec4<u32>,
-    // x 1: band direct + indirect together (else direct only), y indirect gain, z direct gain.
-    style: vec4<f32>,
-    // x display exposure, y ambient occlusion on.
-    post: vec4<f32>,
-};
-
 @group(3) @binding(7) var<uniform> gp: GiParams;
 @group(3) @binding(8) var gi_d: texture_2d<f32>;
 @group(3) @binding(9) var gi_i: texture_2d<f32>;
 @group(3) @binding(10) var gi_samp: sampler;
-@group(3) @binding(11) var<storage, read> gi_geo: array<vec4<f32>>;
+@group(3) @binding(11) var<storage, read> geo: array<vec4<f32>>;
 @group(3) @binding(12) var<storage, read> gi_lists: array<u32>;
 @group(3) @binding(13) var gi_x: texture_2d<f32>;
 @group(3) @binding(14) var gi_a: texture_2d<f32>;
@@ -43,72 +30,6 @@ const GI_AO_IND: f32 = 0.85;
 // ... and on the soft emitters (big, area-like sources: half ambient).
 const GI_AO_SOFT: f32 = 0.5;
 
-fn gi_anim(e2: vec4<f32>, e3: vec4<f32>) -> f32 {
-    let lid = bitcast<u32>(e2.w);
-    if lid >= u32(gp.misc.y) {
-        return 1.0;
-    }
-    return clamp(lights[min(lid, MAX_LIGHTS - 1u)].w * e3.x, 0.0, 4.0);
-}
-
-// Unshadowed light per unit radiance from emitter `eb` at `x`, normal `n` (mirrors
-// `unit_light` in gi.wgsl).
-fn gi_unit(eb: u32, x: vec3<f32>, n: vec3<f32>) -> f32 {
-    let e0 = gi_geo[eb];
-    let e1 = gi_geo[eb + 1u];
-    let e3 = gi_geo[eb + 3u];
-    let q = max(length(x - e0.xyz) - e3.z, 0.0) / e0.w;
-    if q >= 1.0 {
-        return 0.0;
-    }
-    let w1 = 1.0 - q * q * q * q;
-    let win = w1 * w1;
-    let bits = bitcast<u32>(e1.w);
-    if (bits & 15u) == 1u {
-        let dv = e0.xyz - x;
-        let r2 = e3.w * e3.w;
-        let d2 = max(dot(dv, dv), r2);
-        return win * r2 / d2 * max(dot(n, normalize(dv)), 0.0);
-    }
-    if dot(x - e0.xyz, e1.xyz) <= 1e-4 {
-        return 0.0;
-    }
-    let cnt = (bits >> 4u) & 15u;
-    let fv = bits >> 8u;
-    var qv: array<vec3<f32>, 10>;
-    var m = 0u;
-    var a = gi_geo[fv + cnt - 1u].xyz - x;
-    var da = dot(a, n);
-    for (var i = 0u; i < cnt; i++) {
-        let b = gi_geo[fv + i].xyz - x;
-        let db = dot(b, n);
-        if (da >= 1e-4) != (db >= 1e-4) {
-            qv[m] = a + (b - a) * ((1e-4 - da) / (db - da));
-            m++;
-        }
-        if db >= 1e-4 {
-            qv[m] = b;
-            m++;
-        }
-        a = b;
-        da = db;
-    }
-    if m < 3u {
-        return 0.0;
-    }
-    var s = 0.0;
-    var pa = normalize(qv[0]);
-    for (var i = 0u; i < m; i++) {
-        let pb = normalize(qv[(i + 1u) % m]);
-        let cr = cross(pa, pb);
-        let l = length(cr);
-        if l > 1e-7 {
-            s += atan2(l, dot(pa, pb)) * dot(cr, n) / l;
-        }
-        pa = pb;
-    }
-    return win * abs(s) / (2.0 * PI);
-}
 
 struct GiLit {
     // Banded: hard emitters and the sun.
@@ -177,13 +98,13 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
     var key = KEY_DIR;
     for (var k = 0u; k < npix; k++) {
         let eb = gi_lists[first + k] * 4u;
-        let e2 = gi_geo[eb + 2u];
-        let u = gi_unit(eb, x, nm);
+        let e2 = geo[eb + 2u];
+        let u = unit_light(eb, x, nm);
         if u <= 0.0 {
             continue;
         }
-        var ck = e2.rgb * (u * gi_anim(e2, gi_geo[eb + 3u]));
-        let ctr = gi_geo[eb].xyz;
+        var ck = e2.rgb * (u * emitter_anim(e2, geo[eb + 3u]));
+        let ctr = geo[eb].xyz;
         if edge {
             ck *= gi_vis4(b, ctr, dx, dy, mask);
         } else {
