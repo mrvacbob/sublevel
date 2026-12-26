@@ -4,7 +4,8 @@
 
 use sl_map::{Cell, CellId, Level, SurfaceMode, UNITS};
 
-use crate::{CLIMB, HEIGHT, REACH, SWIM_DEPTH, roof, surface};
+use crate::geom::roof;
+use crate::{CLIMB, HEIGHT, REACH, SWIM_DEPTH, surface};
 
 /// The cell has been in view.
 pub const SEEN: u8 = 1;
@@ -58,11 +59,16 @@ impl Exploration {
     }
 
     pub fn seen(&self) -> impl Iterator<Item = CellId> + '_ {
-        self.flags.iter().enumerate().filter(|(_, f)| **f != 0).map(|(i, _)| i as CellId)
+        self.cells_with(u8::MAX)
     }
 
     pub fn visited(&self) -> impl Iterator<Item = CellId> + '_ {
-        self.flags.iter().enumerate().filter(|(_, f)| **f & VISITED != 0).map(|(i, _)| i as CellId)
+        self.cells_with(VISITED)
+    }
+
+    /// Cells that have any of `bits` set.
+    fn cells_with(&self, bits: u8) -> impl Iterator<Item = CellId> + '_ {
+        self.flags.iter().enumerate().filter(move |(_, f)| **f & bits != 0).map(|(i, _)| i as CellId)
     }
 
     /// Known cells with an unknown neighbour through a passable portal (or teleporter): where

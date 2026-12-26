@@ -6,8 +6,8 @@
 //! portals, jumping when it stops making progress. Prints how far each run got and why it
 //! stopped. Asserts the walker never leaves its cell, sinks through a floor, or goes NaN.
 use glam::DVec2 as V;
-use sl_map::{CellId, Level, SwitchKind, TriggerEffect, UNITS};
-use sl_sim::{CLIMB, EYE, HEIGHT, Input, R, REACH, Rules, SWIM_DEPTH, USE_REACH, Walker, surface};
+use sl_map::{Cell, CellId, Level, Platform, SwitchKind, TriggerEffect, UNITS};
+use sl_sim::{CLIMB, EYE, HEIGHT, Input, R, REACH, Rules, SWIM_DEPTH, USE_REACH, Walker, cell_centroid, surface};
 use std::collections::BinaryHeap;
 
 const U: f64 = UNITS as f64;
@@ -16,8 +16,15 @@ fn pt(l: &Level, id: u32) -> V {
     V::from_array(l.vertices[id as usize].map(f64::from))
 }
 fn centroid(l: &Level, c: CellId) -> V {
-    let c = &l.cells[c as usize];
-    c.verts.iter().map(|&v| pt(l, v)).sum::<V>() / c.verts.len().max(1) as f64
+    cell_centroid(l, &l.cells[c as usize])
+}
+/// A platform nothing operates by itself.
+fn manual(l: &Level, c: CellId) -> bool {
+    l.cells[c as usize].platform.as_ref().is_some_and(|p| !p.auto)
+}
+/// Whether platform `p` in cell `c` is a door, or a lift whose far end leaves room to stand.
+fn leaves_room(c: &Cell, p: &Platform) -> bool {
+    p.is_door || (p.ceil_to.unwrap_or(c.ceil_h) - p.floor_to.unwrap_or(c.floor_h)) as f64 >= HEIGHT
 }
 /// (a, b, neighbour) for every portal edge of `c`.
 fn portals(l: &Level, c: CellId) -> Vec<(V, V, CellId)> {
@@ -64,19 +71,21 @@ fn swim(l: &Level, w: &Walker, next: Option<CellId>, input: &mut Input) {
 fn dist_to(l: &Level, goal: CellId, forward: bool, blocked: &[(CellId, CellId)]) -> Vec<f64> {
     let n = l.cells.len();
     let mut back: Vec<Vec<(CellId, f64)>> = vec![vec![]; n];
+    let mut link = |a: CellId, b: CellId, w: f64| {
+        let (from, to) = if forward { (a, b) } else { (b, a) };
+        back[from as usize].push((to, w));
+    };
     for a in 0..n as CellId {
         for (p, q, b) in portals(l, a) {
             if walkable(l, a, b, p, q) && !blocked.contains(&(a, b)) {
-                let w = centroid(l, a).distance(centroid(l, b));
-                if forward { back[a as usize].push((b, w)) } else { back[b as usize].push((a, w)) }
+                link(a, b, centroid(l, a).distance(centroid(l, b)));
             }
         }
     }
     // A teleporter is an edge to its destination; the player waits there briefly.
     for a in 0..n as CellId {
         if let Some(b) = l.cells[a as usize].teleport.filter(|b| !blocked.contains(&(a, *b))) {
-            let w = U;
-            if forward { back[a as usize].push((b, w)) } else { back[b as usize].push((a, w)) }
+            link(a, b, U);
         }
     }
     let mut d = vec![f64::INFINITY; n];
@@ -116,11 +125,7 @@ fn manual_portals(l: &Level, w: &Walker) -> Vec<(CellId, CellId)> {
     let mut out = vec![];
     for (i, c) in l.cells.iter().enumerate() {
         // Out and passable: an open door, or a lift whose far end leaves room to stand.
-        let passable_out = |p: &sl_map::Platform| {
-            w.platform_out(i as CellId)
-                && (p.is_door || (p.ceil_to.unwrap_or(c.ceil_h) - p.floor_to.unwrap_or(c.floor_h)) as f64 >= HEIGHT)
-        };
-        if c.platform.as_ref().is_some_and(|p| !p.auto && !passable_out(p)) {
+        if c.platform.as_ref().is_some_and(|p| !p.auto && !(w.platform_out(i as CellId) && leaves_room(c, p))) {
             for nb in c.edges.iter().filter_map(|e| e.neighbor) {
                 out.push((i as CellId, nb));
                 out.push((nb, i as CellId));
@@ -136,7 +141,7 @@ fn operators(l: &Level, p: Option<CellId>, df: &[f64], tried: &[CellId]) -> Vec<
     // `None`: any platform that needs operating (the one in the way may be behind another).
     let mut targets: Vec<CellId> = match p {
         Some(p) => vec![p],
-        None => (0..l.cells.len() as CellId).filter(|&c| l.cells[c as usize].platform.as_ref().is_some_and(|q| !q.auto)).collect(),
+        None => (0..l.cells.len() as CellId).filter(|&c| manual(l, c)).collect(),
     };
     let p = p.unwrap_or(0);
     for nb in l.cells[p as usize].edges.iter().filter_map(|e| e.neighbor) {
@@ -147,9 +152,8 @@ fn operators(l: &Level, p: Option<CellId>, df: &[f64], tried: &[CellId]) -> Vec<
     // Starting a platform that ends up shut (a pillar that rises to the ceiling, a door that
     // slams) is no help to someone who wants to get through.
     let opens = |t: CellId| {
-        l.cells[t as usize].platform.as_ref().is_some_and(|q| {
-            q.is_door || (q.ceil_to.unwrap_or(l.cells[t as usize].ceil_h) - q.floor_to.unwrap_or(l.cells[t as usize].floor_h)) as f64 >= HEIGHT
-        })
+        let c = &l.cells[t as usize];
+        c.platform.as_ref().is_some_and(|q| leaves_room(c, q))
     };
     let chans: Vec<u32> = targets.iter().filter_map(|&t| l.cells[t as usize].platform.as_ref().map(|q| q.channel)).filter(|&c| c != 0).collect();
     let mut out = vec![];
@@ -189,7 +193,7 @@ fn operators(l: &Level, p: Option<CellId>, df: &[f64], tried: &[CellId]) -> Vec<
 /// route (which assumes every platform works).
 fn first_manual_on_route(l: &Level, d: &[f64], mut here: CellId) -> Option<CellId> {
     for _ in 0..l.cells.len() {
-        if l.cells[here as usize].platform.as_ref().is_some_and(|p| !p.auto) {
+        if manual(l, here) {
             return Some(here);
         }
         let next = portals(l, here).into_iter().map(|(_, _, b)| b).chain(l.cells[here as usize].teleport).min_by(|&x, &y| d[x as usize].total_cmp(&d[y as usize]))?;
@@ -212,19 +216,35 @@ fn pick_operator(
     blocked: &[(CellId, CellId)],
     tried: &[CellId],
     aim: Option<CellId>,
-) -> Option<(Operator, f64, Option<CellId>, Vec<(CellId, CellId)>)> {
+) -> Option<Detour> {
     let shut = [blocked, &manual_portals(l, w)].concat();
     if dist_to(l, goal, false, &shut)[here as usize].is_finite() {
         return None;
     }
-    let manual = |c: CellId| l.cells[c as usize].platform.as_ref().is_some_and(|p| !p.auto);
     let plain = dist_to(l, goal, false, blocked);
-    let wanted = aim.filter(|&b| manual(b)).or(manual(here).then_some(here)).or_else(|| first_manual_on_route(l, &plain, here));
+    let wanted = aim.filter(|&b| manual(l, b)).or(manual(l, here).then_some(here)).or_else(|| first_manual_on_route(l, &plain, here));
     let df = dist_to(l, here, true, &shut);
     let op = wanted
         .and_then(|pc| operators(l, Some(pc), &df, tried).into_iter().next())
         .or_else(|| operators(l, None, &df, tried).into_iter().next())?;
-    Some((op, df[op.cell as usize], wanted, shut))
+    Some(Detour { op, dist: df[op.cell as usize], wanted, shut })
+}
+
+/// A side trip to an operator.
+struct Detour {
+    op: Operator,
+    dist: f64,
+    /// The platform it is meant to open.
+    wanted: Option<CellId>,
+    /// Portals closed until then.
+    shut: Vec<(CellId, CellId)>,
+}
+
+impl Detour {
+    fn describe(&self) -> String {
+        let kind = if self.op.wall.is_some() { "panel" } else { "trigger" };
+        format!("  using the {kind} in cell {} ({:.1} wu away) for platform {:?}", self.op.cell, self.dist / U, self.wanted)
+    }
 }
 
 struct Run {
@@ -268,8 +288,9 @@ fn walk(level: &Level, goal: CellId, strict: bool) -> Run {
         if recheck && oper.is_none() && target == goal {
             recheck = false;
             // Before wandering off: if the way needs an operated platform, operate it first.
-            if let Some((op, dist, wanted, shut)) = pick_operator(&l, &w, here, goal, &blocked, &tried, None) {
-                stops.push(format!("  using the {} in cell {} ({:.1} wu away) for platform {wanted:?}", if op.wall.is_some() { "panel" } else { "trigger" }, op.cell, dist / U));
+            if let Some(detour) = pick_operator(&l, &w, here, goal, &blocked, &tried, None) {
+                stops.push(detour.describe());
+                let Detour { op, dist, shut, .. } = detour;
                 tried.push(op.cell);
                 oper = Some(op);
                 target = op.cell;
@@ -313,15 +334,13 @@ fn walk(level: &Level, goal: CellId, strict: bool) -> Run {
         let tele = l.cells[here as usize]
             .teleport
             .filter(|&t| !blocked.contains(&(here, t)) && d[t as usize] < d[here as usize]);
-        let best_portal = portals(&l, here)
-            .into_iter()
-            .filter(|&(p, q, b)| walkable(&l, here, b, p, q) && !blocked.contains(&(here, b)) && d[b as usize] < d[here as usize])
-            .map(|(_, _, b)| d[b as usize])
-            .fold(f64::INFINITY, f64::min);
+        let mut downhill = portals(&l, here);
+        downhill.retain(|&(p, q, b)| walkable(&l, here, b, p, q) && !blocked.contains(&(here, b)) && d[b as usize] < d[here as usize]);
+        let best_portal = downhill.iter().map(|&(_, _, b)| d[b as usize]).fold(f64::INFINITY, f64::min);
         let tele = tele.filter(|&t| d[t as usize] <= best_portal);
-        let next = portals(&l, here)
+        let next = downhill
             .into_iter()
-            .filter(|&(p, q, b)| tele.is_none() && walkable(&l, here, b, p, q) && !blocked.contains(&(here, b)) && d[b as usize] < d[here as usize])
+            .filter(|_| tele.is_none())
             .min_by(|x, y| {
                 let k = |&(p, q, b): &(V, V, CellId)| d[b as usize] + w.xy.distance((p + q) / 2.);
                 k(x).total_cmp(&k(y))
@@ -359,9 +378,8 @@ fn walk(level: &Level, goal: CellId, strict: bool) -> Run {
         }
         let platform_near = aim.is_some_and(|(_, b)| l.cells[b as usize].platform.is_some())
             || l.cells[here as usize].platform.is_some();
-        let manual_near = |c: CellId| l.cells[c as usize].platform.as_ref().is_some_and(|p| !p.auto);
-        let manual = aim.is_some_and(|(_, b)| manual_near(b)) || manual_near(here);
-        let patience = if platform_near && !manual { 20 * 120 } else { 6 * 120 };
+        let manual_near = aim.is_some_and(|(_, b)| manual(&l, b)) || manual(&l, here);
+        let patience = if platform_near && !manual_near { 20 * 120 } else { 6 * 120 };
         if since > patience {
             let why = match aim {
                 None => "no walkable portal toward goal".into(),
@@ -391,13 +409,9 @@ fn walk(level: &Level, goal: CellId, strict: bool) -> Run {
                 (best, since) = (f64::INFINITY, 0);
                 continue;
             }
-            if let Some((op, dist, wanted, shut)) = pick_operator(&l, &w, here, goal, &blocked, &tried, aim.map(|(_, b)| b)) {
-                stops.push(format!(
-                    "  using the {} in cell {} ({:.1} wu away) for platform {wanted:?}",
-                    if op.wall.is_some() { "panel" } else { "trigger" },
-                    op.cell,
-                    dist / U
-                ));
+            if let Some(detour) = pick_operator(&l, &w, here, goal, &blocked, &tried, aim.map(|(_, b)| b)) {
+                stops.push(detour.describe());
+                let Detour { op, dist, shut, .. } = detour;
                 tried.push(op.cell);
                 oper = Some(op);
                 target = op.cell;
@@ -414,7 +428,7 @@ fn walk(level: &Level, goal: CellId, strict: bool) -> Run {
             }
             if aim.is_none() || !d[here as usize].is_finite() || stuck >= 8 {
                 let why = stops.join("\n      ");
-                return Run { reached: false, route, best: (best_ever), seconds: tick as f64 / 120., cells: visited.len(), jumps, why };
+                return Run { reached: false, route, best: best_ever, seconds: tick as f64 / 120., cells: visited.len(), jumps, why };
             }
             best = f64::INFINITY;
             since = 0;
