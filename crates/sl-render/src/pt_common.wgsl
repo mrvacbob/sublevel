@@ -27,7 +27,7 @@ struct Pt {
     // x primitive base, y chart base (vec4 offsets into `geo`), z 1 when portals switch layers,
     // w tracing rate (1: every pixel every frame, 2, 4: one pixel in that many).
     offs: vec4<u32>,
-    // x direct samples, y bounce samples, z sky panorama is in `tex` (0) or `sky_tex` (1), w time.
+    // x direct samples, y unused, z sky panorama is in `tex` (0) or `sky_tex` (1), w time.
     knobs: vec4<f32>,
     // x glow gain, y textures on, z glow on, w bounce saturation.
     knobs2: vec4<f32>,
@@ -71,9 +71,41 @@ const LAMP_LOOK: f32 = 5.0;
 const LIGHT_CAP: f32 = 5.0;
 
 const BOUNCE_LIFT: f32 = 0.65;
+// First word of the G-buffer's data: cell in the low bits, flags, ray layer from bit 24.
+const DATA_CELL: u32 = 0xfffffu;
+const DATA_PROP: u32 = 0x100000u;
+const DATA_SKY: u32 = 0x200000u;
 
 fn pt_lum(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn pt_max3(c: vec3<f32>) -> f32 {
+    return max(c.r, max(c.g, c.b));
+}
+
+// View ray through `p` (pixels), scaled to unit view depth.
+fn pixel_ray(p: vec2<f32>) -> vec3<f32> {
+    return pt.ray0.xyz + pt.rayx.xyz * p.x + pt.rayy.xyz * p.y;
+}
+
+fn oct_dec(e: vec2<f32>) -> vec3<f32> {
+    var v = vec3<f32>(e, 1.0 - abs(e.x) - abs(e.y));
+    if v.z < 0.0 {
+        v = vec3<f32>((1.0 - abs(v.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), v.xy >= vec2<f32>(0.0)), v.z);
+    }
+    return normalize(v);
+}
+
+struct Frame3 {
+    t: vec3<f32>,
+    b: vec3<f32>,
+};
+
+// Two directions perpendicular to `n` and each other.
+fn frame_of(n: vec3<f32>) -> Frame3 {
+    let t = normalize(select(cross(n, vec3<f32>(0.0, 1.0, 0.0)), cross(n, vec3<f32>(1.0, 0.0, 0.0)), abs(n.y) > 0.9));
+    return Frame3(t, cross(n, t));
 }
 
 struct PtCell {
@@ -128,19 +160,19 @@ struct PtHit {
     sky: bool,
 };
 
+fn pt_query(flags: u32, o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, layer: u32) -> RayIntersection {
+    var rq: ray_query;
+    rayQueryInitialize(&rq, pt_as, RayDesc(RAY_FLAG_FORCE_OPAQUE | flags, 1u << layer, t0, t1, o, d));
+    while rayQueryProceed(&rq) {}
+    return rayQueryGetCommittedIntersection(&rq);
+}
+
 // Nearest surface along the ray from a point in `layer`, following portals into other layers.
 fn pt_trace(o: vec3<f32>, d: vec3<f32>, tmax: f32, layer: u32) -> PtHit {
     var l = layer;
     var t0 = 0.0005;
     for (var k = 0u; k < 128u; k++) {
-        var rq: ray_query;
-        rayQueryInitialize(&rq, pt_as, RayDesc(RAY_FLAG_FORCE_OPAQUE, 1u << l, t0, tmax, o, d));
-        loop {
-            if !rayQueryProceed(&rq) {
-                break;
-            }
-        }
-        let h = rayQueryGetCommittedIntersection(&rq);
+        let h = pt_query(0u, o, d, t0, tmax, l);
         if h.kind == RAY_QUERY_INTERSECTION_NONE {
             return PtHit(PT_NONE, tmax, false);
         }
@@ -170,14 +202,8 @@ fn pt_visible(o: vec3<f32>, d: vec3<f32>, tmax: f32, layer: u32) -> f32 {
     }
     if pt.offs.z == 0u {
         // One layer: any hit will do.
-        var rq: ray_query;
-        rayQueryInitialize(&rq, pt_as, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, 1u << layer, 0.0005, tmax, o, d));
-        loop {
-            if !rayQueryProceed(&rq) {
-                break;
-            }
-        }
-        return select(0.0, 1.0, rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE);
+        let h = pt_query(RAY_FLAG_TERMINATE_ON_FIRST_HIT, o, d, 0.0005, tmax, layer);
+        return select(0.0, 1.0, h.kind == RAY_QUERY_INTERSECTION_NONE);
     }
     return select(0.0, 1.0, pt_trace(o, d, tmax, layer).prim == PT_NONE);
 }
@@ -269,10 +295,10 @@ fn pt_point(eb: u32, x: vec3<f32>) -> vec3<f32> {
     let r2 = rnd();
     if (bits & 15u) == 1u {
         let w = normalize(x - e0.xyz);
-        let t = normalize(select(cross(w, vec3<f32>(0.0, 1.0, 0.0)), cross(w, vec3<f32>(1.0, 0.0, 0.0)), abs(w.y) > 0.9));
+        let f = frame_of(w);
         let r = e0.w * sqrt(r1);
         let ph = 2.0 * PT_PI * r2;
-        return e0.xyz + (t * cos(ph) + cross(w, t) * sin(ph)) * r;
+        return e0.xyz + (f.t * cos(ph) + f.b * sin(ph)) * r;
     }
     let cnt = min((bits >> 4u) & 15u, 8u);
     let fv = bits >> 8u;
@@ -378,13 +404,18 @@ fn pt_sky_light(d: vec3<f32>) -> vec3<f32> {
     return (pt_sky_look(d, 4.0) + pt.star.rgb) * (pt.misc.x * pt.star.w);
 }
 
+// Untextured sky of colour `c` along `d`.
+fn pt_sky_gradient(c: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    return mix(c, c * 0.35 + vec3<f32>(0.01, 0.015, 0.04), pow(max(d.y, 0.0), 0.6)) * select(0.7, 1.0, d.y >= 0.0);
+}
+
+// The sky as pictured along `d`.
 fn pt_sky_look(d: vec3<f32>, lod: f32) -> vec3<f32> {
     if pt.sky.w < -1.5 {
         return vec3<f32>(0.0);
     }
     if pt.sky.w < -0.5 || pt.knobs2.y < 0.5 {
-        let c = pt.sky.rgb;
-        return mix(c, c * 0.35 + vec3<f32>(0.01, 0.015, 0.04), pow(max(d.y, 0.0), 0.6)) * select(0.7, 1.0, d.y >= 0.0);
+        return pt_sky_gradient(pt.sky.rgb, d);
     }
     let uv = vec2<f32>(atan2(d.x, -d.z) / (2.0 * PT_PI) * PT_SKY_REPEATS, clamp(0.5 - asin(clamp(d.y, -1.0, 1.0)) / PT_SKY_SPAN, 0.004, 0.996));
     if pt.knobs.z > 0.5 {
@@ -429,27 +460,28 @@ fn cache_at(t: vec2<f32>) -> Cached {
     return Cached(d, i);
 }
 
-fn cache_hit(prim: u32, p: vec3<f32>) -> Cached {
+// Cached light, direct and bounced, at `p` on primitive `prim`.
+fn cache_hit(prim: u32, p: vec3<f32>) -> vec3<f32> {
     let ch = bitcast<u32>(geo[prim].w);
     if ch == PT_NONE {
-        return Cached(vec3<f32>(0.0), vec3<f32>(0.0));
+        return vec3<f32>(0.0);
     }
     let cb = pt.offs.y + ch * 3u;
     let cu = geo[cb];
     let cv = geo[cb + 1u];
     let r = geo[cb + 2u];
-    return cache_at(clamp(vec2<f32>(dot(cu.xyz, p) + cu.w, dot(cv.xyz, p) + cv.w), r.xy, r.zw));
+    let c = cache_at(clamp(vec2<f32>(dot(cu.xyz, p) + cu.w, dot(cv.xyz, p) + cv.w), r.xy, r.zw));
+    return c.direct + c.indirect;
 }
 
 // Diffuse light leaving the surface hit (its mean colour).
 fn hit_diffuse(h: PtHit, p: vec3<f32>) -> vec3<f32> {
-    let c = cache_hit(h.prim, p);
     let al = geo[h.prim].rgb;
     let y = max(pt_lum(al), 1e-4);
     // Old textures were painted dark for flat full-bright rooms; as reflectances they would swallow
     // nearly all light at the first bounce. Bounced light sees them paler (0.1 -> 0.22, 0.5 -> 0.63).
     let a = min(mix(vec3<f32>(y), al, pt.knobs2.w) * pow(y, BOUNCE_LIFT - 1.0), vec3<f32>(0.85));
-    return a * (c.direct + c.indirect);
+    return a * cache_hit(h.prim, p);
 }
 
 // Light of the invented lamp on cell `cell`'s surface at `p`: (colour, frame darkening). The lamp
@@ -462,13 +494,13 @@ fn lamp_look(cell: u32, p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     let eb = c.lamp * 4u;
     let e1 = geo[eb + 1u];
     let e2 = geo[eb + 2u];
-    if dot(n, e1.xyz) < 0.99 || abs(dot(p - geo[eb].xyz, n)) > 0.03 {
+    let q = p - geo[eb].xyz;
+    if dot(n, e1.xyz) < 0.99 || abs(dot(q, n)) > 0.03 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     let fv = bitcast<u32>(e1.w) >> 8u;
     let u = geo[fv + 1u].xyz - geo[fv].xyz;
     let v = geo[fv + 3u].xyz - geo[fv].xyz;
-    let q = p - geo[eb].xyz;
     let hu = 0.5 * length(u);
     let hv = 0.5 * length(v);
     let e = max(abs(dot(q, u) / (2.0 * hu)) - hu, abs(dot(q, v) / (2.0 * hv)) - hv);
@@ -478,8 +510,7 @@ fn lamp_look(cell: u32, p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     if e > 0.0 {
         return vec4<f32>(0.0, 0.0, 0.0, 0.25);
     }
-    let m = max(e2.r, max(e2.g, e2.b));
-    let core = mix(e2.rgb / max(m, 1e-4), vec3<f32>(1.0), 0.35);
+    let core = mix(e2.rgb / max(pt_max3(e2.rgb), 1e-4), vec3<f32>(1.0), 0.35);
     return vec4<f32>(core * (LAMP_LOOK * pt_anim(e2, geo[eb + 3u])), 0.0);
 }
 
@@ -489,7 +520,7 @@ const GLOW_COVER: f32 = 0.7;
 // Glow of a masked texel. Paler parts glow more than in proportion, so a lamp panel keeps the shading
 // painted on it instead of filling up with white.
 fn glow_look(albedo: vec3<f32>, mask: f32) -> vec3<f32> {
-    let m = max(albedo.r, max(albedo.g, albedo.b));
+    let m = pt_max3(albedo);
     // Squared: the mask's stepped rim fades into the lit surface.
     return albedo * (pt.knobs2.x * 0.85 * mask * mask * (0.3 + 0.7 * m));
 }
@@ -518,7 +549,6 @@ fn hit_look(h: PtHit, p: vec3<f32>, d: vec3<f32>, lod: f32) -> vec3<f32> {
         glow = textureSampleLevel(pt_glow, pt_samp, uv, i32(min(layer, textureNumLayers(pt_glow) - 1u)), lod).r * pt.knobs2.z;
         emit *= albedo;
     }
-    let c = cache_hit(h.prim, p);
     let lamp = lamp_look(bitcast<u32>(p1.w), p, p1.xyz);
-    return albedo * (c.direct + c.indirect) * lamp.w * (1.0 - GLOW_COVER * glow * glow) + emit + glow_look(albedo, glow) + lamp.rgb;
+    return albedo * cache_hit(h.prim, p) * lamp.w * (1.0 - GLOW_COVER * glow * glow) + emit + glow_look(albedo, glow) + lamp.rgb;
 }
