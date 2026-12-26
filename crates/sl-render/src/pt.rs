@@ -651,7 +651,9 @@ impl LampPlacer<'_> {
         let tint = light.map_or([1.0; 3], |l| lights::norm_max(self.level.lights[l as usize].color.map(|x| if x.is_finite() { x.max(0.0) } else { 1.0 })));
         let col: [f32; 3] = std::array::from_fn(|i| LAMP_COLOR[i] * tint[i].max(0.05));
         let y = lum(col).max(1e-3);
-        let e = AreaEmitter::polygon(strip.quad.to_vec(), strip.normal, col.map(|x| x / y * k.min(400.0)), light.unwrap_or(NO_LIGHT), c as u32, EmitterKind::Lamp);
+        let mut e = AreaEmitter::polygon(strip.quad.to_vec(), strip.normal, col.map(|x| x / y * k.min(400.0)), light.unwrap_or(NO_LIGHT), c as u32, EmitterKind::Lamp);
+        // Measure the lamp's reach as it will be rendered, not inside the default one-unit window.
+        e.range = UNLIMITED;
         for (j, m) in reach(self.flood, self.cells, std::slice::from_ref(&e)).remove(0) {
             self.got[j as usize] += m;
         }
@@ -854,7 +856,6 @@ impl PtScene {
         let lamps = if std::env::var_os("SL_PT_NO_LAMPS").is_some() { Vec::new() } else { invent_lamps(level, &flood, &cl, &outdoor, total) };
         let mut lamp = vec![None; n];
         for mut e in lamps {
-            e.range = UNLIMITED;
             e.inv_ref = inv_ref(level, e.light);
             lamp[e.cell as usize] = Some(lights_all.len() as u32);
             reached.extend(reach(&flood, &cl, std::slice::from_ref(&e)));
