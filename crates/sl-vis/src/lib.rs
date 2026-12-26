@@ -1,6 +1,6 @@
 //! CPU visibility and capture for validated levels. Angles are radians.
 use glam::{DVec2, DVec3};
-use sl_map::{Cell, CellId, Level, Surface, UNITS};
+use sl_map::{Cell, CellId, Edge, Level, Surface, UNITS};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
@@ -63,6 +63,13 @@ fn clip<
     out
 }
 
+/// The polygon's edges `(from, to)`, closing back to the first vertex.
+fn edges(poly: &[DVec2]) -> impl Iterator<Item = (DVec2, DVec2)> {
+    poly.iter()
+        .copied()
+        .zip(poly.iter().copied().cycle().skip(1))
+}
+
 fn world(h: i32) -> f64 {
     h as f64 / UNITS as f64
 }
@@ -106,45 +113,47 @@ impl<'a> View<'a> {
                         * (self.focal / v.dot(self.forward))
             })
             .collect();
-        for (&a, &b) in window.iter().zip(window.iter().cycle().skip(1)) {
+        for (a, b) in edges(window) {
             poly = clip(&poly, |p| (b - a).perp_dot(p - a));
             if poly.len() < 3 {
                 return vec![];
             }
         }
-        // Clipping can leave two vertices a rounding error apart. The edge between them has an
-        // arbitrary direction, and as a window edge its half-plane would reject everything.
-        poly.dedup_by(|a, b| a.distance_squared(*b) < 1e-12);
-        if poly.len() > 1 && poly[0].distance_squared(poly[poly.len() - 1]) < 1e-12 {
-            poly.pop();
-        }
-        if poly.len() < 3 {
-            return vec![];
-        }
-        let area: f64 = poly
-            .windows(2)
-            .map(|ab| (ab[0] - poly[0]).perp_dot(ab[1] - poly[0]))
-            .sum();
-        if area.abs() < 1e-9 {
-            return vec![];
-        }
-        if area < 0. {
-            poly.reverse()
-        }
-        poly
+        tidy(poly)
     }
 
     // Only exits face the eye from inside. An entry wall must never cover its portal.
-    fn exits<'b>(
-        &'b self,
-        c: &'b Cell,
-    ) -> impl Iterator<Item = (DVec2, DVec2, &'b sl_map::Edge)> + 'b {
+    fn exits<'b>(&'b self, c: &'b Cell) -> impl Iterator<Item = (DVec2, DVec2, &'b Edge)> {
         c.edges.iter().enumerate().filter_map(move |(i, e)| {
             let a = self.vertex(c.verts[i]);
             let b = self.vertex(c.verts[(i + 1) % c.verts.len()]);
             ((b - a).perp_dot(self.eye.truncate() - a) > 0.).then_some((a, b, e))
         })
     }
+}
+
+/// Drop coincident vertices and wind the polygon clockwise on screen; empty if it has no area.
+fn tidy(mut poly: Vec<DVec2>) -> Vec<DVec2> {
+    // Clipping can leave two vertices a rounding error apart. The edge between them has an
+    // arbitrary direction, and as a window edge its half-plane would reject everything.
+    poly.dedup_by(|a, b| a.distance_squared(*b) < 1e-12);
+    if poly.len() > 1 && poly[0].distance_squared(poly[poly.len() - 1]) < 1e-12 {
+        poly.pop();
+    }
+    if poly.len() < 3 {
+        return vec![];
+    }
+    let area: f64 = poly
+        .windows(2)
+        .map(|ab| (ab[0] - poly[0]).perp_dot(ab[1] - poly[0]))
+        .sum();
+    if area.abs() < 1e-9 {
+        return vec![];
+    }
+    if area < 0. {
+        poly.reverse()
+    }
+    poly
 }
 
 fn bounds(poly: &[DVec2]) -> (DVec2, DVec2) {
@@ -169,10 +178,8 @@ impl Windows {
             let (min, max) = bounds(poly);
             if min.cmple(lo).all()
                 && max.cmpge(hi).all()
-                && poly
-                    .iter()
-                    .zip(poly.iter().cycle().skip(1))
-                    .all(|(&a, &b)| entry.clip.iter().all(|&p| (b - a).perp_dot(p - a) >= 0.))
+                && edges(poly)
+                    .all(|(a, b)| entry.clip.iter().all(|&p| (b - a).perp_dot(p - a) >= 0.))
             {
                 return None;
             }
@@ -202,6 +209,8 @@ impl Windows {
     }
 }
 
+const MAX_DEPTH: usize = 128;
+
 pub fn visible(level: &Level, camera: Camera, width: u32, height: u32) -> Vec<Visible> {
     if camera.cell as usize >= level.cells.len() {
         return vec![];
@@ -221,8 +230,8 @@ pub fn visible(level: &Level, camera: Camera, width: u32, height: u32) -> Vec<Vi
     );
     let mut frontier = vec![0];
     let mut arrivals = vec![];
-    // Finish each depth before modifying its clips, preserving the old path limit.
-    for _ in 0..128 {
+    // Finish each depth before modifying its clips, so a path is at most MAX_DEPTH portals.
+    for _ in 0..MAX_DEPTH {
         for i in frontier.drain(..) {
             let entry = &out[i];
             let c = &level.cells[entry.cell as usize];
@@ -257,12 +266,11 @@ fn fill(frame: &mut Frame, width: usize, poly: &[DVec2], cell: CellId, color: [u
     if poly.is_empty() {
         return;
     }
-    let min = poly.iter().copied().reduce(DVec2::min).unwrap();
-    let max = poly.iter().copied().reduce(DVec2::max).unwrap();
+    let (min, max) = bounds(poly);
     for row in min.y.floor() as usize..(max.y.ceil() as usize).min(frame.ids.len() / width) {
         let y = row as f64 + 0.5;
         let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
-        for (&a, &b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+        for (a, b) in edges(poly) {
             if y < a.y.min(b.y) - 1e-8 || y > a.y.max(b.y) + 1e-8 || a.y == b.y {
                 continue;
             }
@@ -280,6 +288,15 @@ fn fill(frame: &mut Frame, width: usize, poly: &[DVec2], cell: CellId, color: [u
     }
 }
 
+/// Gamma-encoded material colour under the surface's static light.
+fn flat_color(level: &Level, s: &Surface, shade: f32) -> [u8; 4] {
+    let light = s.light.map_or(1., |i| level.lights[i as usize].intensity);
+    let [r, g, b] = level.materials[s.material as usize]
+        .color
+        .map(|v| ((v * light * shade).clamp(0., 1.).powf(1. / 2.2) * 255.).round() as u8);
+    [r, g, b, 255]
+}
+
 pub fn render(level: &Level, camera: Camera, width: u32, height: u32) -> Frame {
     let size = width as usize * height as usize;
     let mut frame = Frame {
@@ -291,17 +308,8 @@ pub fn render(level: &Level, camera: Camera, width: u32, height: u32) -> Frame {
         let c = &level.cells[entry.cell as usize];
         let mut draw = |points: &[DVec3], s: &Surface, shade: f32| {
             let poly = view.project(points, &entry.clip);
-            let light = s.light.map_or(1., |i| level.lights[i as usize].intensity);
-            let [r, g, b] = level.materials[s.material as usize]
-                .color
-                .map(|v| ((v * light * shade).clamp(0., 1.).powf(1. / 2.2) * 255.).round() as u8);
-            fill(
-                &mut frame,
-                width as usize,
-                &poly,
-                entry.cell,
-                [r, g, b, 255],
-            );
+            let color = flat_color(level, s, shade);
+            fill(&mut frame, width as usize, &poly, entry.cell, color);
         };
         for (h, s, shade) in [(c.floor_h, &c.floor, 1.), (c.ceil_h, &c.ceiling, 0.75)] {
             let points: Vec<_> = c

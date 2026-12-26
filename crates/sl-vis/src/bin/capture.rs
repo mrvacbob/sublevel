@@ -19,10 +19,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let level = Level::from_json(&fs::read_to_string(
         args.next().ok_or("expected level.json")?,
     )?)?;
-    for issue in level.validate() {
-        if issue.severity == Severity::Error {
-            return Err(format!("{issue:?}").into());
-        }
+    if let Some(issue) = level.validate().into_iter().find(|i| i.severity == Severity::Error) {
+        return Err(format!("{issue:?}").into());
     }
     let spawn = level.spawns.first();
     let mut cell = spawn.map(|s| s.cell);
