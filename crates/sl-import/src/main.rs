@@ -15,7 +15,8 @@ fn usage() -> ExitCode {
          \x20      sl-import <map file> --level N [--out file.json] [--svg file.svg] [--closed-doors] [--shapes file]\n\
          \x20      sl-import <map file> --all [--out dir] [--closed-doors] [--shapes file] [--contact-sheet file.png]\n\
          \x20      (texture options: --legacy-mirrored-walls, --glow-sheet file.png,\n\
-         \x20       --enhance [--enhance-sprites on|off])"
+         \x20       --enhance [--enhance-sprites on|off], --remake <plugin dir>,\n\
+         \x20       --material-sheet file.png, --jobs N)"
     );
     ExitCode::from(2)
 }
