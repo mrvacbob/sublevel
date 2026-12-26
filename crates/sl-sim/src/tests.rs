@@ -209,7 +209,7 @@ fn manual_platform_ignores_stepping_and_obeys_switch_and_trigger() {
     let mut w = Walker::new(&l, id, [mid.x, mid.y, EYE]);
     w.rules = Rules::Strict;
     // Step in from the wall a little so the walker is inside the cell, then face it.
-    let inward = -(b - a).perp().normalize();
+    let inward = (b - a).perp().normalize();
     let at = mid + inward * 0.5 * U;
     w.place(&l, id, [at.x, at.y, EYE]);
     let toward = mid - at;
