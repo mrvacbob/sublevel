@@ -89,10 +89,9 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     let b0 = textureSampleLevel(bloom, samp, i.uv, 0.0).rgb * p.bloom_strength;
     // A little more saturated than the source, so halos keep the lamp's colour.
     let b = max(mix(vec3<f32>(luma(b0)), b0, 1.25), vec3<f32>(0.0));
-    let bl = luma(b);
-    let banded = b * (bloom_bands(bl) / max(bl, 1e-4));
     if p.bloom_mode > 1.5 {
-        c += banded;
+        let bl = luma(b);
+        c += b * (bloom_bands(bl) / max(bl, 1e-4));
     } else if p.bloom_mode > 0.5 {
         c += b;
     }

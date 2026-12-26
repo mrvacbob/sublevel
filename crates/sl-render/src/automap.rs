@@ -1,8 +1,8 @@
 //! Map mode: a top-down drawing of the known cells, over the finished frame.
 //!
 //! Geometry is built once from the level; its lines are redone when a lift comes to rest at a
-//! new height. Per frame only a uniform block changes,
-//! and when exploration or the player's cell changes, one state byte per cell.
+//! new height. Per frame only a uniform block changes, and when exploration or the player's cell
+//! changes, one state byte per cell.
 //!
 //! **Layers** (where cells share floor area): flood out from the player's cell through passable
 //! portals in order of walking distance, height changes counting extra. Each known cell claims
@@ -21,7 +21,6 @@ use std::collections::BinaryHeap;
 
 use bytemuck::{Pod, Zeroable};
 use sl_map::{Cell, CellId, Level, SurfaceMode, UNITS};
-use wgpu::util::DeviceExt;
 
 /// Input flags per cell (as `sl_sim::explore`).
 const SEEN: u8 = 1;
@@ -132,8 +131,8 @@ pub struct Plan {
     ways: Vec<Vec<(u32, u32, bool)>>,
 }
 
-fn polygon(level: &Level, verts: &[u32]) -> Vec<[f64; 2]> {
-    verts.iter().filter_map(|&v| level.vertices.get(v as usize)).map(|p| [p[0] as f64, p[1] as f64]).collect()
+fn polygon(level: &Level, cell: &Cell) -> Vec<[f64; 2]> {
+    cell.verts.iter().filter_map(|&v| level.vertices.get(v as usize)).map(|p| [p[0] as f64, p[1] as f64]).collect()
 }
 
 fn bounds(points: impl Iterator<Item = [f64; 2]>) -> [f64; 4] {
@@ -214,7 +213,7 @@ fn room(c: &Cell, n: &Cell) -> bool {
 
 impl Plan {
     pub fn new(level: &Level) -> Plan {
-        let polys: Vec<Vec<[f64; 2]>> = level.cells.iter().map(|c| polygon(level, &c.verts)).collect();
+        let polys: Vec<Vec<[f64; 2]>> = level.cells.iter().map(|c| polygon(level, c)).collect();
         let centres: Vec<[f64; 2]> = polys.iter().map(|p| centroid(p)).collect();
         let ways = level
             .cells
@@ -344,27 +343,28 @@ fn is_tread(level: &Level, c: &Cell, poly: &[[f64; 2]]) -> bool {
     })
 }
 
+/// `p` (map units) in world units relative to `origin`.
+fn relative(p: [f64; 2], origin: [f64; 2]) -> [f32; 2] {
+    let u = UNITS as f64;
+    [((p[0] - origin[0]) / u) as f32, ((p[1] - origin[1]) / u) as f32]
+}
+
 /// Static geometry: floor triangles and edge/marker instances, relative to `origin`.
 fn geometry(level: &Level, plan: &Plan, origin: [f64; 2]) -> (Vec<FillVertex>, Vec<Line>) {
-    let u = UNITS as f64;
-    let rel = |p: [f64; 2]| [((p[0] - origin[0]) / u) as f32, ((p[1] - origin[1]) / u) as f32];
+    let rel = |p: [f64; 2]| relative(p, origin);
+    let marker = |p: [f64; 2], cell: CellId, kind: u32| Line { a: rel(p), b: rel(p), cell, neighbor: NONE, kind };
     let (mut fills, mut lines) = (Vec::new(), Vec::new());
     let medium = |c: &Cell| c.medium.and_then(|m| level.media.get(m as usize)).filter(|m| m.height > c.floor_h);
     // No space at all and nothing that could open it: a solid block, drawn only as the walls
     // around it.
     let solid = |c: &Cell| c.platform.is_none() && c.ceiling.mode != SurfaceMode::Sky && c.ceil_h as i64 - c.floor_h as i64 <= 32;
-    let treads: Vec<bool> = level
-        .cells
-        .iter()
-        .map(|c| {
-            let poly = polygon(level, &c.verts);
-            poly.len() >= 3 && poly.len() == c.verts.len() && is_tread(level, c, &poly)
-        })
-        .collect();
-    for (ci, c) in level.cells.iter().enumerate() {
-        let poly = polygon(level, &c.verts);
+    let door = |c: &Cell| c.platform.as_ref().is_some_and(|p| p.is_door);
+    let polys: Vec<Vec<[f64; 2]>> = level.cells.iter().map(|c| polygon(level, c)).collect();
+    let valid = |c: &Cell, poly: &[[f64; 2]]| poly.len() >= 3 && poly.len() == c.verts.len();
+    let treads: Vec<bool> = level.cells.iter().zip(&polys).map(|(c, poly)| valid(c, poly) && is_tread(level, c, poly)).collect();
+    for (ci, (c, poly)) in level.cells.iter().zip(&polys).enumerate() {
         let n = poly.len();
-        if n < 3 || n != c.verts.len() || solid(c) {
+        if !valid(c, poly) || solid(c) {
             continue;
         }
         let cell = ci as u32;
@@ -381,10 +381,9 @@ fn geometry(level: &Level, plan: &Plan, origin: [f64; 2]) -> (Vec<FillVertex>, V
         for i in 1..n - 1 {
             fills.extend([poly[0], poly[i], poly[i + 1]].map(|p| FillVertex { pos: rel(p), cell, tint }));
         }
-        let centre = centroid(&poly);
-        let marker = |p: [f64; 2], kind: u32| Line { a: rel(p), b: rel(p), cell, neighbor: NONE, kind };
+        let centre = centroid(poly);
         if c.teleport.is_some() {
-            lines.push(marker(centre, TELEPORT));
+            lines.push(marker(centre, cell, TELEPORT));
         }
         for (i, e) in c.edges.iter().enumerate().take(n) {
             let (a, b) = (poly[i], poly[(i + 1) % n]);
@@ -394,9 +393,8 @@ fn geometry(level: &Level, plan: &Plan, origin: [f64; 2]) -> (Vec<FillVertex>, V
                 Some((_, nc)) if solid(nc) => (NONE, WALL),
                 Some((id, nc)) => {
                     let back = nc.edges.iter().any(|x| x.neighbor == Some(cell) && x.blocks);
-                    let door = |c: &Cell| c.platform.as_ref().is_some_and(|p| p.is_door);
-                    let same = (c.floor_h as i64 - nc.floor_h as i64).abs() <= SAME_FLOOR as i64
-                        && medium(c).map(|m| &m.kind) == medium(nc).map(|m| &m.kind);
+                    let rise = (c.floor_h as i64 - nc.floor_h as i64).abs();
+                    let same = rise <= SAME_FLOOR as i64 && medium(c).map(|m| &m.kind) == medium(nc).map(|m| &m.kind);
                     let (lo, hi) = c.opening(nc);
                     let open = hi > lo || c.platform.is_some() || nc.platform.is_some();
                     let passable = if room(c, nc) { PASSABLE } else { 0 };
@@ -411,10 +409,12 @@ fn geometry(level: &Level, plan: &Plan, origin: [f64; 2]) -> (Vec<FillVertex>, V
                     } else if plan.tiny[ci] || plan.tiny[id as usize] {
                         OPEN | passable
                     } else {
-                        let low = if (c.floor_h as i64 - nc.floor_h as i64).abs() <= LOW_STEP {
-                            if treads[ci] || treads[id as usize] { LOW } else { LOW | QUIET }
-                        } else {
+                        let low = if rise > LOW_STEP {
                             0
+                        } else if treads[ci] || treads[id as usize] {
+                            LOW
+                        } else {
+                            LOW | QUIET
                         };
                         STEP | passable | low
                     };
@@ -426,15 +426,14 @@ fn geometry(level: &Level, plan: &Plan, origin: [f64; 2]) -> (Vec<FillVertex>, V
                 // Just inside the wall, so it reads as belonging to this room.
                 let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
                 let d = [centre[0] - mid[0], centre[1] - mid[1]];
-                let t = (0.2 * u / d[0].hypot(d[1]).max(1.0)).min(0.5);
-                lines.push(marker([mid[0] + d[0] * t, mid[1] + d[1] * t], SWITCH));
+                let t = (0.2 * UNITS as f64 / d[0].hypot(d[1]).max(1.0)).min(0.5);
+                lines.push(marker([mid[0] + d[0] * t, mid[1] + d[1] * t], cell, SWITCH));
             }
         }
     }
     for f in &level.fixtures {
         if (f.cell as usize) < level.cells.len() {
-            let p = [f.pos[0] as f64, f.pos[1] as f64];
-            lines.push(Line { a: rel(p), b: rel(p), cell: f.cell, neighbor: NONE, kind: FIXTURE });
+            lines.push(marker([f.pos[0] as f64, f.pos[1] as f64], f.cell, FIXTURE));
         }
     }
     // Draw order: what matters goes on top.
@@ -483,7 +482,7 @@ pub struct Automap {
 impl Automap {
     /// `format` is that of the views passed to [`Automap::draw`].
     pub fn new(device: &wgpu::Device, level: &Level, format: wgpu::TextureFormat) -> Automap {
-        let boxes: Vec<[f64; 4]> = level.cells.iter().map(|c| bounds(polygon(level, &c.verts).into_iter())).collect();
+        let boxes: Vec<[f64; 4]> = level.cells.iter().map(|c| bounds(polygon(level, c).into_iter())).collect();
         let all = bounds(level.vertices.iter().map(|p| [p[0] as f64, p[1] as f64]));
         let origin = if all[0] <= all[2] { [(all[0] + all[2]) * 0.5, (all[1] + all[3]) * 0.5] } else { [0.0; 2] };
         let plan = Plan::new(level);
@@ -491,35 +490,17 @@ impl Automap {
         let lifts: Vec<CellId> =
             (0..level.cells.len()).filter(|&i| level.cells[i].platform.as_ref().is_some_and(|p| !p.is_door)).map(|i| i as CellId).collect();
         let lifts_drawn = floors(level, &lifts);
-        let buffer = |label, data: &[u8]| {
-            // wgpu rejects empty buffers.
-            let data = if data.is_empty() { &[0u8; 64][..] } else { data };
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST })
-        };
-        let fill_buf = buffer("map floors", bytemuck::cast_slice(&fills));
-        let line_buf = buffer("map lines", bytemuck::cast_slice(&lines));
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("map uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let vertices = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        let fill_buf = crate::buffer_with(device, "map floors", bytemuck::cast_slice(&fills), vertices);
+        let line_buf = crate::buffer_with(device, "map lines", bytemuck::cast_slice(&lines), vertices);
+        let uniforms = crate::buffer(device, "map uniforms", std::mem::size_of::<Uniforms>() as u64, crate::UNIFORM_DST);
         let rows = (level.cells.len() as u32).div_ceil(STATE_WIDTH).clamp(1, device.limits().max_texture_dimension_2d);
-        let state_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("map cell states"),
-            size: wgpu::Extent3d { width: STATE_WIDTH, height: rows, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Uint,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
+        let sampled = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let state_tex = crate::texture_2d(device, "map cell states", (STATE_WIDTH, rows), 1, wgpu::TextureFormat::R8Uint, sampled);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("map"),
             entries: &[
-                super::uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                crate::uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::VERTEX,
@@ -535,17 +516,10 @@ impl Automap {
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("map"),
             layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&state_tex.create_view(&Default::default())) },
-            ],
+            entries: &[crate::bind_buffer(0, &uniforms), crate::bind_texture(1, &state_tex.create_view(&Default::default()))],
         });
         let module = device.create_shader_module(wgpu::include_wgsl!("automap.wgsl"));
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("map"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
+        let layout = crate::pipeline_layout(device, "map", &[Some(&bgl)]);
         let pipeline = |vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(vs),
@@ -594,7 +568,7 @@ impl Automap {
             fill_count: fills.len() as u32,
             line_buf,
             line_count: lines.len() as u32,
-            encode: !matches!(format, wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba16Float),
+            encode: crate::needs_srgb_encoding(format),
             origin,
             plan,
             boxes,
@@ -608,18 +582,17 @@ impl Automap {
     }
 
     fn uniforms_for(&self, view: &MapView, (w, h): (u32, u32)) -> Uniforms {
-        let u = UNITS as f64;
         let (w, h) = (w.max(1) as f32, h.max(1) as f32);
         let ui = (h / 720.0).max(1.0);
         let angle = if view.heading_up { std::f32::consts::FRAC_PI_2 - view.yaw } else { 0.0 };
         let (s, c) = angle.sin_cos();
-        let player = [((view.pos[0] - self.origin[0]) / u) as f32, ((view.pos[1] - self.origin[1]) / u) as f32];
+        let player = relative(view.pos, self.origin);
         let zoom = view.zoom.clamp(0.05, 40.0);
         let (mut centre, mut scale) = (player, h / 26.0 * zoom);
         if view.full {
             // Fit what is drawn, as rotated.
             let turned = |x: f64, y: f64| {
-                let (x, y) = (((x - self.origin[0]) / u) as f32, ((y - self.origin[1]) / u) as f32);
+                let [x, y] = relative([x, y], self.origin);
                 [(c * x - s * y) as f64, (s * x + c * y) as f64]
             };
             let known = self.boxes.iter().zip(&self.states).filter(|(b, s)| **s != 0 && b[0] <= b[2]);
@@ -652,7 +625,6 @@ impl Automap {
     }
 
     /// Draw over `output` (already holding the frame). Records into `encoder`.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         queue: &wgpu::Queue,
@@ -693,19 +665,7 @@ impl Automap {
             }
         }
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&self.uniforms_for(view, size)));
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("map"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        let mut pass = crate::color_pass(encoder, "map", output, wgpu::LoadOp::Load);
         pass.set_bind_group(0, &self.bind, &[]);
         pass.set_pipeline(&self.back);
         pass.draw(0..3, 0..1);

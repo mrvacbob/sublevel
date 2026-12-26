@@ -10,8 +10,9 @@
 //!
 //! Shading goes to an Rgba16Float target (lighting model in `scene.wgsl`: authored per-surface
 //! light with a fixed world-space key, banded, with ambient floor, headlight, shadow style, warm
-//! key and distance recede after banding; emissive and glow masks above 1.0), is bloomed, and tonemapped to the output view: ACES for SDR, plus an EDR shoulder for
-//! extended-range `Rgba16Float` outputs.
+//! key and distance recede after banding; emissive and glow masks above 1.0), is bloomed, and
+//! tonemapped to the output view: ACES for SDR, plus an EDR shoulder for extended-range
+//! `Rgba16Float` outputs.
 //!
 //! Nothing here blocks: no `poll(Wait)`, no buffer mapping. Readback lives with the caller.
 
@@ -418,11 +419,7 @@ pub fn light_intensity(light: &Light, time: f32) -> f32 {
         // 0 at intensity, 1 at alt_intensity.
         LightAnimKind::Smooth => 0.5 - 0.5 * (ph * std::f32::consts::TAU).cos(),
         LightAnimKind::Blink => {
-            if ph.rem_euclid(1.0) < 0.5 {
-                0.0
-            } else {
-                1.0
-            }
+            if ph.rem_euclid(1.0) < 0.5 { 0.0 } else { 1.0 }
         }
         LightAnimKind::Flicker => {
             // Eight random steps per period; mostly on, with dips toward alt_intensity.
@@ -515,6 +512,51 @@ struct Bloom {
     up: wgpu::RenderPipeline,
 }
 
+impl Bloom {
+    fn new(device: &wgpu::Device) -> Bloom {
+        let shader = device.create_shader_module(wgpu::include_wgsl!("bloom.wgsl"));
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bloom"),
+            entries: &[
+                texture_entry(0, true, wgpu::TextureViewDimension::D2),
+                sampler_entry(1),
+                uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
+            ],
+        });
+        let layout = pipeline_layout(device, "bloom", &[Some(&bgl)]);
+        let additive = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent::REPLACE,
+        };
+        Bloom {
+            prefilter: fullscreen_pipeline(device, "bloom prefilter", &layout, &shader, "fs_prefilter", HDR_FORMAT, None),
+            down: fullscreen_pipeline(device, "bloom down", &layout, &shader, "fs_down", HDR_FORMAT, None),
+            up: fullscreen_pipeline(device, "bloom up", &layout, &shader, "fs_up", HDR_FORMAT, Some(additive)),
+            params: buffer(device, "bloom params", 16, UNIFORM_DST),
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("bloom"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
+            bgl,
+        }
+    }
+
+    /// Bloom the HDR target into `t.bloom_views[0]`: threshold, down the mips, and back up.
+    fn record(&self, encoder: &mut wgpu::CommandEncoder, t: &Targets) {
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+        let mips = t.bloom_views.len();
+        fullscreen_pass(encoder, "bloom prefilter", &self.prefilter, &t.hdr_src_bg, &t.bloom_views[0], clear);
+        for m in 1..mips {
+            fullscreen_pass(encoder, "bloom down", &self.down, &t.bloom_src_bgs[m - 1], &t.bloom_views[m], clear);
+        }
+        for m in (0..mips - 1).rev() {
+            fullscreen_pass(encoder, "bloom up", &self.up, &t.bloom_src_bgs[m + 1], &t.bloom_views[m], wgpu::LoadOp::Load);
+        }
+    }
+}
+
 /// A cell's liquid, for the underwater tint: surface height (world units), [`mesh::LIQUIDS`]
 /// index, colour.
 #[derive(Debug, Clone, Copy)]
@@ -580,6 +622,7 @@ struct GiSource {
     heights: Vec<(i32, i32)>,
 }
 
+/// Lightmap resources bound until the real ones exist.
 struct GiDummy {
     params: wgpu::Buffer,
     view: wgpu::TextureView,
@@ -589,23 +632,12 @@ struct GiDummy {
 
 impl GiDummy {
     fn new(device: &wgpu::Device) -> GiDummy {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("gi stand-in"),
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let buf = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+        let tex = texture_2d(device, "gi stand-in", (1, 1), 1, HDR_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING);
         GiDummy {
-            params: buf("gi stand-in params", std::mem::size_of::<gi_gpu::GiParams>() as u64, wgpu::BufferUsages::UNIFORM),
+            params: buffer(device, "gi stand-in params", std::mem::size_of::<gi_gpu::GiParams>() as u64, wgpu::BufferUsages::UNIFORM),
             view: tex.create_view(&Default::default()),
             sampler: device.create_sampler(&Default::default()),
-            storage: buf("gi stand-in storage", 64, wgpu::BufferUsages::STORAGE),
+            storage: buffer(device, "gi stand-in storage", 64, wgpu::BufferUsages::STORAGE),
         }
     }
 }
@@ -618,15 +650,146 @@ struct CellRanges {
     liquid: Range<u32>,
 }
 
+impl CellRanges {
+    fn has_transparent(&self) -> bool {
+        !(self.glass.is_empty() && self.liquid.is_empty())
+    }
+}
+
+/// The pipelines of one kind of surface, by light model.
+struct ByLight {
+    authored: wgpu::RenderPipeline,
+    inferred: wgpu::RenderPipeline,
+    /// Inferred lights from the lightmap (with ray queries).
+    gi: Option<wgpu::RenderPipeline>,
+}
+
+impl ByLight {
+    fn pick(&self, inferred: bool, use_gi: bool) -> &wgpu::RenderPipeline {
+        match &self.gi {
+            Some(p) if use_gi => p,
+            _ if inferred => &self.inferred,
+            _ => &self.authored,
+        }
+    }
+}
+
+/// Pipelines of the scene and transparent passes.
+struct ScenePipelines {
+    opaque: ByLight,
+    glass: ByLight,
+    liquid: wgpu::RenderPipeline,
+    underwater: wgpu::RenderPipeline,
+    /// Fills pixels no cell covered with the level's sky (when it has a textured one).
+    backdrop: wgpu::RenderPipeline,
+}
+
+impl ScenePipelines {
+    /// `layout` is the scene pass's, `trans_layout` the transparent pass's. With `rq` the shader has
+    /// the lightmap entry points.
+    fn new(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, trans_layout: &wgpu::PipelineLayout, rq: bool) -> ScenePipelines {
+        let attrs = scene_attrs();
+        let level_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &attrs,
+        })];
+        let opaque = |fs: &str| {
+            let desc = ScenePipelineDesc {
+                label: "scene",
+                layout,
+                shader,
+                vs: "vs_main",
+                fs,
+                buffers: &level_buffers,
+                cull_mode: Some(wgpu::Face::Back),
+                depth_write: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                blend: None,
+            };
+            desc.create(device)
+        };
+        let alpha_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        // Transparent surfaces: depth-tested against the opaque scene, never written, back faces
+        // culled (liquids carry an up- and a down-facing copy).
+        let transparent = |label: &str, fs: &str| {
+            let desc = ScenePipelineDesc {
+                label,
+                layout: trans_layout,
+                shader,
+                vs: "vs_main",
+                fs,
+                buffers: &level_buffers,
+                cull_mode: Some(wgpu::Face::Back),
+                depth_write: false,
+                depth_compare: wgpu::CompareFunction::Less,
+                blend: Some(alpha_blend),
+            };
+            desc.create(device)
+        };
+        let fullscreen = |label: &str, layout: &wgpu::PipelineLayout, fs: &str, depth_compare, blend| {
+            let desc =
+                ScenePipelineDesc { label, layout, shader, vs: "vs_backdrop", fs, buffers: &[], cull_mode: None, depth_write: false, depth_compare, blend };
+            desc.create(device)
+        };
+        ScenePipelines {
+            opaque: ByLight { authored: opaque("fs_main"), inferred: opaque("fs_main_inferred"), gi: rq.then(|| opaque("fs_main_gi")) },
+            glass: ByLight {
+                authored: transparent("glass", "fs_glass"),
+                inferred: transparent("glass inferred", "fs_glass_inferred"),
+                gi: rq.then(|| transparent("glass gi", "fs_glass_gi")),
+            },
+            liquid: transparent("liquid", "fs_liquid"),
+            underwater: fullscreen("underwater", trans_layout, "fs_underwater", wgpu::CompareFunction::Always, Some(alpha_blend)),
+            backdrop: fullscreen("sky backdrop", layout, "fs_backdrop", wgpu::CompareFunction::LessEqual, None),
+        }
+    }
+}
+
+/// One cell's part of a frame.
+struct Draw {
+    ranges: CellRanges,
+    /// Offset of its clip record in `clip_buf`.
+    clip: u32,
+    scissor: [u32; 4],
+}
+
+/// What the passes of one frame need to know.
+struct Frame {
+    draws: Vec<Draw>,
+    prop_draws: Vec<props::PropDraw>,
+    /// The transparent pass is on.
+    transparent: bool,
+    /// ... and some cell has something for it.
+    any_trans: bool,
+    /// The liquid the camera is in.
+    underwater: Option<CellMedium>,
+    inferred: bool,
+    /// Inferred lights come from the lightmap.
+    use_gi: bool,
+    traced: bool,
+}
+
+impl Frame {
+    fn has_transparent_pass(&self) -> bool {
+        self.any_trans || self.underwater.is_some()
+    }
+}
+
 pub struct Renderer {
     output_format: wgpu::TextureFormat,
-    scene_pipeline: wgpu::RenderPipeline,
-    glass_pipeline: wgpu::RenderPipeline,
-    /// `fs_main` / `fs_glass` specialised for inferred lights.
-    scene_inferred_pipeline: wgpu::RenderPipeline,
-    glass_inferred_pipeline: wgpu::RenderPipeline,
-    liquid_pipeline: wgpu::RenderPipeline,
-    underwater_pipeline: wgpu::RenderPipeline,
+    pipelines: ScenePipelines,
     depth_bgl: wgpu::BindGroupLayout,
     cell_media: Vec<Option<CellMedium>>,
     translucent_layer: Vec<bool>,
@@ -638,7 +801,7 @@ pub struct Renderer {
     /// Shadow rays and ray-traced lighting (with ray queries); rebuilt when geometry moves.
     ray_scene: Option<rt::RayScene>,
     /// Ray-traced lighting (with ray queries), built on first use: what the build needs, the
-    /// scene (lightmap layout, emitters; texels only on the GPU), GPU state, pipelines.
+    /// scene (lightmap layout, emitters; texels only on the GPU), GPU state.
     gi_src: Option<GiSource>,
     gi_scene: Option<gi::GiScene>,
     gi: Option<gi_gpu::GiGpu>,
@@ -654,11 +817,8 @@ pub struct Renderer {
     pt_ext: Option<pt_gpu::PtExternal>,
     /// It did not fit (or there are no ray queries): traced lights fall back to authored ones.
     pt_failed: bool,
+    /// Geometry moved since it was built.
     pt_pending: bool,
-    scene_gi_pipeline: Option<wgpu::RenderPipeline>,
-    glass_gi_pipeline: Option<wgpu::RenderPipeline>,
-    /// Fills pixels no cell covered with the level's sky (when it has a textured one).
-    backdrop_pipeline: wgpu::RenderPipeline,
     sky_layer: Option<u32>,
     /// Texture layers from here on are in the sky array.
     first_sky: u32,
@@ -727,7 +887,6 @@ fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fullscreen_pipeline(
     device: &wgpu::Device,
     label: &str,
@@ -755,6 +914,175 @@ fn fullscreen_pipeline(
     })
 }
 
+/// What differs between the pipelines of `scene.wgsl` drawing into the HDR target with the depth buffer bound.
+pub(crate) struct ScenePipelineDesc<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) layout: &'a wgpu::PipelineLayout,
+    pub(crate) shader: &'a wgpu::ShaderModule,
+    pub(crate) vs: &'a str,
+    pub(crate) fs: &'a str,
+    pub(crate) buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
+    pub(crate) cull_mode: Option<wgpu::Face>,
+    pub(crate) depth_write: bool,
+    pub(crate) depth_compare: wgpu::CompareFunction,
+    pub(crate) blend: Option<wgpu::BlendState>,
+}
+
+impl ScenePipelineDesc<'_> {
+    pub(crate) fn create(&self, device: &wgpu::Device) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(self.label),
+            layout: Some(self.layout),
+            vertex: wgpu::VertexState { module: self.shader, entry_point: Some(self.vs), compilation_options: Default::default(), buffers: self.buffers },
+            primitive: wgpu::PrimitiveState { cull_mode: self.cull_mode, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(self.depth_write),
+                depth_compare: Some(self.depth_compare),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: self.shader,
+                entry_point: Some(self.fs),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: self.blend, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+}
+
+pub(crate) fn pipeline_layout(device: &wgpu::Device, label: &str, groups: &[Option<&wgpu::BindGroupLayout>]) -> wgpu::PipelineLayout {
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: groups, immediate_size: 0 })
+}
+
+/// Usage of a uniform buffer rewritten with `Queue::write_buffer`.
+pub(crate) const UNIFORM_DST: wgpu::BufferUsages = wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
+
+pub(crate) fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+}
+
+/// A buffer holding `contents`; never empty, which wgpu rejects.
+pub(crate) fn buffer_with(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    let contents = if contents.is_empty() { &[0; 128] } else { contents };
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
+}
+
+pub(crate) fn texture_2d(device: &wgpu::Device, label: &str, (width, height): (u32, u32), mips: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+pub(crate) fn bind_texture(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) }
+}
+
+pub(crate) fn bind_buffer(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() }
+}
+
+fn bind_sampler(binding: u32, sampler: &wgpu::Sampler) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::Sampler(sampler) }
+}
+
+/// Colour attachment of `view`, stored.
+fn color_attachment(view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+    Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })
+}
+
+/// `depth_ops`: `None` for a read-only depth buffer.
+fn depth_attachment(view: &wgpu::TextureView, depth_ops: Option<wgpu::Operations<f32>>) -> Option<wgpu::RenderPassDepthStencilAttachment<'_>> {
+    Some(wgpu::RenderPassDepthStencilAttachment { view, depth_ops, stencil_ops: None })
+}
+
+fn begin_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    label: &str,
+    colors: &[Option<wgpu::RenderPassColorAttachment>],
+    depth: Option<wgpu::RenderPassDepthStencilAttachment>,
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: colors,
+        depth_stencil_attachment: depth,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+/// A pass drawing onto `view` alone, without depth.
+pub(crate) fn color_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, label: &str, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) -> wgpu::RenderPass<'e> {
+    begin_pass(encoder, label, &[color_attachment(view, load)], None)
+}
+
+/// One fullscreen triangle of `pipeline`, reading `src`, onto `dst`.
+fn fullscreen_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    pipeline: &wgpu::RenderPipeline,
+    src: &wgpu::BindGroup,
+    dst: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) {
+    let mut pass = color_pass(encoder, label, dst, load);
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, src, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+/// Whether shaders must encode sRGB themselves for a target of this format (extended-range
+/// `Rgba16Float` stays linear).
+pub(crate) fn needs_srgb_encoding(format: wgpu::TextureFormat) -> bool {
+    !format.has_srgb_suffix() && format != wgpu::TextureFormat::Rgba16Float
+}
+
+fn rgba([r, g, b]: [f32; 3], a: f32) -> [f32; 4] {
+    [r, g, b, a]
+}
+
+/// A 2D array of `layers` square textures with full mip chains.
+fn layer_array(device: &wgpu::Device, label: &str, size: u32, layers: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: layers.max(1) },
+        mip_level_count: 32 - size.leading_zeros(),
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+    })
+}
+
+/// Fill the mips of one layer of an uncompressed texture, tightly packed, largest first.
+pub(crate) fn write_mips<'a>(queue: &wgpu::Queue, texture: &wgpu::Texture, layer: u32, mips: impl IntoIterator<Item = &'a [u8]>) {
+    let texel_bytes = texture.format().block_copy_size(None).expect("colour format");
+    for (m, data) in (0..).zip(mips) {
+        let (width, height) = ((texture.width() >> m).max(1), (texture.height() >> m).max(1));
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture, mip_level: m, origin: wgpu::Origin3d { x: 0, y: 0, z: layer }, aspect: wgpu::TextureAspect::All },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(texel_bytes * width), rows_per_image: Some(height) },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+    }
+}
+
 /// Upload `images` (the walls or the skies of a level) as one 2D array with full mip chains.
 /// Returns the texture and (layers, size); images past the device's layer limit are left out.
 fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, images: &[textures::Image]) -> (wgpu::Texture, (u32, u32)) {
@@ -762,41 +1090,40 @@ fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, imag
     let max_layers = limits.max_texture_array_layers.min(mesh::NO_LAYER);
     let layers = (images.len() as u32).min(max_layers);
     let size = if layers == 0 { 1 } else { LevelTextures::layer_size(images, limits.max_texture_dimension_2d) };
-    let mips = 32 - size.leading_zeros();
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: layers.max(1) },
-        mip_level_count: mips,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
-    });
-    let upload = |layer: u32, levels: &[Vec<u8>]| {
-        for (m, data) in levels.iter().enumerate() {
-            let s = (size >> m).max(1);
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: m as u32,
-                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                data,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * s), rows_per_image: Some(s) },
-                wgpu::Extent3d { width: s, height: s, depth_or_array_layers: 1 },
-            );
-        }
-    };
+    let tex = layer_array(device, label, size, layers, wgpu::TextureFormat::Rgba8UnormSrgb);
     if layers == 0 {
-        upload(0, &[vec![255, 255, 255, 255]]);
+        write_mips(queue, &tex, 0, [&[255u8; 4][..]]);
     }
-    for (l, img) in images.iter().take(layers as usize).enumerate() {
-        upload(l as u32, &textures::mip_chain(img, size));
+    for (l, img) in (0..layers).zip(images) {
+        write_mips(queue, &tex, l, textures::mip_chain(img, size).iter().map(Vec::as_slice));
     }
     (tex, (layers, size))
+}
+
+/// Upload per-texture maps (normal maps, glow masks), resampled by `chain`, as an array with the
+/// albedo array's layer layout and size. Layers without a map stay zero (wgpu zero-initialises
+/// textures), which the shader reads as flat / not glowing. With no maps at all it is a single 1x1
+/// zero layer.
+fn upload_maps(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    format: wgpu::TextureFormat,
+    maps: &[Option<textures::Image>],
+    chain: fn(&textures::Image, u32) -> Vec<Vec<u8>>,
+    (layers, size): (u32, u32),
+) -> wgpu::Texture {
+    let maps = &maps[..maps.len().min(layers as usize)];
+    if maps.iter().all(Option::is_none) {
+        return layer_array(device, label, 1, 1, format);
+    }
+    let tex = layer_array(device, label, size, layers, format);
+    for (l, img) in (0..).zip(maps) {
+        if let Some(img) = img {
+            write_mips(queue, &tex, l, chain(img, size).iter().map(Vec::as_slice));
+        }
+    }
+    tex
 }
 
 /// Texture layer of the first textured sky surface in the level, for the backdrop.
@@ -811,105 +1138,56 @@ fn sky_material_layer(level: &Level, material_layer: &[Option<u32>]) -> Option<u
     })
 }
 
-/// Upload normal maps as an Rg8 array with the albedo array's layer layout and size. Layers
-/// without a normal map stay zero, which the shader reads as "flat". With no normal maps at all
-/// it is a single 1x1 zero layer.
-fn upload_normals(device: &wgpu::Device, queue: &wgpu::Queue, textures: &LevelTextures, (layers, size): (u32, u32)) -> wgpu::Texture {
-    let any = textures.normal.iter().take(layers as usize).any(|g| g.is_some());
-    let (size, layers) = if any { (size, layers) } else { (1, 1) };
-    let mips = 32 - size.leading_zeros();
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("normal maps"),
-        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: layers.max(1) },
-        mip_level_count: mips,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rg8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
-    });
-    if !any {
-        return tex;
-    }
-    for (l, img) in textures.normal.iter().take(layers as usize).enumerate() {
-        let Some(img) = img else { continue };
-        for (m, data) in textures::normal_chain(img, size).iter().enumerate() {
-            let s = (size >> m).max(1);
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: m as u32,
-                    origin: wgpu::Origin3d { x: 0, y: 0, z: l as u32 },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                data,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(2 * s), rows_per_image: Some(s) },
-                wgpu::Extent3d { width: s, height: s, depth_or_array_layers: 1 },
-            );
-        }
-    }
-    tex
+/// Floor and ceiling height of every cell.
+fn cell_heights(level: &Level) -> Vec<(i32, i32)> {
+    level.cells.iter().map(|c| (c.floor_h, c.ceil_h)).collect()
 }
 
-/// Upload glow masks as an R8 array with the same layer layout and size as the albedo array.
-/// Layers without a mask stay zero (wgpu zero-initialises textures). With no masks at all it is
-/// a single 1x1 zero layer.
-fn upload_glow(device: &wgpu::Device, queue: &wgpu::Queue, textures: &LevelTextures, (layers, size): (u32, u32)) -> wgpu::Texture {
-    let any = textures.glow.iter().take(layers as usize).any(|g| g.is_some());
-    let (size, layers) = if any { (size, layers) } else { (1, 1) };
-    let mips = 32 - size.leading_zeros();
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("glow masks"),
-        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: layers.max(1) },
-        mip_level_count: mips,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
-    });
-    if !any {
-        return tex;
-    }
-    for (l, img) in textures.glow.iter().take(layers as usize).enumerate() {
-        let Some(img) = img else { continue };
-        for (m, data) in textures::mask_chain(img, size).iter().enumerate() {
-            let s = (size >> m).max(1);
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: m as u32,
-                    origin: wgpu::Origin3d { x: 0, y: 0, z: l as u32 },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                data,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(s), rows_per_image: Some(s) },
-                wgpu::Extent3d { width: s, height: s, depth_or_array_layers: 1 },
-            );
+/// Per cell: whether its heights differ from `heights`, or a neighbour's do (walls join them).
+fn moved_cells(level: &Level, heights: &[(i32, i32)]) -> Vec<bool> {
+    let mut moved = vec![false; level.cells.len()];
+    for (c, cell) in level.cells.iter().enumerate() {
+        if heights.get(c).is_some_and(|&h| h != (cell.floor_h, cell.ceil_h)) {
+            moved[c] = true;
+            for nb in cell.edges.iter().filter_map(|e| e.neighbor) {
+                if let Some(x) = moved.get_mut(nb as usize) {
+                    *x = true;
+                }
+            }
         }
     }
-    tex
+    moved
+}
+
+/// Normal of a mesh triangle, by its index in `mesh.indices` / 3.
+fn tri_normal(mesh: &LevelMesh) -> impl Fn(u32) -> Vec3 + '_ {
+    move |t| Vec3::from(mesh.vertices[mesh.indices[t as usize * 3] as usize].normal)
+}
+
+/// The lights the shader sees (see [`MAX_LIGHTS`]).
+fn shader_lights(level: &Level) -> Vec<Light> {
+    level.lights.iter().take(MAX_LIGHTS).cloned().collect()
+}
+
+fn scene_shader(device: &wgpu::Device, rq: bool) -> wgpu::ShaderModule {
+    // The lightmap's entry points are there whenever ray queries are.
+    let (enable, shadow, gi) = if rq {
+        ("enable wgpu_ray_query;\n", include_str!("shadow_rq.wgsl"), include_str!("scene_gi.wgsl"))
+    } else {
+        ("", include_str!("shadow_none.wgsl"), include_str!("gi_none.wgsl"))
+    };
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("scene.wgsl"),
+        source: wgpu::ShaderSource::Wgsl(format!("{enable}{}{shadow}{gi}", include_str!("scene.wgsl")).into()),
+    })
 }
 
 impl Renderer {
     fn geometry_buffers(device: &wgpu::Device, mesh: &LevelMesh) -> (wgpu::Buffer, wgpu::Buffer) {
-        // Avoid zero-sized buffers for empty levels.
-        let verts: &[u8] = if mesh.vertices.is_empty() { &[0; 128] } else { bytemuck::cast_slice(&mesh.vertices) };
-        let idx: &[u8] = if mesh.indices.is_empty() { &[0; 16] } else { bytemuck::cast_slice(&mesh.indices) };
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("level vertices"),
-            contents: verts,
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("level indices"),
-            contents: idx,
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        (vbuf, ibuf)
+        (
+            buffer_with(device, "level vertices", bytemuck::cast_slice(&mesh.vertices), wgpu::BufferUsages::VERTEX),
+            buffer_with(device, "level indices", bytemuck::cast_slice(&mesh.indices), wgpu::BufferUsages::INDEX),
+        )
     }
 
     /// Refresh moving floors, ceilings and adjoining walls without reloading textures.
@@ -927,7 +1205,7 @@ impl Renderer {
             p.set_heights(level);
         }
         // Light switches and triggers change intensities and animations in place.
-        self.lights = level.lights.iter().take(MAX_LIGHTS).cloned().collect();
+        self.lights = shader_lights(level);
         if let Some(src) = &mut self.gi_src {
             for (d, c) in src.level.cells.iter_mut().zip(&level.cells) {
                 d.floor_h = c.floor_h;
@@ -979,29 +1257,17 @@ impl Renderer {
             .iter()
             .map(|l| l.filter(|&l| l < mesh::NO_LAYER && if l < first_sky { l < texture_layers.0 } else { l - first_sky < sky_layers.0 }))
             .collect();
-        let glow_tex = upload_glow(device, queue, textures, texture_layers);
-        let normal_tex = upload_normals(device, queue, textures, texture_layers);
+        let glow_tex =
+            upload_maps(device, queue, "glow masks", wgpu::TextureFormat::R8Unorm, &textures.glow, textures::mask_chain, texture_layers);
+        let normal_tex =
+            upload_maps(device, queue, "normal maps", wgpu::TextureFormat::Rg8Unorm, &textures.normal, textures::normal_chain, texture_layers);
         let translucent_layer: Vec<bool> = textures.images.iter().map(|i| i.has_partial_alpha()).collect();
         let mesh = LevelMesh::build_with(level, &material_layer, &translucent_layer);
 
         let (shadow_layers, shadow_masks) = rt::overlap_layers(level);
         let ray_scene = rt::build(device, queue, &mesh, &shadow_layers);
         let rq = ray_scene.is_some();
-        // Ray-traced lighting needs ray queries; it is built on first use (`ensure_gi`). The
-        // scene shader carries its entry points whenever ray queries are there.
-        let gi_src = if rq { include_str!("scene_gi.wgsl") } else { include_str!("gi_none.wgsl") };
-        let scene_src = if rq {
-            format!("enable wgpu_ray_query;\n{}{}{}", include_str!("scene.wgsl"), include_str!("shadow_rq.wgsl"), gi_src)
-        } else {
-            format!("{}{}{}", include_str!("scene.wgsl"), include_str!("shadow_none.wgsl"), gi_src)
-        };
-        let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(scene_src.into()),
-        });
-        let tonemap_shader = device.create_shader_module(wgpu::include_wgsl!("tonemap.wgsl"));
-        let bloom_shader = device.create_shader_module(wgpu::include_wgsl!("bloom.wgsl"));
-
+        let shader = scene_shader(device, rq);
         let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
             entries: &[
@@ -1023,27 +1289,9 @@ impl Renderer {
                 sampler_entry(3),
             ],
         });
-        let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bloom"),
-            entries: &[
-                texture_entry(0, true, wgpu::TextureViewDimension::D2),
-                sampler_entry(1),
-                uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
-            ],
-        });
-
-        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globals"),
-            size: std::mem::size_of::<Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lights"),
-            size: (MAX_LIGHTS * 16) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let globals_buf = buffer(device, "globals", std::mem::size_of::<Globals>() as u64, UNIFORM_DST);
+        let lights_buf = buffer(device, "lights", (MAX_LIGHTS * 16) as u64, UNIFORM_DST);
+        let tonemap_buf = buffer(device, "tonemap params", std::mem::size_of::<TonemapParams>() as u64, UNIFORM_DST);
         let material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -1055,40 +1303,23 @@ impl Renderer {
             anisotropy_clamp: 16,
             ..Default::default()
         });
-        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        let sky_view = sky_tex.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        let glow_view = glow_tex.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        let normal_view = normal_tex.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
+        let array_view = |tex: &wgpu::Texture| {
+            tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
+        };
+        let (tex_view, sky_view) = (array_view(&tex), array_view(&sky_tex));
+        let (glow_view, normal_view) = (array_view(&glow_tex), array_view(&normal_tex));
         let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout: &globals_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: lights_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&tex_view) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&material_sampler) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&glow_view) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&normal_view) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&sky_view) },
+                bind_buffer(0, &globals_buf),
+                bind_buffer(1, &lights_buf),
+                bind_texture(2, &tex_view),
+                bind_sampler(3, &material_sampler),
+                bind_texture(4, &glow_view),
+                bind_texture(5, &normal_view),
+                bind_texture(6, &sky_view),
             ],
-        });
-        let tonemap_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tonemap params"),
-            size: std::mem::size_of::<TonemapParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
 
         let clip_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1135,205 +1366,32 @@ impl Renderer {
             Some(l) if l >= first_sky => (sky_view.clone(), l - first_sky),
             l => (tex_view.clone(), l.unwrap_or(0)),
         };
-        let gi_source = rq.then(|| GiSource {
+        let gi_src = rq.then(|| GiSource {
             level: level.clone(),
             tex: gi_tex,
             fixtures: gi::level_fixtures(level),
-            shadow_layers: shadow_layers.clone(),
-            shadow_masks: shadow_masks.clone(),
-            ext: gi_gpu::GiExternal { lights_buf: lights_buf.clone(), light_count: level.lights.len().min(MAX_LIGHTS), sky_view: gi_sky.0, sky_view_layer: gi_sky.1, sky_sampler: sky_sampler.clone() },
-            heights: level.cells.iter().map(|c| (c.floor_h, c.ceil_h)).collect(),
-        });
-        let trans_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("transparent"),
-            bind_group_layouts: &[Some(&globals_bgl), Some(&clip_bgl), Some(&depth_bgl), Some(&light_bgl)],
-            immediate_size: 0,
+            shadow_layers,
+            shadow_masks,
+            ext: gi_gpu::GiExternal {
+                lights_buf: lights_buf.clone(),
+                light_count: level.lights.len().min(MAX_LIGHTS),
+                sky_view: gi_sky.0,
+                sky_view_layer: gi_sky.1,
+                sky_sampler,
+            },
+            heights: cell_heights(level),
         });
 
-        let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("scene"),
-            bind_group_layouts: &[Some(&globals_bgl), Some(&clip_bgl), None, Some(&light_bgl)],
-            immediate_size: 0,
-        });
-        let tonemap_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("tonemap"),
-            bind_group_layouts: &[Some(&tonemap_bgl)],
-            immediate_size: 0,
-        });
-        let bloom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("bloom"),
-            bind_group_layouts: &[Some(&bloom_bgl)],
-            immediate_size: 0,
-        });
-
-        let attrs = scene_attrs();
-        let scene_pipeline_for = |fs: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scene"),
-            layout: Some(&scene_layout),
-            vertex: wgpu::VertexState {
-                module: &scene_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attrs,
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &scene_shader,
-                entry_point: Some(fs),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let scene_pipeline = scene_pipeline_for("fs_main");
-        let scene_inferred_pipeline = scene_pipeline_for("fs_main_inferred");
-        let scene_gi_pipeline = rq.then(|| scene_pipeline_for("fs_main_gi"));
-        let backdrop_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sky backdrop"),
-            layout: Some(&scene_layout),
-            vertex: wgpu::VertexState { module: &scene_shader, entry_point: Some("vs_backdrop"), compilation_options: Default::default(), buffers: &[] },
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &scene_shader,
-                entry_point: Some("fs_backdrop"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let alpha_blend = Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        });
-        // Transparent surfaces: depth-tested against the opaque scene, never written, back faces
-        // culled (liquids carry an up- and a down-facing copy).
-        let trans_pipeline = |label: &str, fs: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&trans_layout),
-                vertex: wgpu::VertexState {
-                    module: &scene_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<Vertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &attrs,
-                    })],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &scene_shader,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: alpha_blend, write_mask: wgpu::ColorWrites::ALL })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let glass_pipeline = trans_pipeline("glass", "fs_glass");
-        let glass_inferred_pipeline = trans_pipeline("glass inferred", "fs_glass_inferred");
-        let glass_gi_pipeline = rq.then(|| trans_pipeline("glass gi", "fs_glass_gi"));
-        let liquid_pipeline = trans_pipeline("liquid", "fs_liquid");
-        let underwater_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("underwater"),
-            layout: Some(&trans_layout),
-            vertex: wgpu::VertexState { module: &scene_shader, entry_point: Some("vs_backdrop"), compilation_options: Default::default(), buffers: &[] },
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &scene_shader,
-                entry_point: Some("fs_underwater"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: alpha_blend, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let sky_layer = sky_material_layer(level, &material_layer);
+        let scene_layout = pipeline_layout(device, "scene", &[Some(&globals_bgl), Some(&clip_bgl), None, Some(&light_bgl)]);
+        let trans_layout = pipeline_layout(device, "transparent", &[Some(&globals_bgl), Some(&clip_bgl), Some(&depth_bgl), Some(&light_bgl)]);
+        let pipelines = ScenePipelines::new(device, &shader, &scene_layout, &trans_layout, rq);
+        let tonemap_shader = device.create_shader_module(wgpu::include_wgsl!("tonemap.wgsl"));
+        let tonemap_layout = pipeline_layout(device, "tonemap", &[Some(&tonemap_bgl)]);
         let tonemap_pipeline =
             fullscreen_pipeline(device, "tonemap", &tonemap_layout, &tonemap_shader, "fs_main", output_format, None);
-        let additive = wgpu::BlendState {
-            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-            alpha: wgpu::BlendComponent::REPLACE,
-        };
-        let bloom = Bloom {
-            prefilter: fullscreen_pipeline(device, "bloom prefilter", &bloom_layout, &bloom_shader, "fs_prefilter", HDR_FORMAT, None),
-            down: fullscreen_pipeline(device, "bloom down", &bloom_layout, &bloom_shader, "fs_down", HDR_FORMAT, None),
-            up: fullscreen_pipeline(device, "bloom up", &bloom_layout, &bloom_shader, "fs_up", HDR_FORMAT, Some(additive)),
-            params: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("bloom params"),
-                size: 16,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("bloom"),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            }),
-            bgl: bloom_bgl,
-        };
 
         let (vbuf, ibuf) = Self::geometry_buffers(device, &mesh);
-        let props = props::Props::new(device, queue, level, &textures.props, [&globals_bgl, &clip_bgl, &light_bgl], &scene_shader);
+        let props = props::Props::new(device, queue, level, &textures.props, [&globals_bgl, &clip_bgl, &light_bgl], &shader);
 
         let pt_ext = rq.then(|| pt_gpu::PtExternal {
             globals_bgl: globals_bgl.clone(),
@@ -1350,12 +1408,7 @@ impl Renderer {
 
         Renderer {
             output_format,
-            scene_pipeline,
-            glass_pipeline,
-            scene_inferred_pipeline,
-            glass_inferred_pipeline,
-            liquid_pipeline,
-            underwater_pipeline,
+            pipelines,
             depth_bgl,
             cell_media: Self::media(level),
             translucent_layer,
@@ -1364,7 +1417,7 @@ impl Renderer {
             light_bgl,
             light_bufs,
             ray_scene,
-            gi_src: gi_source,
+            gi_src,
             gi_scene: None,
             gi: None,
             gi_dummy,
@@ -1374,10 +1427,7 @@ impl Renderer {
             pt_ext,
             pt_failed: false,
             pt_pending: false,
-            scene_gi_pipeline,
-            glass_gi_pipeline,
-            backdrop_pipeline,
-            sky_layer,
+            sky_layer: sky_material_layer(level, &material_layer),
             first_sky,
             tonemap_pipeline,
             tonemap_bgl,
@@ -1393,9 +1443,9 @@ impl Renderer {
             ibuf,
             material_layer,
             cell_ranges: Self::ranges(&mesh),
-            lights: level.lights.iter().take(MAX_LIGHTS).cloned().collect(),
+            lights: shader_lights(level),
             light_data: Vec::new(),
-            bloom,
+            bloom: Bloom::new(device),
             texture_layers,
             targets: None,
             props,
@@ -1429,16 +1479,16 @@ impl Renderer {
         }
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("inferred lights"), entries: &entries });
         let (sun_dir, sun_col) = match inf.sun {
-            Some(s) => ([s.dir.x, s.dir.y, s.dir.z, 1.0], [s.color[0], s.color[1], s.color[2], lights::SUN_K * inf.sky_scale]),
+            Some(s) => (s.dir.extend(1.0).to_array(), rgba(s.color, lights::SUN_K * inf.sky_scale)),
             None => ([0.0, 1.0, 0.0, 0.0], [0.0; 4]),
         };
         let lgl = LightGlobals {
             sun_dir,
             sun_col,
-            sky_col: [inf.sky_color[0], inf.sky_color[1], inf.sky_color[2], lights::SKY_K * inf.sky_scale],
+            sky_col: rgba(inf.sky_color, lights::SKY_K * inf.sky_scale),
             params: [lights::AMBIENT_INDOOR, lights::AMBIENT_SKY, lights::LIFT, SHADOW_RAYS],
         };
-        let buf = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let buf = |label, contents: &[u8], usage| buffer_with(device, label, contents, usage);
         let st = wgpu::BufferUsages::STORAGE;
         let (cells, list, refs) = inf.cell_words(shadow_masks);
         let bufs = LightBufs {
@@ -1464,38 +1514,36 @@ impl Renderer {
 
     /// Group 3: inferred lights, the acceleration structure and the lightmap (or stand-ins).
     fn light_bind_group(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, b: &LightBufs, ray: Option<&rt::RayScene>, gi: Option<&gi_gpu::GiGpu>, dummy: Option<&GiDummy>) -> wgpu::BindGroup {
-        let e = |binding, resource| wgpu::BindGroupEntry { binding, resource };
-        let tv = wgpu::BindingResource::TextureView;
         let mut entries = vec![
-            e(0, b.ubuf.as_entire_binding()),
-            e(1, b.ebuf.as_entire_binding()),
-            e(2, b.cbuf.as_entire_binding()),
-            e(3, b.lbuf.as_entire_binding()),
-            e(4, b.pbuf.as_entire_binding()),
-            e(6, b.rbuf.as_entire_binding()),
+            bind_buffer(0, &b.ubuf),
+            bind_buffer(1, &b.ebuf),
+            bind_buffer(2, &b.cbuf),
+            bind_buffer(3, &b.lbuf),
+            bind_buffer(4, &b.pbuf),
+            bind_buffer(6, &b.rbuf),
         ];
         if let Some(r) = ray {
-            entries.push(e(5, r.tlas.as_binding()));
+            entries.push(wgpu::BindGroupEntry { binding: 5, resource: r.tlas.as_binding() });
             match (gi, dummy) {
                 (Some(g), _) => entries.extend([
-                    e(7, g.params_buf.as_entire_binding()),
-                    e(8, tv(&g.view_d)),
-                    e(9, tv(&g.view_i)),
-                    e(10, wgpu::BindingResource::Sampler(&g.sampler)),
-                    e(11, g.geo_buf.as_entire_binding()),
-                    e(12, g.list_buf.as_entire_binding()),
-                    e(13, tv(&g.view_x)),
-                    e(14, tv(&g.view_a)),
+                    bind_buffer(7, &g.params_buf),
+                    bind_texture(8, &g.view_d),
+                    bind_texture(9, &g.view_i),
+                    bind_sampler(10, &g.sampler),
+                    bind_buffer(11, &g.geo_buf),
+                    bind_buffer(12, &g.list_buf),
+                    bind_texture(13, &g.view_x),
+                    bind_texture(14, &g.view_a),
                 ]),
                 (None, Some(d)) => entries.extend([
-                    e(7, d.params.as_entire_binding()),
-                    e(8, tv(&d.view)),
-                    e(9, tv(&d.view)),
-                    e(10, wgpu::BindingResource::Sampler(&d.sampler)),
-                    e(11, d.storage.as_entire_binding()),
-                    e(12, d.storage.as_entire_binding()),
-                    e(13, tv(&d.view)),
-                    e(14, tv(&d.view)),
+                    bind_buffer(7, &d.params),
+                    bind_texture(8, &d.view),
+                    bind_texture(9, &d.view),
+                    bind_sampler(10, &d.sampler),
+                    bind_buffer(11, &d.storage),
+                    bind_buffer(12, &d.storage),
+                    bind_texture(13, &d.view),
+                    bind_texture(14, &d.view),
                 ]),
                 (None, None) => unreachable!("ray queries come with lightmap stand-ins"),
             }
@@ -1512,13 +1560,13 @@ impl Renderer {
         let Some(src) = &self.gi_src else { return };
         let t0 = std::time::Instant::now();
         let mut mesh = LevelMesh::build_with(&src.level, &self.material_layer, &self.translucent_layer);
-        let atlas = (std::env::var_os("SL_NO_GI").is_none()).then(|| gi::Atlas::build(&mesh)).flatten().filter(|a| {
+        let atlas = if std::env::var_os("SL_NO_GI").is_none() { gi::Atlas::build(&mesh) } else { None };
+        let atlas = atlas.filter(|a| {
             let lim = device.limits();
             let texel_bytes = a.texels() as u64 * 64;
             let atlas_bytes = a.width as u64 * a.height as u64 * 8;
-            let fits = a.width <= lim.max_texture_dimension_2d
-                && a.height <= lim.max_texture_dimension_2d
-                && texel_bytes.max(atlas_bytes) <= lim.max_buffer_size.min(lim.max_storage_buffer_binding_size as u64);
+            let fits = a.width.max(a.height) <= lim.max_texture_dimension_2d
+                && texel_bytes.max(atlas_bytes) <= lim.max_buffer_size.min(lim.max_storage_buffer_binding_size);
             if !fits {
                 eprintln!("ray-traced lighting off: lightmap {}x{} ({} texels) exceeds device limits", a.width, a.height, a.texels());
             }
@@ -1542,15 +1590,14 @@ impl Renderer {
             self.gi_failed = true;
             return;
         };
-        let tri_normal = |t: u32| Vec3::from(mesh.vertices[mesh.indices[t as usize * 3] as usize].normal);
-        let g = gi_gpu::GiGpu::new(device, &mut scene, ray, &tri_normal, &src.shadow_masks, src.ext.clone());
+        let g = gi_gpu::GiGpu::new(device, &mut scene, ray, &tri_normal(&mesh), &src.shadow_masks, src.ext.clone());
         (self.vbuf, self.ibuf) = Self::geometry_buffers(device, &mesh);
         self.cell_ranges = Self::ranges(&mesh);
         let mut stats = scene.stats.clone();
         stats.millis = t0.elapsed().as_secs_f64() * 1000.0;
         self.light_info.gi = Some(stats);
         self.light_bg = Self::light_bind_group(device, &self.light_bgl, &self.light_bufs, Some(ray), Some(&g), None);
-        let heights = src.level.cells.iter().map(|c| (c.floor_h, c.ceil_h)).collect();
+        let heights = cell_heights(&src.level);
         if let Some(src) = &mut self.gi_src {
             src.heights = heights;
         }
@@ -1567,37 +1614,24 @@ impl Renderer {
         let Some(ray) = &self.ray_scene else { return };
         if let (Some(g), Some(scene)) = (&mut self.gi, &mut self.gi_scene) {
             scene.set_mesh(&mesh, &src.tex);
-            let tri_normal = |t: u32| Vec3::from(mesh.vertices[mesh.indices[t as usize * 3] as usize].normal);
-            g.rebind(device, queue, scene, ray, &tri_normal);
-            // Cells whose heights changed, and their neighbours (walls joining them).
-            let lv = &src.level;
-            let mut changed = vec![false; lv.cells.len()];
-            for (c, cell) in lv.cells.iter().enumerate() {
-                if src.heights.get(c).is_some_and(|&h| h != (cell.floor_h, cell.ceil_h)) {
-                    changed[c] = true;
-                    for nb in cell.edges.iter().filter_map(|e| e.neighbor) {
-                        if let Some(x) = changed.get_mut(nb as usize) {
-                            *x = true;
-                        }
-                    }
-                }
-            }
-            if changed.iter().any(|&c| c) {
+            g.rebind(device, queue, scene, ray, &tri_normal(&mesh));
+            let moved = moved_cells(&src.level, &src.heights);
+            if moved.contains(&true) {
                 let by_key: std::collections::HashMap<u64, usize> = mesh.polys.iter().enumerate().map(|(i, p)| (p.key, i)).collect();
                 let mut first = 0u32;
                 let mut out = Vec::new();
                 for ch in &scene.atlas.charts {
-                    let n = ch.w * ch.h;
                     if let Some(&pi) = by_key.get(&scene.atlas.key_of(ch)) {
-                        if changed.get(mesh.polys[pi].cell as usize).copied().unwrap_or(false) && mesh.polys[pi].count >= 3 {
+                        let poly = &mesh.polys[pi];
+                        if moved.get(poly.cell as usize) == Some(&true) && poly.count >= 3 {
                             out.clear();
                             gi::chart_texels(&mesh, &scene.atlas, ch, pi, &mut out);
                             g.move_texels(queue, first, &out);
                         }
                     }
-                    first += n;
+                    first += ch.w * ch.h;
                 }
-                src.heights = lv.cells.iter().map(|c| (c.floor_h, c.ceil_h)).collect();
+                src.heights = cell_heights(&src.level);
             }
         }
         let ray = self.ray_scene.as_ref();
@@ -1661,10 +1695,7 @@ impl Renderer {
     fn upload_lights(&mut self, queue: &wgpu::Queue) {
         let time = self.look.time;
         self.light_data.clear();
-        self.light_data.extend(self.lights.iter().map(|l| {
-            let [r, g, b] = l.color;
-            [r, g, b, light_intensity(l, time)]
-        }));
+        self.light_data.extend(self.lights.iter().map(|l| rgba(l.color, light_intensity(l, time))));
         if !self.light_data.is_empty() {
             queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&self.light_data));
         }
@@ -1694,19 +1725,19 @@ impl Renderer {
     /// over; accumulate again, measure the ambient each cell lacks and the exposure that matches
     /// the authored brightness, start over.
     fn gi_calibrate(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if self.gi.as_ref().is_none_or(|g| g.calibration.is_some()) {
-            return;
-        }
-        let q = self.gi.as_ref().expect("checked").quality;
+        let Some(g) = self.gi.as_mut().filter(|g| g.calibration.is_none()) else { return };
+        let restart = |g: &mut gi_gpu::GiGpu| {
+            let mut enc = device.create_command_encoder(&Default::default());
+            g.reset(&mut enc);
+            queue.submit([enc.finish()]);
+        };
         // Marks the fit as running (the accumulation below calls back here).
-        self.gi.as_mut().expect("checked").calibration = Some(Default::default());
-        self.set_gi_quality(gi_gpu::GiQuality::STILL);
+        g.calibration = Some(Default::default());
+        let quality = std::mem::replace(&mut g.quality, gi_gpu::GiQuality::STILL);
         self.gi_accumulate(device, queue, GI_CALIBRATE);
         let g = self.gi.as_mut().expect("checked");
         g.calibrate_gain(device, queue);
-        let mut enc = device.create_command_encoder(&Default::default());
-        g.reset(&mut enc);
-        queue.submit([enc.finish()]);
+        restart(g);
         self.gi_accumulate(device, queue, GI_CALIBRATE);
         let level = &self.gi_src.as_ref().expect("gi built from a source").level;
         let g = self.gi.as_mut().expect("checked");
@@ -1715,15 +1746,13 @@ impl Renderer {
             eprintln!("gi calibration: {c:?}");
         }
         g.calibration = Some(c);
-        let mut enc = device.create_command_encoder(&Default::default());
-        g.reset(&mut enc);
-        queue.submit([enc.finish()]);
-        g.quality = q;
+        restart(g);
+        g.quality = quality;
     }
 
     /// Emitter gain the ray-traced lighting settled on (after the first accumulation).
     pub fn gi_exposure(&self) -> Option<f32> {
-        self.gi.as_ref().and_then(|g| g.calibration).map(|c| c.gain)
+        self.gi_calibration().map(|c| c.gain)
     }
 
     /// What calibration found (after the first accumulation).
@@ -1732,12 +1761,7 @@ impl Renderer {
     }
 
     fn clip_buffer(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, records: u64) -> (wgpu::Buffer, wgpu::BindGroup) {
-        let buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("clip regions"),
-            size: records * CLIP_STRIDE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let buf = buffer(device, "clip regions", records * CLIP_STRIDE, UNIFORM_DST);
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("clip regions"),
             layout,
@@ -1790,47 +1814,19 @@ impl Renderer {
         if self.targets.as_ref().is_some_and(|t| t.size == (width, height)) {
             return;
         }
-        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-        let mk_tex = |label, format, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-        };
-        let hdr_tex = mk_tex(
-            "hdr",
-            HDR_FORMAT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-        );
+        let target = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let hdr_tex = texture_2d(device, "hdr", (width, height), 1, HDR_FORMAT, target | wgpu::TextureUsages::COPY_SRC);
         let hdr_view = hdr_tex.create_view(&Default::default());
-        let depth_view = mk_tex("depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
-            .create_view(&Default::default());
+        let depth_view = texture_2d(device, "depth", (width, height), 1, DEPTH_FORMAT, target).create_view(&Default::default());
         let depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scene depth"),
             layout: &self.depth_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth_view) }],
+            entries: &[bind_texture(0, &depth_view)],
         });
 
         let (bw, bh) = ((width / 2).max(1), (height / 2).max(1));
-        let mips = (31 - bw.min(bh).max(1).leading_zeros()).saturating_sub(2).clamp(1, BLOOM_MAX_MIPS);
-        let bloom_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("bloom"),
-            size: wgpu::Extent3d { width: bw, height: bh, depth_or_array_layers: 1 },
-            mip_level_count: mips,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: HDR_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
+        let mips = bw.min(bh).ilog2().saturating_sub(2).clamp(1, BLOOM_MAX_MIPS);
+        let bloom_tex = texture_2d(device, "bloom", (bw, bh), mips, HDR_FORMAT, target);
         let bloom_views: Vec<wgpu::TextureView> = (0..mips)
             .map(|m| {
                 bloom_tex.create_view(&wgpu::TextureViewDescriptor {
@@ -1845,9 +1841,9 @@ impl Renderer {
                 label: Some("bloom source"),
                 layout: &self.bloom.bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.bloom.sampler) },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.bloom.params.as_entire_binding() },
+                    bind_texture(0, view),
+                    bind_sampler(1, &self.bloom.sampler),
+                    bind_buffer(2, &self.bloom.params),
                 ],
             })
         };
@@ -1857,10 +1853,10 @@ impl Renderer {
             label: Some("tonemap"),
             layout: &self.tonemap_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&hdr_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: self.tonemap_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&bloom_views[0]) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.bloom.sampler) },
+                bind_texture(0, &hdr_view),
+                bind_buffer(1, &self.tonemap_buf),
+                bind_texture(2, &bloom_views[0]),
+                bind_sampler(3, &self.bloom.sampler),
             ],
         });
         self.targets =
@@ -1884,407 +1880,321 @@ impl Renderer {
     ) {
         self.resize(device, size.0, size.1);
         let target_size = self.targets.as_ref().expect("targets created by resize").size;
-        let mut draws = Vec::with_capacity(visible.len());
-        let mut draw_cells = Vec::with_capacity(visible.len());
-        self.clip_data.clear();
-        let transparent = self.look.transparent && self.debug_output == DebugOutput::Shaded;
-        let mut any_trans = false;
-        for d in visible {
-            let Some(r) = self.cell_ranges.get(d.cell as usize) else { continue };
-            let has_trans = transparent && !(r.glass.is_empty() && r.liquid.is_empty());
-            let has_props = self.look.props && self.props.is_some();
-            if r.opaque.is_empty() && !has_trans && !has_props {
-                continue;
-            }
-            let Some((rec, scissor)) = clip_record(&d.clip, target_size) else { continue };
-            let offset = (self.clip_data.len() * 4) as u32;
-            self.clip_data.extend_from_slice(&rec);
-            any_trans |= has_trans;
-            draws.push((r.clone(), offset, scissor));
-            draw_cells.push(d.cell);
-        }
-        // Submerged: the camera's cell (the first draw from portal visibility) has a liquid
-        // above the eye.
-        let underwater = visible
-            .first()
-            .and_then(|d| self.cell_media.get(d.cell as usize).copied().flatten())
-            .filter(|m| transparent && camera.pos.y < m.height);
-        let need = draws.len().max(1) as u64;
-        if self.clip_buf.size() < need * CLIP_STRIDE {
-            let (buf, bg) = Self::clip_buffer(device, &self.clip_bgl, need.next_power_of_two());
-            self.clip_buf = buf;
-            self.clip_bg = bg;
-        }
-        if !self.clip_data.is_empty() {
-            queue.write_buffer(&self.clip_buf, 0, bytemuck::cast_slice(&self.clip_data));
-        }
         let look = self.look;
+        let shaded = self.debug_output == DebugOutput::Shaded;
+        let transparent = look.transparent && shaded;
+        let (draws, draw_cells) = self.collect_draws(visible, target_size, transparent);
+        self.upload_clips(device, queue);
         self.upload_lights(queue);
         let inferred = look.lights == LightMode::Inferred;
-        if inferred {
-            self.ensure_gi(device, queue);
-            if self.geo_pending.is_some() {
-                self.apply_geometry(device, queue);
-            }
-        }
-        let use_gi = inferred && self.gi.is_some();
-        let traced = look.lights == LightMode::Traced && self.debug_output == DebugOutput::Shaded && self.ensure_pt(device, queue);
+        let use_gi = inferred && self.update_gi(device, queue, encoder);
+        let traced = look.lights == LightMode::Traced && shaded && self.ensure_pt(device, queue);
         if traced {
-            let pt = self.pt.as_mut().expect("checked");
-            if std::mem::take(&mut self.pt_pending) {
-                let src = self.gi_src.as_ref().expect("traced lights are built from it");
-                let mesh = LevelMesh::build_with(&src.level, &self.material_layer, &self.translucent_layer);
-                pt.set_geometry(device, queue, &src.level, mesh, &src.tex);
-            }
-            pt.quality = look.pt_quality;
-            pt.begin(
-                device,
-                queue,
-                encoder,
-                &pt_gpu::PtFrame {
-                    camera,
-                    size: target_size,
-                    time: look.time,
-                    lights: &self.light_data,
-                    cells: &draw_cells,
-                    textures: look.textures,
-                    glow: look.glow,
-                    glow_gain: look.glow_gain,
-                    sky_light: look.sky_light,
-                    ego: look.ego,
-                },
-            );
-        }
-        if let Some(g) = &mut self.gi {
-            g.set_ao(queue, look.ao);
-        }
-        if use_gi && self.debug_output == DebugOutput::Shaded {
-            // First use: warm the lightmap up and fit the exposure (waits for the GPU once).
-            if self.gi.as_ref().is_some_and(|g| g.updates == 0) {
-                self.gi_accumulate(device, queue, GI_WARMUP);
-            } else {
-                self.gi.as_mut().expect("checked").encode(queue, encoder, 1);
-            }
+            self.begin_traced(device, queue, encoder, camera, &draw_cells);
         }
         let prop_draws = match &mut self.props {
             Some(p) if look.props => p.prepare(device, queue, &draw_cells, camera.pos, camera.right()),
             _ => Vec::new(),
         };
-        let t = self.targets.as_ref().expect("targets created by resize");
-        let aspect = t.size.0 as f32 / t.size.1 as f32;
+        let frame = Frame {
+            any_trans: transparent && draws.iter().any(|d| d.ranges.has_transparent()),
+            // Submerged: the camera's cell (the first draw from portal visibility) has a liquid
+            // above the eye.
+            underwater: visible
+                .first()
+                .and_then(|d| self.cell_media.get(d.cell as usize).copied().flatten())
+                .filter(|m| transparent && camera.pos.y < m.height),
+            draws,
+            prop_draws,
+            transparent,
+            inferred,
+            use_gi,
+            traced,
+        };
+        self.write_globals(queue, camera, &frame);
 
+        let t = self.targets.as_ref().expect("targets created by resize");
+        if traced {
+            self.traced_passes(encoder, t, &frame);
+        } else {
+            self.scene_pass(encoder, t, &frame);
+        }
+        if !shaded {
+            return;
+        }
+        if frame.has_transparent_pass() {
+            self.transparent_pass(encoder, t, &frame);
+        }
+        if look.bloom != BloomMode::Off {
+            self.bloom.record(encoder, t);
+        }
+        fullscreen_pass(encoder, "tonemap", &self.tonemap_pipeline, &t.tonemap_bg, output, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+        if traced {
+            self.pt.as_mut().expect("checked").end();
+        }
+    }
+
+    /// The draws for `visible` (without cells that have nothing to show) and the cell of each.
+    /// Leaves their clip records in `clip_data`.
+    fn collect_draws(&mut self, visible: &[DrawCell], target_size: (u32, u32), transparent: bool) -> (Vec<Draw>, Vec<CellId>) {
+        let mut draws = Vec::with_capacity(visible.len());
+        let mut cells = Vec::with_capacity(visible.len());
+        self.clip_data.clear();
+        let has_props = self.look.props && self.props.is_some();
+        for d in visible {
+            let Some(r) = self.cell_ranges.get(d.cell as usize) else { continue };
+            if r.opaque.is_empty() && !(transparent && r.has_transparent()) && !has_props {
+                continue;
+            }
+            let Some((rec, scissor)) = clip_record(&d.clip, target_size) else { continue };
+            draws.push(Draw { ranges: r.clone(), clip: (self.clip_data.len() * 4) as u32, scissor });
+            cells.push(d.cell);
+            self.clip_data.extend_from_slice(&rec);
+        }
+        (draws, cells)
+    }
+
+    /// Upload `clip_data`, growing the buffer if needed.
+    fn upload_clips(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let data: &[u8] = bytemuck::cast_slice(&self.clip_data);
+        if self.clip_buf.size() < data.len() as u64 {
+            let records = (data.len() as u64 / CLIP_STRIDE).next_power_of_two();
+            (self.clip_buf, self.clip_bg) = Self::clip_buffer(device, &self.clip_bgl, records);
+        }
+        if !data.is_empty() {
+            queue.write_buffer(&self.clip_buf, 0, data);
+        }
+    }
+
+    /// Bring the ray-traced inferred lighting up to date for this frame, building it on first use.
+    /// `false`: it cannot run here.
+    fn update_gi(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) -> bool {
+        self.ensure_gi(device, queue);
+        self.apply_geometry(device, queue);
+        let Some(g) = &mut self.gi else { return false };
+        g.set_ao(queue, self.look.ao);
+        if self.debug_output == DebugOutput::Shaded {
+            if g.updates == 0 {
+                // First use: warm the lightmap up and fit the exposure (waits for the GPU once).
+                self.gi_accumulate(device, queue, GI_WARMUP);
+            } else {
+                g.encode(queue, encoder, 1);
+            }
+        }
+        true
+    }
+
+    /// Hand this frame to the path tracer, with any geometry that moved.
+    fn begin_traced(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, camera: &Camera, cells: &[CellId]) {
+        let look = &self.look;
+        let pt = self.pt.as_mut().expect("built by ensure_pt");
+        if std::mem::take(&mut self.pt_pending) {
+            let src = self.gi_src.as_ref().expect("traced lights are built from it");
+            let mesh = LevelMesh::build_with(&src.level, &self.material_layer, &self.translucent_layer);
+            pt.set_geometry(device, queue, &src.level, mesh, &src.tex);
+        }
+        pt.quality = look.pt_quality;
+        pt.begin(
+            device,
+            queue,
+            encoder,
+            &pt_gpu::PtFrame {
+                camera,
+                size: self.targets.as_ref().expect("targets created by resize").size,
+                time: look.time,
+                lights: &self.light_data,
+                cells,
+                textures: look.textures,
+                glow: look.glow,
+                glow_gain: look.glow_gain,
+                sky_light: look.sky_light,
+                ego: look.ego,
+            },
+        );
+    }
+
+    /// Upload the uniforms of the scene, bloom and tonemap shaders.
+    fn write_globals(&self, queue: &wgpu::Queue, camera: &Camera, frame: &Frame) {
+        let look = &self.look;
+        let t = self.targets.as_ref().expect("targets created by resize");
+        let &Frame { inferred, traced, underwater, .. } = frame;
         let on = |b: bool| if b { 1.0 } else { 0.0 };
-        let vp = camera.view_proj(aspect);
+        let vp = camera.view_proj(t.size.0 as f32 / t.size.1 as f32);
         // Share of the authored look's black-lifting terms (ambient floor, camera fill, haze) that
         // stays: inferred light scales them with its floor, traced light has none.
-        let lift = match look.lights {
-            _ if traced => 0.0,
-            _ if inferred => (look.light_floor / gi_gpu::FLOOR).clamp(0.0, 1.0),
-            _ => 1.0,
+        let lift = if traced {
+            0.0
+        } else if inferred {
+            (look.light_floor / gi_gpu::FLOOR).clamp(0.0, 1.0)
+        } else {
+            1.0
         };
         let fill = if look.fill { 1.0 } else { lift };
         let haze_k = if traced { 1.0 } else { lift };
+        let (bands, recede) = if traced { (look.bands_traced, look.recede_traced) } else { (look.bands, look.recede) };
         let globals = Globals {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
-            cam_pos: [camera.pos.x, camera.pos.y, camera.pos.z, look.time],
-            haze: [look.haze_color[0] * haze_k, look.haze_color[1] * haze_k, look.haze_color[2] * haze_k, look.haze_density],
-            look0: [if traced { look.bands_traced } else { look.bands } as f32, look.ambient * lift, look.headlight * fill, look.headlight_range],
-            look1: [look.recede_distance, on(if traced { look.recede_traced } else { look.recede }), on(look.textures), self.lights.len() as f32],
-            warm: [look.warm_key[0], look.warm_key[1], look.warm_key[2], look.warm_strength],
+            cam_pos: camera.pos.extend(look.time).to_array(),
+            haze: rgba(look.haze_color.map(|c| c * haze_k), look.haze_density),
+            look0: [bands as f32, look.ambient * lift, look.headlight * fill, look.headlight_range],
+            look1: [look.recede_distance, on(recede), on(look.textures), self.lights.len() as f32],
+            warm: rgba(look.warm_key, look.warm_strength),
             look2: [on(look.bright_bands), look.bright_threshold, BRIGHT_STEPS as f32, look.bright_top],
             look3: [look.headlight_falloff, on(look.shadow_style), on(look.glow && look.textures), look.glow_gain],
             look4: [look.desat_amount, look.desat_start, look.dim_floor, on(inferred && look.shadows && self.light_info.ray_query)],
-            look5: [on(look.materials && look.textures), self.debug_output as u32 as f32, on(transparent), on(inferred || traced)],
+            look5: [on(look.materials && look.textures), self.debug_output as u32 as f32, on(frame.transparent), on(inferred || traced)],
             look6: underwater.map_or([0.0, 0.0, 0.0, look.light_floor], |m| {
                 // Inferred: the liquid darkens with everything else (lava lights itself).
                 let k = if traced || m.kind == 1 { 1.0 } else { lift };
-                [m.color[0] * k, m.color[1] * k, m.color[2] * k, look.light_floor]
+                rgba(m.color.map(|c| c * k), look.light_floor)
             }),
             look7: underwater.map_or([0.0, -1.0, 0.0, self.first_sky as f32], |m| [m.height, m.kind as f32, 1.0, self.first_sky as f32]),
-            bright_tint: [look.bright_tint[0], look.bright_tint[1], look.bright_tint[2], self.sky_layer.map_or(-1.0, |l| l as f32)],
+            bright_tint: rgba(look.bright_tint, self.sky_layer.map_or(-1.0, |l| l as f32)),
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
-        let mips = t.bloom_views.len();
+        let (bloom_mode, bloom_strength) = match look.bloom {
+            BloomMode::Off => (0.0, look.bloom_strength),
+            BloomMode::Smooth => (1.0, look.bloom_strength),
+            BloomMode::Banded => (2.0, look.bloom_strength_banded),
+        };
         let params = TonemapParams {
             exposure: look.exposure,
-            encode_srgb: on(!self.output_format.has_srgb_suffix() && !self.hdr_output()),
-            bloom_mode: match look.bloom {
-                BloomMode::Off => 0.0,
-                BloomMode::Smooth => 1.0,
-                BloomMode::Banded => 2.0,
-            },
-            bloom_strength: if look.bloom == BloomMode::Banded { look.bloom_strength_banded } else { look.bloom_strength }
-                / mips as f32,
+            encode_srgb: on(needs_srgb_encoding(self.output_format)),
+            bloom_mode,
+            bloom_strength: bloom_strength / t.bloom_views.len() as f32,
             headroom: if self.hdr_output() { look.hdr_headroom.max(1.0) } else { 1.0 },
             roll_off: on(traced),
             _pad: [0.0; 2],
         };
         queue.write_buffer(&self.tonemap_buf, 0, bytemuck::bytes_of(&params));
         queue.write_buffer(&self.bloom.params, 0, bytemuck::cast_slice(&[look.bloom_threshold, 0.35, 0.0, 0.0]));
+    }
 
-        let store_depth = if any_trans || underwater.is_some() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
-        if traced {
-            let pt = self.pt.as_ref().expect("checked");
-            {
-                let clear = |view| {
-                    Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                    })
-                };
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("pt g-buffer"),
-                    color_attachments: &pt.attachments().map(clear),
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &t.depth_view,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: store_depth }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&pt.gbuffer_pipe);
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(3, &pt.raster_bg, &[]);
-                pass.set_vertex_buffer(0, pt.vbuf.slice(..));
-                pass.set_index_buffer(pt.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                for (r, offset, [x, y, w, h]) in draws.iter().filter(|d| !d.0.opaque.is_empty()) {
-                    pass.set_bind_group(1, &self.clip_bg, &[*offset]);
-                    pass.set_scissor_rect(*x, *y, *w, *h);
-                    pass.draw_indexed(r.opaque.clone(), 0, 0..1);
-                }
-                if let (Some(p), Some(pipe)) = (self.props.as_ref().filter(|_| !prop_draws.is_empty()), &pt.prop_pipe) {
-                    pass.set_pipeline(pipe);
-                    pass.set_vertex_buffer(0, p.vbuf.slice(..));
-                    for &(sprite, draw, first) in &prop_draws {
-                        let (_, offset, [x, y, w, h]) = &draws[draw];
-                        pass.set_bind_group(1, &self.clip_bg, &[*offset]);
-                        pass.set_bind_group(2, &p.bind_groups[sprite as usize], &[]);
-                        pass.set_scissor_rect(*x, *y, *w, *h);
-                        pass.draw(first..first + 6, 0..1);
-                    }
-                }
-            }
-            pt.light(encoder);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("pt composite"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &t.hdr_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&pt.composite_pipe);
-            pass.set_bind_group(0, &self.globals_bg, &[]);
-            pass.set_bind_group(1, pt.composite_bg(), &[]);
-            pass.set_bind_group(3, &pt.raster_bg, &[]);
-            pass.draw(0..3, 0..1);
-        } else {
-            let [r, g, b] = look.clear;
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scene"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &t.hdr_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        // Debug outputs clear alpha to 0 so captures can tell background from geometry.
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: r as f64,
-                            g: g as f64,
-                            b: b as f64,
-                            a: if self.debug_output == DebugOutput::Shaded { 1.0 } else { 0.0 },
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &t.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: store_depth,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(match (inferred, &self.scene_gi_pipeline) {
-                (true, Some(p)) if use_gi => p,
-                (true, _) => &self.scene_inferred_pipeline,
-                (false, _) => &self.scene_pipeline,
-            });
-            pass.set_bind_group(0, &self.globals_bg, &[]);
-            pass.set_bind_group(3, &self.light_bg, &[]);
-            pass.set_vertex_buffer(0, self.vbuf.slice(..));
-            pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-            for (r, offset, [x, y, w, h]) in &draws {
-                if r.opaque.is_empty() {
-                    continue;
-                }
-                pass.set_bind_group(1, &self.clip_bg, &[*offset]);
-                pass.set_scissor_rect(*x, *y, *w, *h);
-                pass.draw_indexed(r.opaque.clone(), 0, 0..1);
-            }
-            // Billboards: alpha tested and depth writing, so their order does not matter.
-            if let Some(p) = self.props.as_ref().filter(|_| !prop_draws.is_empty()) {
-                pass.set_pipeline(if inferred { &p.pipeline_inferred } else { &p.pipeline });
-                pass.set_vertex_buffer(0, p.vbuf.slice(..));
-                for &(sprite, draw, first) in &prop_draws {
-                    let (_, offset, [x, y, w, h]) = &draws[draw];
-                    pass.set_bind_group(1, &self.clip_bg, &[*offset]);
-                    pass.set_bind_group(2, &p.bind_groups[sprite as usize], &[]);
-                    pass.set_scissor_rect(*x, *y, *w, *h);
-                    pass.draw(first..first + 6, 0..1);
-                }
-            }
-            let backdrop_ok = matches!(self.debug_output, DebugOutput::Shaded | DebugOutput::Albedo);
-            if self.sky_layer.is_some() && look.textures && backdrop_ok {
-                pass.set_pipeline(&self.backdrop_pipeline);
-                pass.set_bind_group(1, &self.clip_bg, &[0]);
-                pass.set_scissor_rect(0, 0, t.size.0, t.size.1);
-                pass.draw(0..3, 0..1);
-            }
+    /// Clip and scissor what follows to a cell's region.
+    fn set_region(&self, pass: &mut wgpu::RenderPass, d: &Draw) {
+        let [x, y, w, h] = d.scissor;
+        pass.set_bind_group(1, &self.clip_bg, &[d.clip]);
+        pass.set_scissor_rect(x, y, w, h);
+    }
+
+    /// Draw a fullscreen triangle with a scene pipeline whose layout has the clip group (unused).
+    fn draw_fullscreen(&self, pass: &mut wgpu::RenderPass, pipeline: &wgpu::RenderPipeline, (w, h): (u32, u32)) {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(1, &self.clip_bg, &[0]);
+        pass.set_scissor_rect(0, 0, w, h);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Opaque ranges of every draw.
+    fn draw_opaque(&self, pass: &mut wgpu::RenderPass, frame: &Frame) {
+        for d in frame.draws.iter().filter(|d| !d.ranges.opaque.is_empty()) {
+            self.set_region(pass, d);
+            pass.draw_indexed(d.ranges.opaque.clone(), 0, 0..1);
         }
-        if self.debug_output != DebugOutput::Shaded {
+    }
+
+    /// Billboards: alpha tested and depth writing, so their order does not matter.
+    fn draw_props(&self, pass: &mut wgpu::RenderPass, frame: &Frame, props: &props::Props, pipeline: &wgpu::RenderPipeline) {
+        if frame.prop_draws.is_empty() {
             return;
         }
-        if any_trans || underwater.is_some() {
-            // Transparent pass: the depth target is read-only here, so it can also be sampled.
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("transparent"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &t.hdr_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &t.depth_view,
-                    depth_ops: None,
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+        pass.set_pipeline(pipeline);
+        pass.set_vertex_buffer(0, props.vbuf.slice(..));
+        for &(sprite, draw, first) in &frame.prop_draws {
+            self.set_region(pass, &frame.draws[draw]);
+            pass.set_bind_group(2, &props.bind_groups[sprite as usize], &[]);
+            pass.draw(first..first + 6, 0..1);
+        }
+    }
+
+    /// Depth cleared at the start of the opaque pass, and kept if the transparent pass needs it.
+    fn opaque_depth<'t>(t: &'t Targets, frame: &Frame) -> Option<wgpu::RenderPassDepthStencilAttachment<'t>> {
+        let store = if frame.has_transparent_pass() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
+        depth_attachment(&t.depth_view, Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store }))
+    }
+
+    /// Opaque scene with traced lights: G-buffer, light, composite into the HDR target.
+    fn traced_passes(&self, encoder: &mut wgpu::CommandEncoder, t: &Targets, frame: &Frame) {
+        let pt = self.pt.as_ref().expect("built by ensure_pt");
+        {
+            let colors = pt.attachments().map(|view| color_attachment(view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
+            let mut pass = begin_pass(encoder, "pt g-buffer", &colors, Self::opaque_depth(t, frame));
+            pass.set_pipeline(&pt.gbuffer_pipe);
             pass.set_bind_group(0, &self.globals_bg, &[]);
-            pass.set_bind_group(2, &t.depth_bg, &[]);
-            pass.set_bind_group(3, &self.light_bg, &[]);
-            if underwater.is_some() {
-                // Fog first, up to the surface; surfaces drawn after fog themselves.
-                match self.pt.as_ref().filter(|_| traced) {
-                    Some(p) => {
-                        pass.set_bind_group(3, &p.raster_bg, &[]);
-                        pass.set_pipeline(&p.underwater_pipe);
-                    }
-                    None => pass.set_pipeline(&self.underwater_pipeline),
-                }
-                pass.set_bind_group(1, &self.clip_bg, &[0]);
-                pass.set_scissor_rect(0, 0, t.size.0, t.size.1);
-                pass.draw(0..3, 0..1);
+            pass.set_bind_group(3, &pt.raster_bg, &[]);
+            pass.set_vertex_buffer(0, pt.vbuf.slice(..));
+            pass.set_index_buffer(pt.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            self.draw_opaque(&mut pass, frame);
+            if let (Some(p), Some(pipeline)) = (&self.props, &pt.prop_pipe) {
+                self.draw_props(&mut pass, frame, p, pipeline);
             }
-            let pt = self.pt.as_ref().filter(|_| traced);
-            let (vbuf, ibuf) = pt.map_or((&self.vbuf, &self.ibuf), |p| (&p.vbuf, &p.ibuf));
-            if let Some(p) = pt {
-                pass.set_bind_group(3, &p.raster_bg, &[]);
-            }
-            pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
-            // Back to front: portal traversal order reversed. Within a cell, glass sits on its
-            // exit edges, behind anything inside the cell such as its liquid.
-            let mut current = None;
-            for (r, offset, [x, y, w, h]) in draws.iter().rev() {
-                if r.glass.is_empty() && r.liquid.is_empty() {
+        }
+        pt.light(encoder);
+        let mut pass = color_pass(encoder, "pt composite", &t.hdr_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+        pass.set_pipeline(&pt.composite_pipe);
+        pass.set_bind_group(0, &self.globals_bg, &[]);
+        pass.set_bind_group(1, pt.composite_bg(), &[]);
+        pass.set_bind_group(3, &pt.raster_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Opaque scene with authored or inferred lights, or a debug output.
+    fn scene_pass(&self, encoder: &mut wgpu::CommandEncoder, t: &Targets, frame: &Frame) {
+        let [r, g, b] = self.look.clear.map(f64::from);
+        // Debug outputs clear alpha to 0 so captures can tell background from geometry.
+        let a = if self.debug_output == DebugOutput::Shaded { 1.0 } else { 0.0 };
+        let color = color_attachment(&t.hdr_view, wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }));
+        let mut pass = begin_pass(encoder, "scene", &[color], Self::opaque_depth(t, frame));
+        pass.set_pipeline(self.pipelines.opaque.pick(frame.inferred, frame.use_gi));
+        pass.set_bind_group(0, &self.globals_bg, &[]);
+        pass.set_bind_group(3, &self.light_bg, &[]);
+        pass.set_vertex_buffer(0, self.vbuf.slice(..));
+        pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+        self.draw_opaque(&mut pass, frame);
+        if let Some(p) = &self.props {
+            self.draw_props(&mut pass, frame, p, if frame.inferred { &p.pipeline_inferred } else { &p.pipeline });
+        }
+        let backdrop_ok = matches!(self.debug_output, DebugOutput::Shaded | DebugOutput::Albedo);
+        if self.sky_layer.is_some() && self.look.textures && backdrop_ok {
+            self.draw_fullscreen(&mut pass, &self.pipelines.backdrop, t.size);
+        }
+    }
+
+    /// Underwater fog, glass and liquids over the opaque scene. The depth target is read-only here,
+    /// so it can also be sampled.
+    fn transparent_pass(&self, encoder: &mut wgpu::CommandEncoder, t: &Targets, frame: &Frame) {
+        let own = &self.pipelines;
+        let (light_bg, vbuf, ibuf, underwater, glass, liquid) = match self.pt.as_ref().filter(|_| frame.traced) {
+            Some(p) => (&p.raster_bg, &p.vbuf, &p.ibuf, &p.underwater_pipe, &p.glass_pipe, &p.liquid_pipe),
+            None => (&self.light_bg, &self.vbuf, &self.ibuf, &own.underwater, own.glass.pick(frame.inferred, frame.use_gi), &own.liquid),
+        };
+        let color = color_attachment(&t.hdr_view, wgpu::LoadOp::Load);
+        let mut pass = begin_pass(encoder, "transparent", &[color], depth_attachment(&t.depth_view, None));
+        pass.set_bind_group(0, &self.globals_bg, &[]);
+        pass.set_bind_group(2, &t.depth_bg, &[]);
+        pass.set_bind_group(3, light_bg, &[]);
+        if frame.underwater.is_some() {
+            // Fog first, up to the surface; surfaces drawn after fog themselves.
+            self.draw_fullscreen(&mut pass, underwater, t.size);
+        }
+        pass.set_vertex_buffer(0, vbuf.slice(..));
+        pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+        // Back to front: portal traversal order reversed. Within a cell, glass sits on its
+        // exit edges, behind anything inside the cell such as its liquid.
+        let mut current = None;
+        for d in frame.draws.iter().rev().filter(|d| d.ranges.has_transparent()) {
+            self.set_region(&mut pass, d);
+            for (range, pipeline) in [(&d.ranges.glass, glass), (&d.ranges.liquid, liquid)] {
+                if range.is_empty() {
                     continue;
                 }
-                pass.set_bind_group(1, &self.clip_bg, &[*offset]);
-                pass.set_scissor_rect(*x, *y, *w, *h);
-                for (range, liquid) in [(&r.glass, false), (&r.liquid, true)] {
-                    if range.is_empty() {
-                        continue;
-                    }
-                    if current != Some(liquid) {
-                        let glass = match (inferred, &self.glass_gi_pipeline) {
-                            (true, Some(p)) if use_gi => p,
-                            (true, _) => &self.glass_inferred_pipeline,
-                            (false, _) => &self.glass_pipeline,
-                        };
-                        pass.set_pipeline(match (pt, liquid) {
-                            (Some(p), true) => &p.liquid_pipe,
-                            (Some(p), false) => &p.glass_pipe,
-                            (None, true) => &self.liquid_pipeline,
-                            (None, false) => glass,
-                        });
-                        current = Some(liquid);
-                    }
-                    pass.draw_indexed(range.clone(), 0, 0..1);
+                if current != Some(pipeline) {
+                    pass.set_pipeline(pipeline);
+                    current = Some(pipeline);
                 }
+                pass.draw_indexed(range.clone(), 0, 0..1);
             }
-        }
-        if look.bloom != BloomMode::Off {
-            let fullscreen = |encoder: &mut wgpu::CommandEncoder,
-                              label: &str,
-                              pipeline: &wgpu::RenderPipeline,
-                              src: &wgpu::BindGroup,
-                              dst: &wgpu::TextureView,
-                              load: wgpu::LoadOp<wgpu::Color>| {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(label),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: dst,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, src, &[]);
-                pass.draw(0..3, 0..1);
-            };
-            let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
-            fullscreen(encoder, "bloom prefilter", &self.bloom.prefilter, &t.hdr_src_bg, &t.bloom_views[0], clear);
-            for m in 1..mips {
-                fullscreen(encoder, "bloom down", &self.bloom.down, &t.bloom_src_bgs[m - 1], &t.bloom_views[m], clear);
-            }
-            for m in (0..mips.saturating_sub(1)).rev() {
-                fullscreen(encoder, "bloom up", &self.bloom.up, &t.bloom_src_bgs[m + 1], &t.bloom_views[m], wgpu::LoadOp::Load);
-            }
-        }
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("tonemap"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: output,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.tonemap_pipeline);
-            pass.set_bind_group(0, &t.tonemap_bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        if traced {
-            self.pt.as_mut().expect("checked").end();
         }
     }
 }

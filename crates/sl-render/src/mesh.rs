@@ -165,6 +165,21 @@ pub fn surface_color(level: &Level, surface: Option<&Surface>) -> [f32; 3] {
     std::array::from_fn(|i| mat.color[i] * intensity * lcol[i] + mat.emissive[i])
 }
 
+/// `Vertex::light` for a surface's light: [`NO_LIGHT`] without one, or if it does not exist.
+pub(crate) fn light_index(level: &Level, light: Option<u32>) -> u32 {
+    light.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT)
+}
+
+/// Layer bits of `Vertex::info` for material `m`.
+fn layer_bits(layers: &[Option<u32>], m: u32) -> u32 {
+    layers.get(m as usize).copied().flatten().map_or(NO_LAYER, |l| l.min(NO_LAYER - 1))
+}
+
+/// World position of map point `p` at height `h` (map units).
+fn at_height(p: Vec2, h: f64) -> Vec3 {
+    map_to_world(p.x as f64, p.y as f64, h)
+}
+
 /// Per-surface vertex attributes other than position, normal and uv.
 #[derive(Clone, Copy)]
 struct Attr {
@@ -199,7 +214,7 @@ impl LevelMesh {
             .enumerate()
             .map(|(i, mat)| {
                 let layer = material_layer.get(i).copied().flatten();
-                mat.kind.as_deref() == Some("glass") || layer.is_some_and(|l| translucent_layer.get(l as usize).copied().unwrap_or(false))
+                mat.kind.as_deref() == Some("glass") || layer.is_some_and(|l| translucent_layer.get(l as usize) == Some(&true))
             })
             .collect();
         let mut m = LevelMesh::default();
@@ -241,7 +256,7 @@ impl LevelMesh {
         }
         for (i, edge) in cell.edges.iter().enumerate().take(n) {
             let (Some(nb), Some(s)) = (edge.neighbor.and_then(|nb| level.cells.get(nb as usize)), edge.wall.as_ref()) else { continue };
-            if !blend.get(s.material as usize).copied().unwrap_or(false) {
+            if blend.get(s.material as usize) != Some(&true) {
                 continue;
             }
             let (lo, hi) = cell.opening(nb);
@@ -261,22 +276,22 @@ impl LevelMesh {
             return;
         }
         let mat = med.material.and_then(|m| level.materials.get(m as usize).map(|mat| (m, mat)));
-        let layer = med.material.and_then(|m| layers.get(m as usize).copied().flatten()).map_or(NO_LAYER, |l| l.min(NO_LAYER - 1));
+        let layer = med.material.map_or(NO_LAYER, |m| layer_bits(layers, m));
         let at = Attr {
             pbr: liquid_index(&med.kind),
             material: mat.map_or(u32::MAX, |(m, _)| m),
             color: med.color,
             emissive: mat.map_or([0.0; 3], |(_, mat)| mat.emissive),
-            light: cell.floor.light.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT),
+            light: light_index(level, cell.floor.light),
             info: layer | (MODE_LIQUID << INFO_MODE_SHIFT),
             offset: Vec2::ZERO,
         };
         let h = med.height as f64;
         let u = UNITS as f32;
-        let ring: Vec<(Vec3, [f32; 2])> = pts.iter().map(|&p| (map_to_world(p.x as f64, p.y as f64, h), (p / u).to_array())).collect();
+        let mut ring: Vec<(Vec3, [f32; 2])> = pts.iter().map(|&p| (at_height(p, h), (p / u).to_array())).collect();
         self.polygon(&ring, Vec3::Y, [1.0, 0.0, 0.0, 1.0], &at, id, poly_key(id, 7, 0, false));
-        let rev: Vec<(Vec3, [f32; 2])> = ring.iter().rev().copied().collect();
-        self.polygon(&rev, -Vec3::Y, [1.0, 0.0, 0.0, -1.0], &at, id, poly_key(id, 7, 0, true));
+        ring.reverse();
+        self.polygon(&ring, -Vec3::Y, [1.0, 0.0, 0.0, -1.0], &at, id, poly_key(id, 7, 0, true));
     }
 
     pub fn cell_range(&self, id: CellId) -> Option<Range<u32>> {
@@ -287,15 +302,13 @@ impl LevelMesh {
         let none = Attr { pbr: 0, material: u32::MAX, color: FALLBACK_COLOR, emissive: [0.0; 3], light: NO_LIGHT, info: NO_LAYER, offset: Vec2::ZERO };
         let Some(s) = s else { return none };
         let Some(mat) = level.materials.get(s.material as usize) else { return none };
-        let layer = layers.get(s.material as usize).copied().flatten().map_or(NO_LAYER, |l| l.min(NO_LAYER - 1));
         let mode = match s.mode {
             SurfaceMode::Normal => MODE_NORMAL,
             SurfaceMode::Sky => MODE_SKY,
             SurfaceMode::Animated => MODE_ANIMATED,
         };
-        let light = s.light.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT);
-        let info = layer | (mode << INFO_MODE_SHIFT) | if alpha_test { INFO_ALPHA_TEST } else { 0 };
-        Attr { pbr: pack_pbr(mat), material: s.material, color: mat.color, emissive: mat.emissive, light, info, offset: Vec2::new(s.offset[0] as f32, s.offset[1] as f32) }
+        let info = layer_bits(layers, s.material) | (mode << INFO_MODE_SHIFT) | if alpha_test { INFO_ALPHA_TEST } else { 0 };
+        Attr { pbr: pack_pbr(mat), material: s.material, color: mat.color, emissive: mat.emissive, light: light_index(level, s.light), info, offset: Vec2::new(s.offset[0] as f32, s.offset[1] as f32) }
     }
 
     fn add_cell(&mut self, level: &Level, layers: &[Option<u32>], blend: &[bool], id: CellId, cell: &Cell, parts: &mut Vec<(SurfaceKind, u32)>) {
@@ -306,58 +319,49 @@ impl LevelMesh {
         }
         let (f, c) = (cell.floor_h as f64, cell.ceil_h as f64);
         let u = UNITS as f32;
-        let flat_uv = |p: Vec2, at: &Attr| ((p + at.offset) / u).to_array();
+        let flat = |p: Vec2, h: f64, at: &Attr| (at_height(p, h), ((p + at.offset) / u).to_array());
 
         // Floor: CCW from above, so a fan is front-facing from above.
         let at = Self::attr(level, layers, Some(&cell.floor), false);
-        let ring: Vec<(Vec3, [f32; 2])> = pts.iter().map(|&p| (map_to_world(p.x as f64, p.y as f64, f), flat_uv(p, &at))).collect();
+        let ring: Vec<(Vec3, [f32; 2])> = pts.iter().map(|&p| flat(p, f, &at)).collect();
         self.polygon(&ring, Vec3::Y, [1.0, 0.0, 0.0, 1.0], &at, id, poly_key(id, SurfaceKind::Floor as u32, 0, false));
         parts.push((SurfaceKind::Floor, u32::MAX));
 
         // Ceiling: reversed winding, facing down.
         let at = Self::attr(level, layers, Some(&cell.ceiling), false);
-        let ring: Vec<(Vec3, [f32; 2])> =
-            pts.iter().rev().map(|&p| (map_to_world(p.x as f64, p.y as f64, c), flat_uv(p, &at))).collect();
+        let ring: Vec<(Vec3, [f32; 2])> = pts.iter().rev().map(|&p| flat(p, c, &at)).collect();
         self.polygon(&ring, -Vec3::Y, [1.0, 0.0, 0.0, -1.0], &at, id, poly_key(id, SurfaceKind::Ceiling as u32, 0, false));
         parts.push((SurfaceKind::Ceiling, u32::MAX));
 
         for (i, edge) in cell.edges.iter().enumerate().take(n) {
-            let a = pts[i];
-            let b = pts[(i + 1) % n];
-            let attr = |s: Option<&Surface>, alpha: bool| Self::attr(level, layers, s, alpha);
-            match edge.neighbor.and_then(|nb| level.cells.get(nb as usize)) {
-                None => {
-                    // Solid wall (or a portal to a missing cell, drawn solid so holes are obvious).
-                    if self.wall(a, b, f, c, &attr(edge.wall.as_ref(), false), id, poly_key(id, SurfaceKind::Wall as u32, i as u32, false)) {
-                        parts.push((SurfaceKind::Wall, i as u32));
-                    }
+            let mut piece = |kind: SurfaceKind, lo: f64, hi: f64, at: &Attr| {
+                if self.wall(pts[i], pts[(i + 1) % n], lo, hi, at, id, poly_key(id, kind as u32, i as u32, false)) {
+                    parts.push((kind, i as u32));
                 }
-                Some(nb) => {
-                    let (lo, hi) = cell.opening(nb);
-                    let (lo, hi) = (lo as f64, hi as f64);
-                    if hi < c {
-                        let s = edge.upper.as_ref().or(edge.wall.as_ref());
-                        if self.wall(a, b, hi.max(f), c, &attr(s, false), id, poly_key(id, SurfaceKind::Upper as u32, i as u32, false)) {
-                            parts.push((SurfaceKind::Upper, i as u32));
-                        }
-                    }
-                    if lo > f {
-                        let s = edge.lower.as_ref().or(edge.wall.as_ref());
-                        if self.wall(a, b, f, lo.min(c), &attr(s, false), id, poly_key(id, SurfaceKind::Lower as u32, i as u32, false)) {
-                            parts.push((SurfaceKind::Lower, i as u32));
-                        }
-                    }
-                    // See-through middle: alpha-tested, and only when textured (a flat-colour
-                    // middle would hide the portal entirely, so it is skipped).
-                    if let Some(s) = edge.wall.as_ref() {
-                        let mut at = attr(Some(s), true);
-                        if blend.get(s.material as usize).copied().unwrap_or(false) {
-                            at.info |= INFO_BLEND;
-                        }
-                        if at.info & INFO_LAYER_MASK != NO_LAYER && self.wall(a, b, lo, hi, &at, id, poly_key(id, SurfaceKind::Middle as u32, i as u32, false)) {
-                            parts.push((SurfaceKind::Middle, i as u32));
-                        }
-                    }
+            };
+            let attr = |s: Option<&Surface>| Self::attr(level, layers, s, false);
+            let Some(nb) = edge.neighbor.and_then(|nb| level.cells.get(nb as usize)) else {
+                // Solid wall (or a portal to a missing cell, drawn solid so holes are obvious).
+                piece(SurfaceKind::Wall, f, c, &attr(edge.wall.as_ref()));
+                continue;
+            };
+            let (lo, hi) = cell.opening(nb);
+            let (lo, hi) = (lo as f64, hi as f64);
+            if hi < c {
+                piece(SurfaceKind::Upper, hi.max(f), c, &attr(edge.upper.as_ref().or(edge.wall.as_ref())));
+            }
+            if lo > f {
+                piece(SurfaceKind::Lower, f, lo.min(c), &attr(edge.lower.as_ref().or(edge.wall.as_ref())));
+            }
+            // See-through middle: alpha-tested, and only when textured (a flat-colour middle would
+            // hide the portal entirely, so it is skipped).
+            if let Some(s) = &edge.wall {
+                let mut at = Self::attr(level, layers, Some(s), true);
+                if blend.get(s.material as usize) == Some(&true) {
+                    at.info |= INFO_BLEND;
+                }
+                if at.info & INFO_LAYER_MASK != NO_LAYER {
+                    piece(SurfaceKind::Middle, lo, hi, &at);
                 }
             }
         }
@@ -401,15 +405,14 @@ impl LevelMesh {
         // Inward normal in map space is the left perpendicular (-dy, dx).
         let nm = Vec2::new(-d.y, d.x) / len;
         let normal = Vec3::new(nm.x, 0.0, -nm.y);
-        let w = |p: Vec2, h: f64| map_to_world(p.x as f64, p.y as f64, h);
         let u = UNITS as f32;
         let uv = |along: f32, h: f64| [(along + at.offset.x) / u, ((hi - h) as f32 + at.offset.y) / u];
         // Seen from inside, facing the wall, `a` is on the right and `b` on the left; this order
         // is counter-clockwise from that side.
-        let ring = [(w(b, lo), uv(0.0, lo)), (w(a, lo), uv(len, lo)), (w(a, hi), uv(len, hi)), (w(b, hi), uv(0.0, hi))];
+        let ring = [(at_height(b, lo), uv(0.0, lo)), (at_height(a, lo), uv(len, lo)), (at_height(a, hi), uv(len, hi)), (at_height(b, hi), uv(0.0, hi))];
         // +u runs from b toward a; +v runs down, and cross(normal, t) is up, so w = -1.
-        let t = (w(a, lo) - w(b, lo)).normalize_or_zero();
-        self.polygon(&ring, normal, [t.x, t.y, t.z, -1.0], at, cell, key);
+        let t = (at_height(a, lo) - at_height(b, lo)).normalize_or_zero();
+        self.polygon(&ring, normal, t.extend(-1.0).to_array(), at, cell, key);
         true
     }
 }

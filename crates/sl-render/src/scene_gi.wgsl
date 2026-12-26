@@ -122,12 +122,17 @@ struct GiLit {
     floor_k: f32,
 };
 
-// Crisp, antialiased visibility of point `y` (four rotated-grid samples over the pixel).
+// Offset of sample `k` (0..4) of a rotated grid over the pixel.
+fn gi_subpixel(k: u32, dx: vec3<f32>, dy: vec3<f32>) -> vec3<f32> {
+    let o = select(dx * 0.375 + dy * 0.125, dx * 0.125 - dy * 0.375, k >= 2u);
+    return select(o, -o, (k & 1u) == 1u);
+}
+
+// Crisp, antialiased visibility of point `y` (four samples over the pixel).
 fn gi_vis4(b: vec3<f32>, y: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, mask: u32) -> f32 {
     var v = 0.0;
     for (var k = 0u; k < 4u; k++) {
-        let o = select(select(dx * 0.125 - dy * 0.375, -dx * 0.125 + dy * 0.375, k == 3u), select(dx * 0.375 + dy * 0.125, -dx * 0.375 - dy * 0.125, k == 1u), k < 2u);
-        let p = b + o;
+        let p = b + gi_subpixel(k, dx, dy);
         let dv = y - p;
         let l = length(dv);
         v += shadow_ray(p, dv / max(l, 1e-6), l - 0.01, mask);
@@ -185,7 +190,7 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
             ck *= vis_l;
         }
         e += ck;
-        let m = max(ck.r, max(ck.g, ck.b));
+        let m = max_rgb(ck);
         if m > best {
             best = m;
             key = normalize(ctr - x);
@@ -193,19 +198,19 @@ fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>
     }
     let ex_k = gp.post.x;
     var direct = e * gp.style.z * ex_k;
-    var key_i = max(direct.r, max(direct.g, direct.b));
+    var key_i = max_rgb(direct);
     let sd = gp.sun_dir.xyz;
     if gp.sun_dir.w > 0.5 && dot(ng, sd) > 0.0 {
         var sv = d.a;
         if shadows && sv > 0.015 && sv < 0.985 {
-            // A shadow edge is near: trace the sun per pixel, four rotated-grid samples over the
-            // pixel's footprint, so the edge is crisp and antialiased.
+            // A shadow edge is near: trace the sun per pixel, four samples over the pixel's
+            // footprint, so the edge is crisp and antialiased.
             sv = 0.25 * (shadow_ray(b + dx * 0.375 + dy * 0.125, sd, 500.0, mask) + shadow_ray(b - dx * 0.375 - dy * 0.125, sd, 500.0, mask)
                 + shadow_ray(b + dx * 0.125 - dy * 0.375, sd, 500.0, mask) + shadow_ray(b - dx * 0.125 + dy * 0.375, sd, 500.0, mask));
         }
         let s = gp.sun_col.rgb * (max(dot(nm, sd), 0.0) * sv) * ex_k;
         direct += s;
-        let si = max(s.r, max(s.g, s.b));
+        let si = max_rgb(s);
         if si > 0.5 * key_i {
             key = sd;
         }

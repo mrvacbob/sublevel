@@ -49,7 +49,7 @@ struct Globals {
 @group(0) @binding(0) var<uniform> g: Globals;
 // rgb light colour, a animated intensity (evaluated on the CPU each frame).
 const MAX_LIGHTS: u32 = 1024u;
-@group(0) @binding(1) var<uniform> lights: array<vec4<f32>, 1024>;
+@group(0) @binding(1) var<uniform> lights: array<vec4<f32>, MAX_LIGHTS>;
 @group(0) @binding(2) var tex: texture_2d_array<f32>;
 @group(0) @binding(3) var samp: sampler;
 @group(0) @binding(4) var glow_tex: texture_2d_array<f32>;
@@ -62,10 +62,20 @@ const MAX_LIGHTS: u32 = 1024u;
 const MAX_CLIP_PLANES: u32 = 31u;
 struct Clip {
     count: vec4<u32>,
-    planes: array<vec4<f32>, 31>,
+    planes: array<vec4<f32>, MAX_CLIP_PLANES>,
 };
 
 @group(1) @binding(0) var<uniform> clip: Clip;
+
+fn outside_clip(frag: vec2<f32>) -> bool {
+    for (var k = 0u; k < min(clip.count.x, MAX_CLIP_PLANES); k++) {
+        let p = clip.planes[k];
+        if dot(p.xy, frag) + p.z < 0.0 {
+            return true;
+        }
+    }
+    return false;
+}
 
 // ---- Inferred lights (see sl-render/src/lights.rs) --------------------------------------------
 // Emitters derived at load (glow-mask blobs, emissive surfaces, lava, fills), a sun and sky fill,
@@ -108,6 +118,16 @@ struct Emitter {
 // Two per portal: (a.x, a.z, b.x, b.z), (lo, hi, 0, 0), world units.
 @group(3) @binding(4) var<storage, read> portals: array<vec4<f32>>;
 @group(3) @binding(6) var<storage, read> portal_refs: array<u32>;
+
+// Largest channel of a colour.
+fn max_rgb(c: vec3<f32>) -> f32 {
+    return max(c.r, max(c.g, c.b));
+}
+
+// The surface's authored light: rgb colour, a animated intensity (white and full without one).
+fn surface_light(id: u32) -> vec4<f32> {
+    return select(vec4<f32>(1.0), lights[min(id, MAX_LIGHTS - 1u)], id < min(MAX_LIGHTS, u32(g.look1.w)));
+}
 
 const NO_PORTAL: u32 = 0xffffffffu;
 // What is left of the camera fill light with inferred lights (added unbanded: no rings).
@@ -177,7 +197,7 @@ fn inferred_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lv: vec
             }
             let s = lg.sun_col.w * ndl * sh;
             sum += auth * lg.sun_col.rgb * s;
-            best = s * max(auth.r, max(auth.g, auth.b));
+            best = s * max_rgb(auth);
             key = sd;
         }
     }
@@ -225,7 +245,7 @@ fn inferred_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lv: vec
             }
         }
         let c0 = e.c.rgb * f0;
-        let ray = shadows && rays < max_rays && max(c0.r, max(c0.g, c0.b)) > 0.015;
+        let ray = shadows && rays < max_rays && max_rgb(c0) > 0.015;
         if ray {
             rays += 1u;
         }
@@ -237,7 +257,7 @@ fn inferred_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lv: vec
             c *= shadow_ray(origin, l, dist - 0.08, mask);
         }
         sum += c;
-        let m = max(c.r, max(c.g, c.b));
+        let m = max_rgb(c);
         if m > best {
             best = m;
             key = l;
@@ -254,7 +274,15 @@ const NO_LAYER: u32 = 0xffffu;
 const MODE_SKY: u32 = 1u;
 const MODE_ANIMATED: u32 = 2u;
 const INFO_BLEND: u32 = 0x80000u;
+const PBR_PRESENT: u32 = 0x100000u;
+// Material kinds, as `KINDS` in mesh.rs.
+const KIND_BARE_METAL: u32 = 1u;
+const KIND_STONE: u32 = 3u;
+const KIND_CONCRETE: u32 = 4u;
+const KIND_ORGANIC: u32 = 5u;
 const KIND_GLASS: u32 = 6u;
+const KIND_LIQUID: u32 = 7u;
+const KIND_SCREEN: u32 = 8u;
 const PI: f32 = 3.14159265;
 const SKY_REPEATS: f32 = 4.0;
 // Vertical angle (radians) the sky image spans, centred on the horizon. Wide enough that the
@@ -302,6 +330,24 @@ fn sky_coords(dir: vec3<f32>) -> vec3<f32> {
     let az = atan2(dir.x, -dir.z) / (2.0 * PI) * SKY_REPEATS;
     let sky_v = 0.5 - asin(clamp(dir.y, -1.0, 1.0)) / SKY_SPAN;
     return vec3<f32>(az, sky_v, fract(az + 0.5) - 0.5);
+}
+
+struct SkyUv {
+    uv: vec2<f32>,
+    // Screen-space derivatives of `uv`.
+    dx: vec2<f32>,
+    dy: vec2<f32>,
+};
+
+// `sky_coords` with derivatives that ignore the azimuth's wrap-around (of the two azimuths,
+// whichever is smooth here). Beyond the span the image's edge rows extend.
+fn sky_uv(dir: vec3<f32>) -> SkyUv {
+    let sc = sky_coords(dir);
+    let daz = vec2<f32>(dpdx(sc.x), dpdy(sc.x));
+    let daz2 = vec2<f32>(dpdx(sc.z), dpdy(sc.z));
+    let dv = vec2<f32>(dpdx(sc.y), dpdy(sc.y));
+    let du = select(daz, daz2, abs(daz2.x) + abs(daz2.y) < abs(daz.x) + abs(daz.y));
+    return SkyUv(vec2<f32>(sc.x, clamp(sc.y, 0.002, 0.998)), vec2<f32>(du.x, dv.x), vec2<f32>(du.y, dv.y));
 }
 
 // Sample texture layer `layer`, from the sky array if it is one of those.
@@ -356,13 +402,9 @@ fn vs_backdrop(@builtin(vertex_index) vi: u32) -> BackOut {
 fn fs_backdrop(i: BackOut) -> @location(0) vec4<f32> {
     let far = g.inv_view_proj * vec4<f32>(i.ndc, 1.0, 1.0);
     let dir = normalize(far.xyz / far.w - g.cam_pos.xyz);
-    let sc = sky_coords(dir);
-    let daz = vec2<f32>(dpdx(sc.x), dpdy(sc.x));
-    let daz2 = vec2<f32>(dpdx(sc.z), dpdy(sc.z));
-    let dsv = vec2<f32>(dpdx(sc.y), dpdy(sc.y));
-    let dz = select(daz, daz2, abs(daz2.x) + abs(daz2.y) < abs(daz.x) + abs(daz.y));
+    let sky = sky_uv(dir);
     let li = i32(max(g.bright_tint.w, 0.0));
-    let c = sky_grad(vec2<f32>(sc.x, clamp(sc.y, 0.002, 0.998)), li, vec2<f32>(dz.x, dsv.x), vec2<f32>(dz.y, dsv.y)).rgb;
+    let c = sky_grad(sky.uv, li, sky.dx, sky.dy).rgb;
     return vec4<f32>(sky_tone(c, dir, li), 1.0);
 }
 
@@ -429,6 +471,61 @@ fn id_color(id: u32) -> vec3<f32> {
     return 0.15 + 0.85 * c;
 }
 
+// Falloff of the camera fill light at `dist`: 1 at the eye, 0 at its range.
+fn head_falloff(dist: f32) -> f32 {
+    return pow(clamp(1.0 - dist / max(g.look0.w, 1e-3), 0.0, 1.0), g.look3.x);
+}
+
+// Camera fill light on a surface with key shade `shade_k` and authored intensity `authored`. It only
+// fills dark surfaces, so its stepped falloff (rings) shows where it's dark.
+fn head_light(falloff: f32, shade_k: f32, authored: f32) -> f32 {
+    return g.look0.z * shade_k * falloff * clamp(1.0 - 1.6 * authored, 0.0, 1.0);
+}
+
+// The camera fill left with inferred lights: faint and unbanded, gone where there is light.
+fn inferred_fill(falloff: f32, light: f32) -> vec3<f32> {
+    return vec3<f32>(g.look0.z * INF_HEAD * falloff * clamp(1.0 - 2.5 * light, 0.0, 1.0));
+}
+
+// Antialiasing width of the band steps of `intensity`, in band units.
+fn band_edge(intensity: f32) -> f32 {
+    return fwidth(sqrt(max(intensity, 0.0)) * g.look0.x);
+}
+
+// Shadow style: 1 in the darkest bands, about 0.5 at the 0.36 band of 5, 0 at the top band.
+fn shadow_amount(lit: f32) -> f32 {
+    return g.look3.y * (1.0 - smoothstep(0.10, 0.62, lit));
+}
+
+fn cool_tint(shadow: f32) -> vec3<f32> {
+    return mix(vec3<f32>(1.0), COOL, COOL_MIX * shadow);
+}
+
+// `k` of the way to the warm key colour.
+fn warm_tint(k: f32) -> vec3<f32> {
+    return mix(vec3<f32>(1.0), g.warm.rgb, k);
+}
+
+// The warm key takes the brighter bands.
+fn warm_key(lit: f32) -> vec3<f32> {
+    return warm_tint(smoothstep(0.50, 0.95, lit) * g.warm.a);
+}
+
+// Distance recede (`k` scales it): none close up, then desaturated and dimmed. Smooth and after
+// banding, so it never draws arcs.
+fn recede(c: vec3<f32>, dist: f32, k: f32) -> vec3<f32> {
+    let far = k * g.look1.y * smoothstep(g.look4.y, g.look1.x, dist);
+    return mix(c, vec3<f32>(luma(c)), g.look4.x * far) * mix(1.0, g.look4.z, far);
+}
+
+fn haze_amount(dist: f32) -> f32 {
+    return 1.0 - exp(-g.haze.a * dist);
+}
+
+fn material_kind(pbr: u32) -> u32 {
+    return (pbr >> 16u) & 15u;
+}
+
 fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
@@ -493,32 +590,23 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
     let scroll = select(vec2<f32>(0.0), vec2<f32>(time * 0.125, 0.0), mode == MODE_ANIMATED);
     let uv = i.uv + scroll;
     // Sky: cylindrical projection by view direction, independent of the surface's position.
-    let sc = sky_coords(dir);
-    let az = sc.x;
-    let az2 = sc.z; // same angle, seam elsewhere: pick whichever is smooth here
-    // Vertically the texture spans SKY_SPAN radians centred on the horizon; beyond that the
-    // edge rows extend (as in the classic renderers).
-    let sky_v = sc.y;
-    let sky_uv = vec2<f32>(az, clamp(sky_v, 0.002, 0.998));
-    let daz = vec2<f32>(dpdx(az), dpdy(az));
-    let daz2 = vec2<f32>(dpdx(az2), dpdy(az2));
-    let dsv = vec2<f32>(dpdx(sky_v), dpdy(sky_v));
-    let use2 = abs(daz2.x) + abs(daz2.y) < abs(daz.x) + abs(daz.y);
-    let dazs = select(daz, daz2, use2);
-    let duv_dx = select(dpdx(uv), vec2<f32>(dazs.x, dsv.x), is_sky);
-    let duv_dy = select(dpdy(uv), vec2<f32>(dazs.y, dsv.y), is_sky);
-    let suv = select(uv, sky_uv, is_sky);
+    let sky_at = sky_uv(dir);
+    let duv_dx = select(dpdx(uv), sky_at.dx, is_sky);
+    let duv_dy = select(dpdy(uv), sky_at.dy, is_sky);
+    let suv = select(uv, sky_at.uv, is_sky);
     // World-space pixel footprint (antialiased per-pixel sun shadows).
     let dwx = dpdx(i.world);
     let dwy = dpdy(i.world);
 
+    let layer = i.info & NO_LAYER;
+    let in_sky_tex = is_sky && layer != NO_LAYER && layer >= u32(g.look7.w);
+    let size = vec2<f32>(select(textureDimensions(tex, 0), textureDimensions(sky_tex, 0), in_sky_tex));
+    let fuv = sharp_uv(suv, size, duv_dx, duv_dy);
+
     // Normal map (sampled here, in uniform control flow). A zero texel means "no map".
-    let layer0 = i.info & NO_LAYER;
-    let size0 = vec2<f32>(textureDimensions(tex, 0));
-    let fuv0 = sharp_uv(suv, size0, duv_dx, duv_dy);
-    let ni = i32(min(layer0, textureNumLayers(normal_tex) - 1u));
-    let nraw = textureSampleGrad(normal_tex, samp, fuv0, ni, duv_dx, duv_dy).rg;
-    let mat_on = g.look5.x > 0.5 && layer0 != NO_LAYER && !is_sky;
+    let ni = i32(min(layer, textureNumLayers(normal_tex) - 1u));
+    let nraw = textureSampleGrad(normal_tex, samp, fuv, ni, duv_dx, duv_dy).rg;
+    let mat_on = g.look5.x > 0.5 && layer != NO_LAYER && !is_sky;
     var nm = n;
     var bumped = 0.0;
     if mat_on && dot(nraw, nraw) > 1e-4 {
@@ -533,20 +621,19 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
     // Light term (scalar intensity), before banding. Only world-space quantities go in here
     // (authored light, a fixed key direction), so a flat surface gets one band; camera distance
     // dimming comes after banding.
-    let lv = select(vec4<f32>(1.0), lights[min(i.light, MAX_LIGHTS - 1u)], i.light < min(MAX_LIGHTS, u32(g.look1.w)));
+    let lv = surface_light(i.light);
     let ndl_flat = dot(n, KEY_DIR) * 0.5 + 0.5;
     // The normal map's tilt relative to the flat normal moves the shade further than the
     // geometry's own (squashed) half-Lambert, so bevels read; flat texels are unchanged.
     let ndl_map = dot(nm, KEY_DIR) * 0.5 + 0.5;
     let shade = 0.78 + 0.22 * ndl_flat + clamp(0.9 * (ndl_map - ndl_flat), -0.16, 0.12);
     let authored = lv.w * shade;
-    let head_t = clamp(1.0 - dist / max(g.look0.w, 1e-3), 0.0, 1.0);
-    // The headlight only fills dark surfaces, so its stepped falloff (rings) shows where it's dark.
-    let head = g.look0.z * shade * pow(head_t, g.look3.x) * clamp(1.0 - 1.6 * lv.w, 0.0, 1.0);
+    let falloff = head_falloff(dist);
+    let head = head_light(falloff, shade, lv.w);
     // Inferred lights: the full lighting sum, banded afterwards by its brightest channel.
     var inf_rgb = vec3<f32>(0.0);
     var key_dir = KEY_DIR;
-    var key_i = lv.w;
+    var key_i = 0.0;
     var inf_i = 0.0;
     // Ray-traced lighting: indirect light, added smooth under the banded direct light (or banded
     // together with it, `band_sum`).
@@ -562,7 +649,7 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
             gi_ind = r.indirect * relief;
             // Floor: a share of the level's own light here stays (a room with no emitter the
             // lightmap could find still reads), made up in the authored light's colour.
-            let have = max(r.direct.r, max(r.direct.g, r.direct.b)) + max(gi_ind.r, max(gi_ind.g, gi_ind.b));
+            let have = max_rgb(r.direct) + max_rgb(gi_ind);
             gi_ind += lv.rgb * max(g.look6.w * r.floor_k * max(authored, head) - have, 0.0);
             if r.band_sum {
                 inf_rgb += gi_ind;
@@ -570,23 +657,20 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
             }
             key_dir = r.key;
             key_i = r.key_i;
-            inf_i = max(inf_rgb.r, max(inf_rgb.g, inf_rgb.b));
         } else {
             let r = inferred_light(i.cell, i.world, n, nm, lv, i.light, g.look4.w > 0.5);
             inf_rgb = r.rgb;
             key_dir = r.key;
             key_i = r.key_i;
-            inf_i = max(r.rgb.r, max(r.rgb.g, r.rgb.b));
         }
+        inf_i = max_rgb(inf_rgb);
     }
-    // (Authored and inferred keep separate expressions so authored output stays bit-identical to
-    // the renderer before inferred lights.)
     var intensity = max(authored, head);
     if inferred {
         intensity = inf_i;
     }
     let bands = g.look0.x;
-    var edge = fwidth(sqrt(max(intensity, 0.0)) * bands);
+    var edge = band_edge(intensity);
     if use_gi {
         // Ray-traced light is smooth across big flat floors, where a one-pixel step would wander
         // along every faint ripple; a fixed minimum width keeps those contours soft, while steep
@@ -595,12 +679,8 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
     }
 
     // Albedo.
-    let layer = i.info & NO_LAYER;
-    let in_sky_tex = is_sky && layer != NO_LAYER && layer >= u32(g.look7.w);
-    let size = vec2<f32>(select(textureDimensions(tex, 0), textureDimensions(sky_tex, 0), in_sky_tex));
     let has_tex = layer != NO_LAYER && g.look1.z > 0.5;
     let li = select(i32(min(layer, textureNumLayers(tex) - 1u)), i32(layer), in_sky_tex);
-    let fuv = sharp_uv(suv, size, duv_dx, duv_dy);
     var texel: vec4<f32>;
     if in_sky_tex {
         texel = sky_grad(fuv, li, duv_dx, duv_dy);
@@ -618,11 +698,8 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
     let streak_s = fract(streak_x);
     let streak_w = fwidth(streak_x) + 1e-4;
 
-    for (var k = 0u; k < min(clip.count.x, MAX_CLIP_PLANES); k++) {
-        let p = clip.planes[k];
-        if dot(p.xy, i.clip.xy) + p.z < 0.0 {
-            discard;
-        }
+    if outside_clip(i.clip.xy) {
+        discard;
     }
     if glass {
         if has_tex && texel.a < 0.02 {
@@ -639,25 +716,19 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
         }
     }
     let albedo = select(i.color, texel.rgb, has_tex);
-    let dbg = u32(g.look5.y);
-    if dbg == 1u {
-        return vec4<f32>(albedo, 1.0);
-    }
-    if dbg == 3u {
-        return vec4<f32>(select(nm, -dir, is_sky) * 0.5 + 0.5, 1.0);
-    }
-    if dbg == 4u {
-        return vec4<f32>(dist, dist, dist, 1.0);
-    }
-    if dbg == 5u {
-        return vec4<f32>(id_color(i.cell), 1.0);
-    }
-    if dbg == 2u {
-        var e = i.emissive * select(vec3<f32>(1.0), texel.rgb, has_tex);
-        if has_tex && g.look3.z > 0.5 && !is_sky {
-            e += albedo * g.look3.w * glow_m;
+    switch u32(g.look5.y) {
+        case 1u: { return vec4<f32>(albedo, 1.0); }
+        case 2u: {
+            var e = i.emissive * select(vec3<f32>(1.0), texel.rgb, has_tex);
+            if has_tex && g.look3.z > 0.5 && !is_sky {
+                e += albedo * g.look3.w * glow_m;
+            }
+            return vec4<f32>(e, 1.0);
         }
-        return vec4<f32>(e, 1.0);
+        case 3u: { return vec4<f32>(select(nm, -dir, is_sky) * 0.5 + 0.5, 1.0); }
+        case 4u: { return vec4<f32>(dist, dist, dist, 1.0); }
+        case 5u: { return vec4<f32>(id_color(i.cell), 1.0); }
+        default: {}
     }
 
     if is_sky {
@@ -673,7 +744,7 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
 
     let banded = band(intensity, bands, edge);
     var lit = max(banded, g.look0.y);
-    let ind_i = max(gi_ind.r, max(gi_ind.g, gi_ind.b));
+    let ind_i = max_rgb(gi_ind);
     if use_gi {
         lit = max(banded, max(g.look0.y - ind_i, 0.0));
     }
@@ -685,13 +756,12 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
         bright_step = clamp((lit - before) * 8.0, 0.0, 1.0);
     }
 
-    // Shadow amount from the band level: 1 in the darkest bands, about 0.5 at the 0.36 band of 5, 0 at the top band.
-    // Quantized with the bands, so each band gets one treatment.
+    // Shadow style from the band level: quantized with the bands, so each gets one treatment.
     var a = albedo;
     var tint = vec3<f32>(1.0);
     // From the authored light only: following the headlight's rings would draw a camera-centred
     // boundary in texture sharpness across a flat wall.
-    let authored_band = band(authored, bands, fwidth(sqrt(max(authored, 0.0)) * bands));
+    let authored_band = band(authored, bands, band_edge(authored));
     // Inferred lights have no camera term in the sum, so their own bands drive it.
     var style_band = authored_band;
     if inferred {
@@ -703,7 +773,7 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
         // brings its own steps.
         style_band = banded + ind_i;
     }
-    let shadow = g.look3.y * (1.0 - smoothstep(0.10, 0.62, max(style_band, g.look0.y)));
+    let shadow = shadow_amount(max(style_band, g.look0.y));
     if shadow > 0.0 {
         if has_tex {
             // Quieten texture noise: +1.5 mip bias, then pull contrast toward the local midtone.
@@ -712,27 +782,27 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
             a = mix(a, biased, shadow);
             a = mid + (a - mid) * (1.0 - 0.7 * shadow);
         }
-        tint = mix(vec3<f32>(1.0), COOL, COOL_MIX * shadow);
+        tint = cool_tint(shadow);
     }
-    let key = smoothstep(0.50, 0.95, lit) * g.warm.a;
     let bt = mix(vec3<f32>(1.0), g.bright_tint.rgb, bright_step);
-    // Inferred: the sum's colour (max channel 1) carries the band level; a faint, unbanded camera
-    // fill keeps the darkest corners readable without drawing camera-centred rings.
+    // Inferred: the sum's colour (max channel 1) carries the band level; the camera fill keeps the
+    // darkest corners readable without drawing camera-centred rings.
     var chroma = lv.rgb;
-    var light_rgb = lv.rgb * lit * mix(vec3<f32>(1.0), g.warm.rgb, key) * tint * bt;
     if inferred {
         chroma = (inf_rgb + vec3<f32>(0.002)) / (inf_i + 0.002);
-        light_rgb = chroma * lit * mix(vec3<f32>(1.0), g.warm.rgb, key) * tint * bt;
-        light_rgb += vec3<f32>(g.look0.z * INF_HEAD * pow(head_t, g.look3.x) * clamp(1.0 - 2.5 * (inf_i + ind_i), 0.0, 1.0));
+    }
+    var light_rgb = chroma * lit * warm_key(lit) * tint * bt;
+    if inferred {
+        light_rgb += inferred_fill(falloff, inf_i + ind_i);
         light_rgb += gi_ind * tint;
     }
     var c = a * light_rgb;
-    if mat_on && (i.pbr & 0x100000u) != 0u {
-        let kind = (i.pbr >> 16u) & 15u;
+    if mat_on && (i.pbr & PBR_PRESENT) != 0u {
+        let kind = material_kind(i.pbr);
         // Inferred lights gate highlights by material kind: none on stone / concrete / organic,
         // crisp on bare metal, glass and liquid.
-        let dull = inferred && (kind == 3u || kind == 4u || kind == 5u);
-        let crisp = inferred && (kind == 1u || kind == 6u || kind == 7u);
+        let dull = inferred && (kind == KIND_STONE || kind == KIND_CONCRETE || kind == KIND_ORGANIC);
+        let crisp = inferred && (kind == KIND_BARE_METAL || kind == KIND_GLASS || kind == KIND_LIQUID);
         var rough = max(f32(i.pbr & 255u) / 255.0, 0.04);
         if crisp {
             rough = min(rough, 0.22);
@@ -745,36 +815,25 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
         let f0 = mix(vec3<f32>(0.04), max(albedo, vec3<f32>(0.04)), metal);
         let gloss = (1.0 - rough) * (1.0 - rough);
         // Camera fill: light from the eye, fading like the headlight.
-        let sh = pow(max(dot(nm, v), 0.0), shin) * pow(head_t, g.look3.x);
+        let sh = pow(max(dot(nm, v), 0.0), shin) * falloff;
+        // Warm key: a fixed world direction, or the strongest inferred light.
+        let hk = normalize(key_dir + v);
+        let sk = pow(max(dot(nm, hk), 0.0), shin) * max(dot(nm, key_dir), 0.0);
         var spec: f32;
         if inferred {
-            // The strongest inferred light, at its own intensity.
-            let hk = normalize(key_dir + v);
-            let sk = pow(max(dot(nm, hk), 0.0), shin) * max(dot(nm, key_dir), 0.0);
             spec = (sk * min(key_i, 2.0) * 1.2 + sh * g.look0.z * INF_HEAD * 0.25) * gloss * select(1.0, 0.0, dull);
         } else {
-            // Warm key (fixed world direction), scaled by the surface's own light.
-            let hk = normalize(KEY_DIR + v);
-            let sk = pow(max(dot(nm, hk), 0.0), shin) * max(dot(nm, KEY_DIR), 0.0);
             spec = (sk * lv.w * 1.2 + sh * g.look0.z * 0.25) * gloss;
         }
         // Hard cel glint only where the normal map bends the surface (bevels, seams): the
         // highlight snaps to one flat level instead of a gradient.
         spec = mix(spec, step(0.3, spec) * min(spec * 1.5, 0.6), step(0.5, bumped) * 0.5);
         // Screens / liquids: keep the sheen subtle on emitters, full on liquids.
-        let k_amt = select(1.0, 0.4, kind == 8u);
-        if inferred {
-            c += f0 * chroma * mix(vec3<f32>(1.0), g.warm.rgb, 0.5) * spec * k_amt * 2.5;
-        } else {
-            c += f0 * lv.rgb * mix(vec3<f32>(1.0), g.warm.rgb, 0.5) * spec * k_amt * 2.5;
-        }
+        let k_amt = select(1.0, 0.4, kind == KIND_SCREEN);
+        c += f0 * chroma * warm_tint(0.5) * spec * k_amt * 2.5;
     }
-    // Architecture recedes with distance: none close up, then desaturated and dimmed. Smooth
-    // and after banding, so it never draws arcs.
-    let far = g.look1.y * smoothstep(g.look4.y, g.look1.x, dist);
-    c = mix(c, vec3<f32>(luma(c)), g.look4.x * far);
-    c *= mix(1.0, g.look4.z, far);
-    let fog = 1.0 - exp(-g.haze.a * dist);
+    c = recede(c, dist, 1.0);
+    let fog = haze_amount(dist);
     c = mix(c, g.haze.rgb, fog);
     // Emitters: unbanded, not receded, only half fogged.
     let emit = i.emissive * select(vec3<f32>(1.0), texel.rgb, has_tex);
@@ -788,23 +847,22 @@ fn shade(i: VsOut, glass: bool, inferred: bool, use_gi: bool) -> vec4<f32> {
     }
     // Translucent textures keep their own alpha. Glass is a tinted pane: thin face on, denser
     // toward grazing angles (stepped), with two hard reflection streaks of the warm key.
-    if ((i.pbr >> 16u) & 15u) != KIND_GLASS {
+    if material_kind(i.pbr) != KIND_GLASS {
         return vec4<f32>(c, texel.a);
     }
     let cover = select(1.0, smoothstep(0.02, 0.5, texel.a), has_tex);
     let facing = abs(dot(n, dir));
     let fres = pow(1.0 - facing, 3.0);
     let fres_step = 0.5 * (step(0.18, fres) + step(0.5, fres));
-    let aa = streak_w;
     let streak = max(
-        smoothstep(0.10 - aa, 0.10, streak_s) * (1.0 - smoothstep(0.19, 0.19 + aa, streak_s)),
-        smoothstep(0.25 - aa, 0.25, streak_s) * (1.0 - smoothstep(0.28, 0.28 + aa, streak_s)),
+        smoothstep(0.10 - streak_w, 0.10, streak_s) * (1.0 - smoothstep(0.19, 0.19 + streak_w, streak_s)),
+        smoothstep(0.25 - streak_w, 0.25, streak_s) * (1.0 - smoothstep(0.28, 0.28 + streak_w, streak_s)),
     );
     // Textured glass (bars, frosted panes) keeps its texture readable; plain panes are thinner
     // and carry stronger streaks.
     let base_a = select(0.28, 0.62, has_tex);
     let streak_k = select(0.75, 0.3, has_tex);
-    let sheen = lv.rgb * mix(vec3<f32>(1.0), g.warm.rgb, 0.7) * max(lit, 0.35) * (1.0 - fog) * mix(vec3<f32>(1.0), albedo * 2.0 + 0.3, 0.5 * f32(has_tex));
+    let sheen = lv.rgb * warm_tint(0.7) * max(lit, 0.35) * (1.0 - fog) * mix(vec3<f32>(1.0), albedo * 2.0 + 0.3, 0.5 * f32(has_tex));
     let col = c + sheen * (0.12 * fres_step + streak_k * streak);
     let alpha = clamp(base_a + 0.4 * fres_step + 0.5 * streak_k * streak, 0.0, 0.95) * cover;
     return vec4<f32>(col, alpha);
@@ -873,12 +931,20 @@ fn steps(x: f32, n: f32, e: f32) -> f32 {
     return min((k + smoothstep(1.0 - w, 1.0, s - k)) / n, 1.0);
 }
 
+// The camera's liquid (`liquid_params` kinds).
+fn underwater_kind() -> u32 {
+    return u32(max(g.look7.y, 0.0));
+}
+
+// Unstepped underwater fog over `wd` world units.
+fn underwater_opacity(wd: f32) -> f32 {
+    return 1.0 - exp(-wd * liquid_fog_density(underwater_kind()));
+}
+
 // Underwater fog amount and colour for `wd` world units of travel inside the camera's liquid.
 fn underwater_fog(wd: f32, e: f32) -> vec4<f32> {
-    let kind = u32(max(g.look7.y, 0.0));
-    let f = 1.0 - exp(-wd * liquid_fog_density(kind));
-    let st = steps(f, 4.0, e);
-    let glow = select(0.35, 1.6, kind == 1u);
+    let st = steps(underwater_opacity(wd), 4.0, e);
+    let glow = select(0.35, 1.6, underwater_kind() == 1u);
     return vec4<f32>(g.look6.rgb * glow, 0.22 + 0.74 * st);
 }
 
@@ -894,9 +960,7 @@ fn fs_underwater(i: BackOut) -> @location(0) vec4<f32> {
     if dir.y > 1e-4 {
         wd = min(dist, (g.look7.x - g.cam_pos.y) / dir.y);
     }
-    let kind = u32(max(g.look7.y, 0.0));
-    let f = 1.0 - exp(-wd * liquid_fog_density(kind));
-    return underwater_fog(wd, fwidth(f));
+    return underwater_fog(wd, fwidth(underwater_opacity(wd)));
 }
 
 @fragment
@@ -938,35 +1002,27 @@ fn fs_liquid(i: VsOut) -> @location(0) vec4<f32> {
     let behind = world_at(i.clip.xy, d);
     let thick = select(length(behind - i.world), 1e3, d >= SKY_TEST);
     let opac = 1.0 - exp(-thick * prm.x);
-    let opac_e = fwidth(opac);
-    let deep = steps(opac, 3.0, opac_e);
+    let deep = steps(opac, 3.0, fwidth(opac));
     let shore_e = fwidth(thick) + 1e-4;
     let shore = 1.0 - smoothstep(0.05 - shore_e, 0.05 + shore_e, thick);
 
     // Light: the cell floor's authored light and the headlight, banded like opaque surfaces.
-    let lv = select(vec4<f32>(1.0), lights[min(i.light, MAX_LIGHTS - 1u)], i.light < min(MAX_LIGHTS, u32(g.look1.w)));
+    let lv = surface_light(i.light);
     let shade_k = 0.78 + 0.22 * (dot(n, KEY_DIR) * 0.5 + 0.5);
     let authored = lv.w * shade_k;
-    let head_t = clamp(1.0 - dist / max(g.look0.w, 1e-3), 0.0, 1.0);
-    let head = g.look0.z * shade_k * pow(head_t, g.look3.x) * clamp(1.0 - 1.6 * lv.w, 0.0, 1.0);
-    let intensity = max(authored, head);
-    let bands = g.look0.x;
-    let edge = fwidth(sqrt(max(intensity, 0.0)) * bands);
+    let intensity = max(authored, head_light(head_falloff(dist), shade_k, lv.w));
+    let edge = band_edge(intensity);
     // Grazing angles reflect more (stepped in two).
     let facing = abs(dot(n, dir));
     let fres = pow(1.0 - facing, 4.0);
     let fres_step = 0.5 * (step(0.12, fres) + step(0.45, fres));
 
-    for (var k = 0u; k < min(clip.count.x, MAX_CLIP_PLANES); k++) {
-        let pl = clip.planes[k];
-        if dot(pl.xy, i.clip.xy) + pl.z < 0.0 {
-            discard;
-        }
+    if outside_clip(i.clip.xy) {
+        discard;
     }
 
-    let lit = max(band(intensity, bands, edge), g.look0.y);
-    let key = smoothstep(0.50, 0.95, lit) * g.warm.a;
-    let light_rgb = lv.rgb * lit * mix(vec3<f32>(1.0), g.warm.rgb, key);
+    let lit = max(band(intensity, g.look0.x, edge), g.look0.y);
+    let light_rgb = lv.rgb * lit * warm_key(lit);
     var body = i.color;
     if has_tex {
         body = texel.rgb;
@@ -975,22 +1031,20 @@ fn fs_liquid(i: VsOut) -> @location(0) vec4<f32> {
     let deep_col = body * 0.55;
 
     var c: vec3<f32>;
-    var alpha: f32;
-    var emit = vec3<f32>(0.0);
+    var alpha = mix(prm.y, prm.z, deep);
+    var emit: vec3<f32>;
     if lava {
         // Dark crust plates drifting on a molten body, glowing cracks; three flat glow levels.
         let molten = mix(1.0, 0.06, crust);
         let glow = max(molten, 2.6 * crest_band * (1.0 - crust) + 1.6 * shore);
         c = body * 0.12 * light_rgb * crust;
         emit = body * prm.w * glow * vec3<f32>(1.0, 0.7, 0.5) + vec3<f32>(0.3, 0.14, 0.0) * crest_band * (1.0 - crust);
-        alpha = mix(prm.y, prm.z, deep);
     } else {
         c = mix(shallow_col, deep_col, deep) * light_rgb;
         // Cel highlights on ripple crests; flatter and fewer on thick liquids.
         let hl = select(0.3, 0.16, kind == 2u || kind == 3u);
-        c += crest_band * hl * light_rgb * mix(vec3<f32>(1.0), g.warm.rgb, 0.5);
+        c += crest_band * hl * light_rgb * warm_tint(0.5);
         c += light_rgb * 0.18 * fres_step;
-        alpha = mix(prm.y, prm.z, deep);
         alpha = mix(alpha, 0.95, fres_step * 0.6);
         // Foam / wet line where the surface meets the floor and walls.
         let foam = shore * (1.0 - select(0.0, 0.5, below));
@@ -1005,10 +1059,8 @@ fn fs_liquid(i: VsOut) -> @location(0) vec4<f32> {
         alpha = mix(0.45, 0.95, fres_step);
     }
 
-    let far = g.look1.y * smoothstep(g.look4.y, g.look1.x, dist);
-    c = mix(c, vec3<f32>(luma(c)), g.look4.x * far);
-    c *= mix(1.0, g.look4.z, far);
-    let fog = 1.0 - exp(-g.haze.a * dist);
+    c = recede(c, dist, 1.0);
+    let fog = haze_amount(dist);
     c = mix(c, g.haze.rgb, fog);
     c += emit * (1.0 - 0.5 * fog);
     if g.look7.z > 0.5 {
@@ -1082,13 +1134,13 @@ fn shade_prop(i: PropOut, inferred: bool) -> vec4<f32> {
     let facing = normalize(vec3<f32>(-dir.x, 0.0, -dir.z) + vec3<f32>(0.0, 1e-4, 0.0));
     let n = normalize(facing + vec3<f32>(0.0, 0.6, 0.0));
     let self_lit = (i.flags & PROP_SELF_LIT) != 0u;
-    let lv = select(vec4<f32>(1.0), lights[min(i.light, MAX_LIGHTS - 1u)], i.light < min(MAX_LIGHTS, u32(g.look1.w)));
-    let head_t = clamp(1.0 - dist / max(g.look0.w, 1e-3), 0.0, 1.0);
-    var intensity = max(lv.w * PROP_SHADE, g.look0.z * PROP_SHADE * pow(head_t, g.look3.x) * clamp(1.0 - 1.6 * lv.w, 0.0, 1.0));
+    let lv = surface_light(i.light);
+    let falloff = head_falloff(dist);
+    var intensity = max(lv.w * PROP_SHADE, head_light(falloff, PROP_SHADE, lv.w));
     var chroma = lv.rgb;
     if inferred {
         let r = inferred_light(i.cell, i.world, n, n, lv, i.light, false);
-        intensity = max(r.rgb.r, max(r.rgb.g, r.rgb.b));
+        intensity = max_rgb(r.rgb);
         chroma = (r.rgb + vec3<f32>(0.002)) / (intensity + 0.002);
     }
     // A lamp's own body glows with its light (dimming when it is switched off).
@@ -1100,13 +1152,10 @@ fn shade_prop(i: PropOut, inferred: bool) -> vec4<f32> {
             chroma = lv.rgb;
         }
     }
-    let edge = fwidth(sqrt(max(intensity, 0.0)) * g.look0.x);
+    let edge = band_edge(intensity);
 
-    for (var k = 0u; k < min(clip.count.x, MAX_CLIP_PLANES); k++) {
-        let p = clip.planes[k];
-        if dot(p.xy, i.clip.xy) + p.z < 0.0 {
-            discard;
-        }
+    if outside_clip(i.clip.xy) {
+        discard;
     }
     if texel.a < 0.5 {
         discard;
@@ -1129,21 +1178,16 @@ fn shade_prop(i: PropOut, inferred: bool) -> vec4<f32> {
         lit = bright_band(lit, g.look2.y, g.look2.z, g.look2.w, 0.02);
         bright_step = clamp((lit - before) * 8.0, 0.0, 1.0);
     }
-    let shadow = g.look3.y * (1.0 - smoothstep(0.10, 0.62, lit));
-    let tint = mix(vec3<f32>(1.0), COOL, COOL_MIX * shadow);
-    let key = smoothstep(0.50, 0.95, lit) * g.warm.a;
     let bt = mix(vec3<f32>(1.0), g.bright_tint.rgb, bright_step);
-    var light_rgb = chroma * lit * mix(vec3<f32>(1.0), g.warm.rgb, key) * tint * bt;
+    var light_rgb = chroma * lit * warm_key(lit) * cool_tint(shadow_amount(lit)) * bt;
     if inferred {
-        light_rgb += vec3<f32>(g.look0.z * INF_HEAD * pow(head_t, g.look3.x) * clamp(1.0 - 2.5 * intensity, 0.0, 1.0));
+        light_rgb += inferred_fill(falloff, intensity);
     }
     var c = albedo * light_rgb;
     // The same distance recede and haze as the architecture.
-    let recede = select(1.0, 0.0, (i.flags & PROP_BACKDROP) != 0u);
-    let far = recede * g.look1.y * smoothstep(g.look4.y, g.look1.x, dist);
-    c = mix(c, vec3<f32>(luma(c)), g.look4.x * far);
-    c *= mix(1.0, g.look4.z, far);
-    let fog = recede * (1.0 - exp(-g.haze.a * dist));
+    let distant = select(1.0, 0.0, (i.flags & PROP_BACKDROP) != 0u);
+    c = recede(c, dist, distant);
+    let fog = distant * haze_amount(dist);
     c = mix(c, g.haze.rgb, fog);
     c += albedo * (g.look3.w * emit * (1.0 - 0.5 * fog));
     return vec4<f32>(c, 1.0);

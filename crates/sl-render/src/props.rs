@@ -12,8 +12,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use sl_map::{CellId, Level, UNITS};
 
-use crate::mesh::{NO_LIGHT, map_to_world};
-use crate::textures::{Image, decode_png, srgb_to_linear};
+use crate::mesh::{light_index, map_to_world};
+use crate::textures::{Image, decode_png, linear_to_srgb, srgb_to_linear, unorm8};
 
 /// Largest sprite side accepted, pixels.
 const MAX_SPRITE_DIM: u32 = 1024;
@@ -286,7 +286,7 @@ impl Props {
                 extent,
                 height: if hanging { prop.pos[2].saturating_sub(room) } else { prop.pos[2] },
                 hanging,
-                light: surface_light.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT),
+                light: light_index(level, surface_light),
                 flags: if (extent[1] - extent[0]).min(extent[3] - extent[2]) > BACKDROP_SIDE { BACKDROP } else { 0 },
                 y: 0.0,
             });
@@ -320,44 +320,23 @@ impl Props {
         });
         let bind_groups = sprites.sprites.iter().map(|s| upload(device, queue, &sprite_bgl, s)).collect();
         let [globals, clip, light] = layouts;
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("props"),
-            bind_group_layouts: &[Some(globals), Some(clip), Some(&sprite_bgl), Some(light)],
-            immediate_size: 0,
-        });
+        let layout = crate::pipeline_layout(device, "props", &[Some(globals), Some(clip), Some(&sprite_bgl), Some(light)]);
         let attrs = vertex_attrs();
+        let buffers = [Some(wgpu::VertexBufferLayout { array_stride: VERTEX_STRIDE, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })];
         let pipeline_for = |fs: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("props"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: shader,
-                    entry_point: Some("vs_prop"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: VERTEX_STRIDE,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &attrs,
-                    })],
-                },
-                primitive: Default::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: crate::DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: crate::HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+            let desc = crate::ScenePipelineDesc {
+                label: "props",
+                layout: &layout,
+                shader,
+                vs: "vs_prop",
+                fs,
+                buffers: &buffers,
+                cull_mode: None,
+                depth_write: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                blend: None,
+            };
+            desc.create(device)
         };
         let pipeline = pipeline_for("fs_prop");
         let pipeline_inferred = pipeline_for("fs_prop_inferred");
@@ -461,18 +440,19 @@ fn push_quad(out: &mut Vec<PropVertex>, p: &Placed, cam: Vec3, right: Vec3, pull
 }
 
 fn vertex_buffer(device: &wgpu::Device, vertices: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("prop vertices"),
-        size: (vertices * std::mem::size_of::<PropVertex>()) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
+    crate::buffer(device, "prop vertices", vertices as u64 * VERTEX_STRIDE, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST)
 }
 
-/// Mip chain of a sprite of any size: (width, height, sRGB RGBA, mask). Colour is averaged
-/// weighted by alpha, and transparent texels take their neighbours' colour so filtering at the
-/// cutout edge never pulls in black.
-fn sprite_mips(s: &Sprite) -> Vec<(u32, u32, Vec<u8>, Vec<u8>)> {
+/// One mip level of a sprite.
+struct SpriteMip {
+    /// sRGB RGBA.
+    rgba: Vec<u8>,
+    mask: Vec<u8>,
+}
+
+/// Mip chain of a sprite of any size. Colour is averaged weighted by alpha, and transparent texels
+/// take their neighbours' colour so filtering at the cutout edge never pulls in black.
+fn sprite_mips(s: &Sprite) -> Vec<SpriteMip> {
     let (mut w, mut h) = (s.image.width, s.image.height);
     // Premultiplied linear colour, alpha, mask.
     let mut cur: Vec<[f32; 5]> = s
@@ -485,23 +465,18 @@ fn sprite_mips(s: &Sprite) -> Vec<(u32, u32, Vec<u8>, Vec<u8>)> {
             [srgb_to_linear(p[0]) * a, srgb_to_linear(p[1]) * a, srgb_to_linear(p[2]) * a, a, m as f32 / 255.0 * a]
         })
         .collect();
-    let srgb = |c: f32| {
-        let c = c.clamp(0.0, 1.0);
-        let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
-        (s * 255.0 + 0.5) as u8
-    };
     let mut out = Vec::new();
     loop {
         let mut rgba: Vec<u8> = cur
             .iter()
             .flat_map(|p| {
                 let k = if p[3] > 1e-5 { 1.0 / p[3] } else { 0.0 };
-                [srgb(p[0] * k), srgb(p[1] * k), srgb(p[2] * k), (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8]
+                [linear_to_srgb(p[0] * k), linear_to_srgb(p[1] * k), linear_to_srgb(p[2] * k), unorm8(p[3])]
             })
             .collect();
         bleed(&mut rgba, w as usize, h as usize);
-        let mask = cur.iter().map(|p| (if p[3] > 1e-5 { p[4] / p[3] } else { 0.0 } * 255.0 + 0.5) as u8).collect();
-        out.push((w, h, rgba, mask));
+        let mask = cur.iter().map(|p| unorm8(if p[3] > 1e-5 { p[4] / p[3] } else { 0.0 })).collect();
+        out.push(SpriteMip { rgba, mask });
         if w == 1 && h == 1 {
             break;
         }
@@ -561,37 +536,18 @@ fn bleed(rgba: &mut [u8], w: usize, h: usize) {
 
 fn upload(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, s: &Sprite) -> wgpu::BindGroup {
     let mips = sprite_mips(s);
-    let tex = |label, format, texel: u32, data: &dyn Fn(usize) -> Vec<u8>| {
-        let t = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d { width: s.image.width, height: s.image.height, depth_or_array_layers: 1 },
-            mip_level_count: mips.len() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        for (m, &(w, h, ..)) in mips.iter().enumerate() {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &t, mip_level: m as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                &data(m),
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(texel * w), rows_per_image: Some(h) },
-                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            );
-        }
+    let tex = |label, format, pick: fn(&SpriteMip) -> &[u8]| {
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let t = crate::texture_2d(device, label, (s.image.width, s.image.height), mips.len() as u32, format, usage);
+        crate::write_mips(queue, &t, 0, mips.iter().map(pick));
         t.create_view(&Default::default())
     };
-    let color = tex("sprite", wgpu::TextureFormat::Rgba8UnormSrgb, 4, &|m| mips[m].2.clone());
-    let mask = tex("sprite mask", wgpu::TextureFormat::R8Unorm, 1, &|m| mips[m].3.clone());
+    let color = tex("sprite", wgpu::TextureFormat::Rgba8UnormSrgb, |m| &m.rgba);
+    let mask = tex("sprite mask", wgpu::TextureFormat::R8Unorm, |m| &m.mask);
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sprite"),
         layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&color) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&mask) },
-        ],
+        entries: &[crate::bind_texture(1, &color), crate::bind_texture(2, &mask)],
     })
 }
 
