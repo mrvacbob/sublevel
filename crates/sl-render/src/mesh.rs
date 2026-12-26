@@ -70,6 +70,13 @@ pub struct Vertex {
     pub lm: [f32; 2],
 }
 
+impl Vertex {
+    /// Surface mode: [`MODE_NORMAL`], [`MODE_SKY`], [`MODE_ANIMATED`] or [`MODE_LIQUID`].
+    pub fn mode(&self) -> u32 {
+        (self.info >> INFO_MODE_SHIFT) & 3
+    }
+}
+
 /// One planar polygon of the mesh (a fan of `count - 2` triangles).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Poly {
@@ -165,6 +172,17 @@ pub fn surface_color(level: &Level, surface: Option<&Surface>) -> [f32; 3] {
     std::array::from_fn(|i| mat.color[i] * intensity * lcol[i] + mat.emissive[i])
 }
 
+/// Footprint of a cell, map units.
+pub(crate) fn cell_points(level: &Level, cell: &Cell) -> Vec<Vec2> {
+    cell.verts
+        .iter()
+        .map(|&v| {
+            let [x, y] = level.vertices.get(v as usize).copied().unwrap_or([0, 0]);
+            Vec2::new(x as f32, y as f32)
+        })
+        .collect()
+}
+
 /// `Vertex::light` for a surface's light: [`NO_LIGHT`] without one, or if it does not exist.
 pub(crate) fn light_index(level: &Level, light: Option<u32>) -> u32 {
     light.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT)
@@ -237,19 +255,14 @@ impl LevelMesh {
         m
     }
 
-    fn cell_points(level: &Level, cell: &Cell) -> Vec<Vec2> {
-        cell.verts
-            .iter()
-            .map(|&v| {
-                let [x, y] = level.vertices.get(v as usize).copied().unwrap_or([0, 0]);
-                Vec2::new(x as f32, y as f32)
-            })
-            .collect()
+    /// The vertices of one of its polygons.
+    pub fn corners(&self, p: &Poly) -> &[Vertex] {
+        &self.vertices[p.first as usize..(p.first + p.count) as usize]
     }
 
     /// Blended portal middles of `cell` (see [`LevelMesh::build_with`]), textured or not.
     fn add_glass(&mut self, level: &Level, layers: &[Option<u32>], blend: &[bool], id: CellId, cell: &Cell) {
-        let pts = Self::cell_points(level, cell);
+        let pts = cell_points(level, cell);
         let n = pts.len();
         if n < 3 {
             return;
@@ -271,7 +284,7 @@ impl LevelMesh {
         if med.height <= cell.floor_h || med.height >= cell.ceil_h {
             return;
         }
-        let pts = Self::cell_points(level, cell);
+        let pts = cell_points(level, cell);
         if pts.len() < 3 {
             return;
         }
@@ -312,7 +325,7 @@ impl LevelMesh {
     }
 
     fn add_cell(&mut self, level: &Level, layers: &[Option<u32>], blend: &[bool], id: CellId, cell: &Cell, parts: &mut Vec<(SurfaceKind, u32)>) {
-        let pts = Self::cell_points(level, cell);
+        let pts = cell_points(level, cell);
         let n = pts.len();
         if n < 3 {
             return;
@@ -469,7 +482,7 @@ mod tests {
                 assert!(cm.liquid.start >= opaque_end);
                 for &i in &mesh.indices[cm.liquid.start as usize..cm.liquid.end as usize] {
                     let v = &mesh.vertices[i as usize];
-                    assert_eq!((v.info >> INFO_MODE_SHIFT) & 3, MODE_LIQUID);
+                    assert_eq!(v.mode(), MODE_LIQUID);
                     assert_eq!(v.pos[1], (f + c) as f32 / 2.0 / UNITS as f32);
                 }
             } else {

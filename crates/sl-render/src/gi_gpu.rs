@@ -9,7 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use wgpu::util::DeviceExt;
 
-use crate::gi::{self, Atlas, GiScene, Texel, env_f32, lum, weighted_median};
+use crate::gi::{self, GiScene, Texel, env_f32, lum, vec4, weighted_median};
 use crate::lights::{KEY_DIR, max3};
 use crate::rt::RayScene;
 
@@ -173,25 +173,13 @@ fn half_to_f32(h: u16) -> f32 {
 pub fn texel_words(texels: &[Texel]) -> Vec<[f32; 4]> {
     let mut out = Vec::with_capacity(texels.len() * 4 + 4);
     for t in texels {
-        out.push([t.pos.x, t.pos.y, t.pos.z, f32::from_bits(t.cell)]);
-        out.push([t.normal.x, t.normal.y, t.normal.z, f32::from_bits(t.index)]);
-        out.push([t.ju.x, t.ju.y, t.ju.z, 0.0]);
-        out.push([t.jv.x, t.jv.y, t.jv.z, 0.0]);
+        out.push(vec4(t.pos, f32::from_bits(t.cell)));
+        out.push(vec4(t.normal, f32::from_bits(t.index)));
+        out.push(vec4(t.ju, 0.0));
+        out.push(vec4(t.jv, 0.0));
     }
     if out.is_empty() {
         out.resize(4, [0.0; 4]);
-    }
-    out
-}
-
-/// Chart of every atlas texel ([`gi::NO_CHART`]: unused).
-fn atlas_charts(atlas: &Atlas) -> Vec<u32> {
-    let mut out = vec![gi::NO_CHART; (atlas.width * atlas.height) as usize];
-    for (k, c) in atlas.charts.iter().enumerate() {
-        for y in c.off[1]..c.off[1] + c.h {
-            let row = (y * atlas.width + c.off[0]) as usize;
-            out[row..row + c.w as usize].fill(k as u32);
-        }
     }
     out
 }
@@ -272,7 +260,7 @@ impl GiGpu {
         let sun = scene.sun.as_ref().map(|s| (s.dir, s.color.map(|c| c * scene.sun_k)));
         let [sky_r, sky_g, sky_b] = scene.sky_color;
         let params = GiParams {
-            sun_dir: sun.map_or([0.0, 1.0, 0.0, 0.0], |(d, _)| [d.x, d.y, d.z, 1.0]),
+            sun_dir: sun.map_or([0.0, 1.0, 0.0, 0.0], |(d, _)| vec4(d, 1.0)),
             sun_col: sun.map_or([0.0; 4], |(_, [r, g, b])| [r, g, b, 0.0]),
             sky: [sky_r, sky_g, sky_b, if !scene.any_sky { -2.0 } else { scene.sky_layer.map_or(-1.0, |_| ext.sky_view_layer as f32) }],
             misc: [scene.sky_gain, ext.light_count as f32, width as f32, height as f32],
@@ -286,7 +274,7 @@ impl GiGpu {
         let geo_buf = geometry_buffer(device, bytemuck::cast_slice(&geo));
         let list_buf = buf("gi lists", bytemuck::cast_slice(&lists), st);
         let texel_buf = buf("gi texels", bytemuck::cast_slice(&texel_words(&texels)), st | wgpu::BufferUsages::COPY_DST);
-        let chart_buf = buf("gi atlas charts", bytemuck::cast_slice(&atlas_charts(&scene.atlas)), st);
+        let chart_buf = buf("gi atlas charts", bytemuck::cast_slice(&scene.atlas.chart_map()), st);
         let empty = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
         let layer = |label| empty(label, (width as u64 * height as u64 * 8).max(16), st | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
         let acc = ["gi direct average", "gi indirect average", "gi extra average"].map(layer);

@@ -22,9 +22,9 @@ use std::collections::{BinaryHeap, VecDeque};
 use glam::{Vec2, Vec3};
 use sl_map::{Level, SurfaceMode, UNITS};
 
-use crate::gi::{self, AreaEmitter, Atlas, EmitterKind, Fixture, GiStats, GiTex, NO_CHART, NO_LIGHT, Texel, lum};
-use crate::lights::{self, Sun};
-use crate::mesh::{INFO_ALPHA_TEST, INFO_BLEND, INFO_LAYER_MASK, INFO_MODE_SHIFT, LevelMesh, MODE_LIQUID, MODE_SKY, NO_LAYER, Poly, Vertex};
+use crate::gi::{self, AreaEmitter, Atlas, EmitterKind, Fixture, GiStats, GiTex, NO_CHART, NO_LIGHT, Texel, lum, vec4, weighted_median};
+use crate::lights::{self, Sun, neighbors, w3};
+use crate::mesh::{INFO_ALPHA_TEST, INFO_BLEND, INFO_LAYER_MASK, LevelMesh, MODE_LIQUID, MODE_SKY, NO_LAYER, Poly};
 use crate::rt::{self, LayerGeometry};
 use crate::textures::Image;
 
@@ -92,27 +92,9 @@ const NUDGE: f32 = 0.0003;
 
 const U: f32 = UNITS as f32;
 
-pub(crate) fn vec4(v: Vec3, w: f32) -> [f32; 4] {
-    v.extend(w).to_array()
-}
-
-/// Floor and ceiling of every cell as they are now.
-pub(crate) fn heights(level: &Level) -> Vec<(i32, i32)> {
-    level.cells.iter().map(|c| (c.floor_h, c.ceil_h)).collect()
-}
-
-/// Cells behind the portals of cell `c`.
-pub(crate) fn neighbors(level: &Level, c: usize) -> impl Iterator<Item = usize> + '_ {
-    level.cells[c].edges.iter().filter_map(|e| e.neighbor).map(|nb| nb as usize).filter(|&nb| nb < level.cells.len())
-}
-
 /// Height of cell `c`'s room, world units.
 fn room_height(level: &Level, c: usize) -> f32 {
     (level.cells[c].ceil_h - level.cells[c].floor_h) as f32 / U
-}
-
-fn surface_mode(v: &Vertex) -> u32 {
-    (v.info >> INFO_MODE_SHIFT) & 3
 }
 
 /// The lowest floor and highest ceiling a cell can have (moving platforms at either end).
@@ -178,10 +160,6 @@ fn opening(level: &Level, c: usize, i: usize, heights: &[(i32, i32)]) -> Option<
     let (lo, hi) = (here.0.max(there.0), here.1.min(there.1));
     let v = |k: usize| level.vertices.get(cell.verts[k % cell.verts.len()] as usize).map(|p| Vec2::new(p[0] as f32, p[1] as f32));
     (hi > lo).then_some(Opening { to, a: v(i)?, b: v(i + 1)?, lo: lo as f32, hi: hi as f32 })
-}
-
-fn w3(p: Vec2, h: f32) -> Vec3 {
-    Vec3::new(p.x / U, h / U, -p.y / U)
 }
 
 /// Which cells a point sees through portals: exact wedge narrowing in plan, conservative slope
@@ -394,25 +372,18 @@ struct Cells {
 
 fn cells(level: &Level) -> Cells {
     let lref = |id: Option<u32>| id.and_then(|l| level.lights.get(l as usize)).map(lights::light_ref);
-    let mut out = Cells { samples: vec![], weights: vec![], lo: vec![], hi: vec![], area: vec![], authored: vec![] };
-    for (ci, c) in level.cells.iter().enumerate() {
-        let pts = lights::cell_points(level, c);
-        let s = if pts.len() < 3 { Vec::new() } else { lights::samples(level, c, &pts) };
-        out.weights.push(lights::sample_weights(&s));
-        out.samples.push(s);
+    let pts_of: Vec<Vec<Vec2>> = level.cells.iter().map(|c| lights::cell_points(level, c)).collect();
+    let (samples, weights) = lights::level_samples(level, &pts_of);
+    let mut out = Cells { samples, weights, lo: vec![], hi: vec![], area: vec![], authored: vec![] };
+    for (ci, (c, pts)) in level.cells.iter().zip(&pts_of).enumerate() {
         let (f, h) = envelope(level, ci);
-        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        for &p in &pts {
-            lo = lo.min(w3(p, f as f32));
-            hi = hi.max(w3(p, h as f32));
-        }
+        let (mut lo, mut hi) = lights::world_box(pts, f as f32, h as f32);
         if lo.x > hi.x {
             (lo, hi) = (Vec3::ZERO, Vec3::ZERO);
         }
         out.lo.push(lo);
         out.hi.push(hi.max(lo));
-        let n = pts.len();
-        out.area.push(((0..n).map(|k| pts[k].perp_dot(pts[(k + 1) % n])).sum::<f32>().abs() * 0.5 / (U * U)).max(0.01));
+        out.area.push(lights::footprint_area(pts).max(0.01));
         out.authored.push(
             match (lref(c.floor.light), lref(c.ceiling.light)) {
                 (Some(a), Some(b)) => 0.65 * a.max(b) + 0.35 * a.min(b),
@@ -461,17 +432,6 @@ fn reach(flood: &Flood, cells: &Cells, lights: &[AreaEmitter]) -> Vec<Reached> {
             .collect();
         jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
     })
-}
-
-/// Value at which half the total weight of these (value, weight) pairs is reached.
-fn weighted_median(mut items: Vec<(f32, f32)>) -> Option<f32> {
-    items.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let half = 0.5 * items.iter().map(|i| i.1).sum::<f32>();
-    let mut acc = 0.0;
-    items.iter().find(|i| {
-        acc += i.1;
-        acc >= half
-    }).map(|i| i.0)
 }
 
 /// A place for a lamp: a rectangle, its normal and the authored light of the surface it is on.
@@ -734,7 +694,7 @@ fn stands(level: &Level, c: usize) -> bool {
 
 /// The sky surfaces of a mesh.
 fn sky_polys(mesh: &LevelMesh) -> impl Iterator<Item = &Poly> {
-    mesh.polys.iter().filter(|p| surface_mode(&mesh.vertices[p.first as usize]) == MODE_SKY)
+    mesh.polys.iter().filter(|p| mesh.vertices[p.first as usize].mode() == MODE_SKY)
 }
 
 /// Sky and sun of a level.
@@ -760,7 +720,7 @@ impl Sky {
         let day = (lum(picture) / SKY_DAY).sqrt();
         let sun = any.then(|| match image {
             Some(img) => lights::find_sun(img),
-            None => Sun { dir: Vec3::new(0.5528, 0.6691, 0.4966), color: [1.0, 0.86, 0.66], from_sky: false, found_elevation: f32::NAN },
+            None => Sun::fallback([1.0, 0.86, 0.66]),
         });
         Sky {
             any,
@@ -776,7 +736,7 @@ impl Sky {
     fn lights(&self, mesh: &LevelMesh) -> Vec<AreaEmitter> {
         let mut out = Vec::new();
         for p in sky_polys(mesh).filter(|p| p.count >= 3 && p.normal.y < 0.5) {
-            let verts: Vec<Vec3> = (p.first..p.first + p.count).map(|k| Vec3::from(mesh.vertices[k as usize].pos)).collect();
+            let verts: Vec<Vec3> = mesh.corners(p).iter().map(|v| v.pos.into()).collect();
             for part in gi::split(&verts) {
                 let mut e = AreaEmitter::polygon(part, p.normal, self.mean.map(|x| x * self.gain), NO_LIGHT, p.cell, EmitterKind::Sky);
                 e.range = UNLIMITED;
@@ -791,15 +751,8 @@ impl Sky {
 
 /// Mean linear colour of the upper half of a panorama.
 fn upper_half_mean(img: &Image) -> [f32; 3] {
-    let lut = lights::lut();
-    let mut c = [0f64; 3];
-    let texels = (img.height / 2).max(1) * img.width;
-    for p in img.rgba.chunks_exact(4).take(texels as usize) {
-        for k in 0..3 {
-            c[k] += lut[p[k] as usize] as f64;
-        }
-    }
-    c.map(|x| (x / texels.max(1) as f64) as f32)
+    let (sum, texels) = lights::upper_half(img);
+    sum.map(|x| (x / texels.max(1) as f64) as f32)
 }
 
 /// Fit the level's `own` lights to the path tracer, with one gain (returned) bringing the rooms
@@ -866,7 +819,7 @@ impl PtScene {
         let flood = Flood::new(level);
         let cl = cells(level);
 
-        let outdoor: Vec<bool> = level.cells.iter().map(|c| c.ceiling.mode == SurfaceMode::Sky).collect();
+        let outdoor = lights::sky_cells(level);
         let (mut wsum, mut asum) = (0.0, 0.0);
         for c in (0..n).filter(|&c| outdoor[c]) {
             wsum += cl.authored[c] * cl.area[c];
@@ -978,7 +931,7 @@ impl PtScene {
     /// its mesh triangle, or [`PRIM_PORTAL`] with the target layer in bits 28..31 and the
     /// portal's normal (index into the returned list) below.
     pub fn ray_geometry(&self, level: &Level, mesh: &LevelMesh) -> (Vec<(u8, LayerGeometry)>, Vec<Vec3>) {
-        let heights = heights(level);
+        let heights = crate::cell_heights(level);
         let mut normals = Vec::new();
         let mut out: Vec<(u8, LayerGeometry)> = (0..8).map(|l| (l, Default::default())).collect();
         for (ci, c) in mesh.cells.iter().enumerate() {
@@ -986,7 +939,7 @@ impl PtScene {
             let (pos, idx, tris) = &mut out[l as usize].1;
             for (k, tri) in mesh.indices[c.indices.start as usize..c.indices.end as usize].chunks_exact(3).enumerate() {
                 let v = &mesh.vertices[tri[0] as usize];
-                if v.info & (INFO_ALPHA_TEST | INFO_BLEND) != 0 || surface_mode(v) == MODE_LIQUID {
+                if v.info & (INFO_ALPHA_TEST | INFO_BLEND) != 0 || v.mode() == MODE_LIQUID {
                     continue;
                 }
                 // Every surface sits a hair in front of itself: walls of two rooms back to back would
@@ -1029,12 +982,7 @@ impl PtScene {
         let prim_base = out.len() as u32;
         self.push_prims(&mut out, mesh, gt, prim_tris, portal_normals);
         let chart_base = out.len() as u32;
-        let h = self.atlas.texel;
-        for c in &self.atlas.charts {
-            out.push(vec4(c.u / h, c.off[0] as f32 - c.i0 as f32));
-            out.push(vec4(c.v / h, c.off[1] as f32 - c.j0 as f32));
-            out.push([c.off[0] as f32 + 0.5, c.off[1] as f32 + 0.5, (c.off[0] + c.w) as f32 - 0.5, (c.off[1] + c.h) as f32 - 0.5]);
-        }
+        self.atlas.push_charts(&mut out);
         if out.is_empty() {
             out.push([0.0; 4]);
         }

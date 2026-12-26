@@ -38,7 +38,7 @@ use sl_map::{CellId, Level, SurfaceMode, UNITS};
 pub use crate::mesh::NO_LIGHT;
 pub(crate) use crate::lights::lum;
 use crate::lights::{self, Sun, max3};
-use crate::mesh::{INFO_LAYER_MASK, INFO_MODE_SHIFT, LevelMesh, MODE_LIQUID, MODE_SKY, NO_LAYER};
+use crate::mesh::{INFO_LAYER_MASK, LevelMesh, MODE_LIQUID, MODE_SKY, NO_LAYER, light_index};
 use crate::textures::LevelTextures;
 
 /// Lightmap texel edge, world units.
@@ -77,6 +77,10 @@ pub const LIGHT_SATURATION: f32 = 0.2;
 
 pub fn lift(x: f32) -> f32 {
     LIFT + (1.0 - LIFT) * x
+}
+
+pub(crate) fn vec4(v: Vec3, w: f32) -> [f32; 4] {
+    v.extend(w).to_array()
 }
 
 /// Tuning override from the environment.
@@ -158,8 +162,7 @@ impl Chart {
         }
         let (u, v) = if n.y.abs() > 0.5 { (Vec3::X, Vec3::Z) } else { (Vec3::new(-n.z, 0.0, n.x).normalize(), Vec3::Y) };
         let (mut s0, mut s1, mut t0, mut t1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
-        for k in 0..p.count {
-            let q = Vec3::from(mesh.vertices[(p.first + k) as usize].pos);
+        for q in mesh.corners(p).iter().map(|v| Vec3::from(v.pos)) {
             let (s, t) = (q.dot(u) / texel, q.dot(v) / texel);
             (s0, s1, t0, t1) = (s0.min(s), s1.max(s), t0.min(t), t1.max(t));
         }
@@ -197,9 +200,7 @@ pub struct Atlas {
 
 /// Polygons that get a lightmap: opaque-pass and glass geometry, not sky, not liquid.
 fn lightmapped(mesh: &LevelMesh, pi: usize) -> bool {
-    let p = &mesh.polys[pi];
-    let info = mesh.vertices[p.first as usize].info;
-    let mode = (info >> INFO_MODE_SHIFT) & 3;
+    let mode = mesh.vertices[mesh.polys[pi].first as usize].mode();
     mode != MODE_SKY && mode != MODE_LIQUID
 }
 
@@ -279,6 +280,30 @@ impl Atlas {
         self.charts.iter().map(|c| (c.w * c.h) as usize).sum()
     }
 
+    /// Charts as the shaders read them, three vec4 each: (u axis / texel, offset),
+    /// (v axis / texel, offset), (texel centre bounds).
+    pub(crate) fn push_charts(&self, out: &mut Vec<[f32; 4]>) {
+        let h = self.texel;
+        for c in &self.charts {
+            let [x, y] = c.off.map(|o| o as f32);
+            out.push(vec4(c.u / h, x - c.i0 as f32));
+            out.push(vec4(c.v / h, y - c.j0 as f32));
+            out.push([x + 0.5, y + 0.5, (c.off[0] + c.w) as f32 - 0.5, (c.off[1] + c.h) as f32 - 0.5]);
+        }
+    }
+
+    /// Chart of every atlas texel ([`NO_CHART`]: unused).
+    pub(crate) fn chart_map(&self) -> Vec<u32> {
+        let mut out = vec![NO_CHART; (self.width * self.height) as usize];
+        for (k, c) in self.charts.iter().enumerate() {
+            for y in c.off[1]..c.off[1] + c.h {
+                let row = (y * self.width + c.off[0]) as usize;
+                out[row..row + c.w as usize].fill(k as u32);
+            }
+        }
+        out
+    }
+
     /// Polygon key a chart was made for.
     pub fn key_of(&self, c: &Chart) -> u64 {
         self.keys[c.poly]
@@ -299,10 +324,10 @@ pub struct Texel {
 }
 
 fn poly2(mesh: &LevelMesh, c: &Chart) -> Vec<Vec2> {
-    let p = &mesh.polys[c.poly];
-    (p.first..p.first + p.count)
-        .map(|k| {
-            let q = Vec3::from(mesh.vertices[k as usize].pos);
+    mesh.corners(&mesh.polys[c.poly])
+        .iter()
+        .map(|v| {
+            let q = Vec3::from(v.pos);
             Vec2::new(q.dot(c.u), q.dot(c.v))
         })
         .collect()
@@ -463,8 +488,8 @@ fn blend_neighbours(level: &Level, pts: &[Vec<Vec2>]) -> Vec<Vec<usize>> {
             while k < seen.len() && seen.len() < 24 {
                 let a = seen[k];
                 k += 1;
-                for nb in level.cells[a].edges.iter().filter_map(|e| e.neighbor).map(|n| n as usize) {
-                    if nb >= pts.len() || seen.contains(&nb) || pts[nb].len() < 3 {
+                for nb in lights::neighbors(level, a) {
+                    if seen.contains(&nb) || pts[nb].len() < 3 {
                         continue;
                     }
                     let gap = (bounds[nb].0 - bounds[c].1).max(bounds[c].0 - bounds[nb].1).max(Vec2::ZERO).length();
@@ -723,7 +748,7 @@ pub(crate) fn extract_emitters(level: &Level, mesh: &LevelMesh, gt: &GiTex, fixt
             normal: Vec3::Y,
             radiance: f.color.map(|c| c * f.intensity / (r * r)),
             scale: 1.0,
-            light: f.light.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT),
+            light: light_index(level, f.light),
             cell: f.cell,
             area: std::f32::consts::PI * r * r,
             radius: r,
@@ -738,13 +763,13 @@ pub(crate) fn extract_emitters(level: &Level, mesh: &LevelMesh, gt: &GiTex, fixt
             break;
         }
         let v0 = &mesh.vertices[p.first as usize];
-        let mode = (v0.info >> INFO_MODE_SHIFT) & 3;
+        let mode = v0.mode();
         let kind = (p.key >> 24) & 0xff;
         // Glass copies duplicate their opaque middles.
         if mode == MODE_SKY || kind == 6 || p.count < 3 {
             continue;
         }
-        let verts: Vec<Vec3> = (p.first..p.first + p.count).map(|k| Vec3::from(mesh.vertices[k as usize].pos)).collect();
+        let verts: Vec<Vec3> = mesh.corners(p).iter().map(|v| v.pos.into()).collect();
         let (light, cell) = (v0.light, p.cell);
         if mode == MODE_LIQUID {
             // Up-facing surface of lava or an emissive medium.
@@ -779,7 +804,7 @@ pub(crate) fn extract_emitters(level: &Level, mesh: &LevelMesh, gt: &GiTex, fixt
             }
         }
         let Some(blobs) = layer.map(|l| &gt.blobs[l]).filter(|b| !b.is_empty()) else { continue };
-        let uvs: Vec<Vec2> = (p.first..p.first + p.count).map(|k| Vec2::from(mesh.vertices[k as usize].uv)).collect();
+        let uvs: Vec<Vec2> = mesh.corners(p).iter().map(|v| v.uv.into()).collect();
         for (quad, rad) in glow_quads(&verts, &uvs, p.normal, blobs).into_iter().take(MAX_EMITTERS - emitters.len()) {
             emitters.push(AreaEmitter::polygon(quad, p.normal, rad, light, cell, EmitterKind::Glow));
             stats.glows += 1;
@@ -889,9 +914,7 @@ impl Fit {
             .cells
             .iter()
             .zip(pts_of)
-            .map(|(c, pts)| {
-                pts.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), &p| (lo.min(lights::w3(p, c.floor_h as f32)), hi.max(lights::w3(p, c.ceil_h as f32))))
-            })
+            .map(|(c, pts)| lights::world_box(pts, c.floor_h as f32, c.ceil_h as f32))
             .collect();
         let reaches = |e: &AreaEmitter, c: usize| -> bool {
             let start = e.cell as usize;
@@ -1156,36 +1179,24 @@ impl GiScene {
             let kind = if e.sphere > 0.0 { 1u32 } else { 0 };
             let bits = kind | (e.verts.len() as u32) << 4 | vk << 8;
             vk += e.verts.len() as u32;
-            out.push([e.center.x, e.center.y, e.center.z, e.range]);
-            out.push([e.normal.x, e.normal.y, e.normal.z, f32::from_bits(bits)]);
+            out.push(vec4(e.center, e.range));
+            out.push(vec4(e.normal, f32::from_bits(bits)));
             // Guessed emitters light with a paler colour than they show (same luminance): a red
             // warning strip tints the room, it doesn't paint it red.
             let c = if e.trusted() { e.radiance } else { lights::mix3([lum(e.radiance); 3], e.radiance, LIGHT_SATURATION) };
             out.push([c[0] * e.scale, c[1] * e.scale, c[2] * e.scale, f32::from_bits(e.light)]);
             out.push([e.inv_ref, e.area, e.radius.max(e.sphere), e.sphere]);
         }
-        for e in &self.emitters {
-            for v in &e.verts {
-                out.push([v.x, v.y, v.z, 0.0]);
-            }
-        }
+        out.extend(self.emitters.iter().flat_map(|e| &e.verts).map(|&v| vec4(v, 0.0)));
         debug_assert_eq!(out.len(), vk as usize);
         let prim_base = out.len() as u32;
         for &t in prim_tris {
             let (a, chart) = self.tri_albedo.get(t as usize).copied().unwrap_or(([0.0; 3], NO_CHART));
-            let n = tri_normal(t);
             out.push([a[0], a[1], a[2], f32::from_bits(chart)]);
-            out.push([n.x, n.y, n.z, 0.0]);
+            out.push(vec4(tri_normal(t), 0.0));
         }
         let chart_base = out.len() as u32;
-        let h = self.atlas.texel;
-        for c in &self.atlas.charts {
-            let cx = c.off[0] as f32 - c.i0 as f32;
-            let cy = c.off[1] as f32 - c.j0 as f32;
-            out.push([c.u.x / h, c.u.y / h, c.u.z / h, cx]);
-            out.push([c.v.x / h, c.v.y / h, c.v.z / h, cy]);
-            out.push([c.off[0] as f32 + 0.5, c.off[1] as f32 + 0.5, (c.off[0] + c.w) as f32 - 0.5, (c.off[1] + c.h) as f32 - 0.5]);
-        }
+        self.atlas.push_charts(&mut out);
         if out.is_empty() {
             out.push([0.0; 4]);
         }

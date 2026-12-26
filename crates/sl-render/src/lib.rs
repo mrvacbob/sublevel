@@ -1139,20 +1139,18 @@ fn sky_material_layer(level: &Level, material_layer: &[Option<u32>]) -> Option<u
 }
 
 /// Floor and ceiling height of every cell.
-fn cell_heights(level: &Level) -> Vec<(i32, i32)> {
+pub(crate) fn cell_heights(level: &Level) -> Vec<(i32, i32)> {
     level.cells.iter().map(|c| (c.floor_h, c.ceil_h)).collect()
 }
 
 /// Per cell: whether its heights differ from `heights`, or a neighbour's do (walls join them).
-fn moved_cells(level: &Level, heights: &[(i32, i32)]) -> Vec<bool> {
+pub(crate) fn moved_cells(level: &Level, heights: &[(i32, i32)]) -> Vec<bool> {
     let mut moved = vec![false; level.cells.len()];
     for (c, cell) in level.cells.iter().enumerate() {
         if heights.get(c).is_some_and(|&h| h != (cell.floor_h, cell.ceil_h)) {
             moved[c] = true;
-            for nb in cell.edges.iter().filter_map(|e| e.neighbor) {
-                if let Some(x) = moved.get_mut(nb as usize) {
-                    *x = true;
-                }
+            for nb in lights::neighbors(level, c) {
+                moved[nb] = true;
             }
         }
     }

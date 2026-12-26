@@ -9,7 +9,7 @@
 //! layers would be needed or a skipped layer also holds a real occluder elsewhere. Moving
 //! platforms keep their rest-pose shadows.
 
-use crate::mesh::{INFO_ALPHA_TEST, INFO_BLEND, INFO_MODE_SHIFT, LevelMesh, MODE_SKY};
+use crate::mesh::{INFO_ALPHA_TEST, INFO_BLEND, LevelMesh, MODE_SKY};
 use crate::lights;
 use glam::Vec2;
 use sl_map::Level;
@@ -107,8 +107,7 @@ pub fn shadow_geometry(mesh: &LevelMesh, layers: &[u8], layer: u8) -> LayerGeome
         }
         for (k, tri) in mesh.indices[c.indices.start as usize..c.indices.end as usize].chunks_exact(3).enumerate() {
             let v = &mesh.vertices[tri[0] as usize];
-            let mode = (v.info >> INFO_MODE_SHIFT) & 3;
-            if mode == MODE_SKY || v.info & (INFO_ALPHA_TEST | INFO_BLEND) != 0 {
+            if v.mode() == MODE_SKY || v.info & (INFO_ALPHA_TEST | INFO_BLEND) != 0 {
                 continue;
             }
             for &i in tri {

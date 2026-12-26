@@ -42,6 +42,8 @@ pub const REACH_DEPTH: u32 = 3;
 pub const NO_PORTAL: u32 = u32::MAX;
 /// Emitter `light` value for "not animated".
 pub use crate::mesh::NO_LIGHT;
+pub(crate) use crate::mesh::cell_points;
+use crate::mesh::light_index;
 
 /// Inferred lights replace the camera fill light, which used to make even authored-black rooms
 /// readable near the player; the authored light is lifted by this much toward full before it
@@ -410,24 +412,27 @@ pub fn find_sun(sky: &Image) -> Sun {
     Sun { dir, color: mix3(norm_max(c), [1.0, 0.94, 0.82], 0.35), from_sky: true, found_elevation: found }
 }
 
-/// Mean colour of the upper half of the sky panorama, normalised and nudged cool.
-pub(crate) fn sky_ambient(sky: &Image) -> [f32; 3] {
+/// Sum of the linear colours in the upper half of a sky panorama, and how many texels that is.
+pub(crate) fn upper_half(sky: &Image) -> ([f64; 3], u32) {
     let lut = lut();
     let mut c = [0f64; 3];
-    let rows = (sky.height / 2).max(1);
-    for y in 0..rows {
-        for x in 0..sky.width {
-            let p = &sky.rgba[((y * sky.width + x) * 4) as usize..][..4];
-            for k in 0..3 {
-                c[k] += lut[p[k] as usize] as f64;
-            }
+    let texels = (sky.height / 2).max(1) * sky.width;
+    for p in sky.rgba.chunks_exact(4).take(texels as usize) {
+        for k in 0..3 {
+            c[k] += lut[p[k] as usize] as f64;
         }
     }
-    mix3(norm_max(c.map(|v| v as f32)), [0.72, 0.84, 1.0], 0.4)
+    (c, texels)
+}
+
+/// Mean colour of the upper half of the sky panorama, normalised and nudged cool.
+pub(crate) fn sky_ambient(sky: &Image) -> [f32; 3] {
+    mix3(norm_max(upper_half(sky).0.map(|v| v as f32)), [0.72, 0.84, 1.0], 0.4)
 }
 
 /// Contribution factor (without colour) of `e` at point `x` with normal `n`: windowed, softened
-/// inverse square, Lambert, emission lobe, strength. Mirrors `emitter_term` in `scene.wgsl`.
+/// inverse square, Lambert, emission lobe, strength. Mirrors the emitter loop of
+/// `inferred_light` in `scene.wgsl`.
 pub fn emitter_contrib(e: &Emitter, strength: f32, x: Vec3, n: Vec3) -> f32 {
     let d = e.pos - x;
     let d2 = d.length_squared();
@@ -461,16 +466,6 @@ pub fn portal_pass(pt: &Portal, x: Vec3, p: Vec3) -> bool {
     (-0.02..=1.02).contains(&t) && (-0.02..=1.02).contains(&s) && y >= pt.lo - 0.02 && y <= pt.hi + 0.02
 }
 
-pub(crate) fn cell_points(level: &Level, cell: &Cell) -> Vec<Vec2> {
-    cell.verts
-        .iter()
-        .map(|&v| {
-            let [x, y] = level.vertices.get(v as usize).copied().unwrap_or([0, 0]);
-            Vec2::new(x as f32, y as f32)
-        })
-        .collect()
-}
-
 /// Map xy (map units) and h to world.
 pub(crate) fn w3(p: Vec2, h: f32) -> Vec3 {
     let u = UNITS as f32;
@@ -489,6 +484,17 @@ pub(crate) fn centroid(pts: &[Vec2]) -> Vec2 {
 /// Bounding box (low corner, high corner).
 pub(crate) fn bounds(pts: impl IntoIterator<Item = Vec2>) -> (Vec2, Vec2) {
     pts.into_iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(lo, hi), p| (lo.min(p), hi.max(p)))
+}
+
+/// World-space box around a cell with footprint `pts` (map units) between two heights (inside out
+/// for an empty footprint).
+pub(crate) fn world_box(pts: &[Vec2], floor: f32, ceil: f32) -> (Vec3, Vec3) {
+    pts.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), &p| (lo.min(w3(p, floor)), hi.max(w3(p, ceil))))
+}
+
+/// Cells behind the portals of cell `c`.
+pub(crate) fn neighbors(level: &Level, c: usize) -> impl Iterator<Item = usize> + '_ {
+    level.cells[c].edges.iter().filter_map(|e| e.neighbor).map(|nb| nb as usize).filter(|&nb| nb < level.cells.len())
 }
 
 /// Twice the signed area of a polygon (positive when wound counter-clockwise).
@@ -718,10 +724,8 @@ fn sky_amounts(level: &Level, is_sky_cell: &[bool]) -> Vec<f32> {
     for amt in [0.5, 0.25] {
         let mut next = Vec::new();
         for &c in &frontier {
-            let cell = &level.cells[c];
-            for nb in cell.edges.iter().filter_map(|e| e.neighbor).map(|nb| nb as usize) {
-                let Some(nc) = level.cells.get(nb) else { continue };
-                let (lo, hi) = cell.opening(nc);
+            for nb in neighbors(level, c) {
+                let (lo, hi) = level.cells[c].opening(&level.cells[nb]);
                 if hi > lo && sky[nb] < amt {
                     sky[nb] = amt;
                     next.push(nb);
@@ -731,11 +735,6 @@ fn sky_amounts(level: &Level, is_sky_cell: &[bool]) -> Vec<f32> {
         frontier = next;
     }
     sky
-}
-
-/// The authored light an emitter animates with.
-fn anim_id(level: &Level, id: Option<u32>) -> u32 {
-    id.filter(|&l| (l as usize) < level.lights.len()).unwrap_or(NO_LIGHT)
 }
 
 /// Emitters the art asks for: glow-mask blobs, emissive surfaces and emissive liquids.
@@ -794,7 +793,7 @@ fn art_emitters(level: &Level, textures: &LevelTextures, pts_of: &[Vec<Vec2>], s
                         strength: s0,
                         soft2: (0.25 + 0.5 * size).powi(2),
                         lobe: normal * 0.7,
-                        light: anim_id(level, sg.s.light),
+                        light: light_index(level, sg.s.light),
                         cell: ci as u32,
                         kind: EmitterKind::Fixture,
                         min_strength: 0.3 * s0,
@@ -818,7 +817,7 @@ fn art_emitters(level: &Level, textures: &LevelTextures, pts_of: &[Vec<Vec2>], s
                 strength: s0,
                 soft2: (0.5 + 0.3 * area.sqrt()).powi(2),
                 lobe: Vec3::Y * 0.6,
-                light: anim_id(level, cell.floor.light),
+                light: light_index(level, cell.floor.light),
                 cell: ci as u32,
                 kind: EmitterKind::Liquid,
                 min_strength: 0.7 * s0,
@@ -1004,7 +1003,7 @@ impl Solver<'_> {
                     strength: 1.0,
                     soft2: (0.5 * drop + 0.25 * spacing / u).powi(2),
                     lobe: Vec3::NEG_Y * 0.85,
-                    light: anim_id(self.level, cell.ceiling.light.or(cell.floor.light)),
+                    light: light_index(self.level, cell.ceiling.light.or(cell.floor.light)),
                     cell: c as u32,
                     kind: EmitterKind::Fill,
                     min_strength: 0.0,
@@ -1042,8 +1041,8 @@ impl Solver<'_> {
                 let c = members[k];
                 k += 1;
                 let cell = &cells[c];
-                for nb in cell.edges.iter().filter_map(|ed| ed.neighbor).map(|n| n as usize) {
-                    let Some(nc) = cells.get(nb) else { continue };
+                for nb in neighbors(self.level, c) {
+                    let nc = &cells[nb];
                     let same = (nc.floor_h - cell.floor_h).abs() <= 128 && (nc.ceil_h - cell.ceil_h).abs() <= 128;
                     if needs[nb] && same && (target[nb] - target[c]).abs() <= 0.2 && is_sky_cell[nb] == is_sky_cell[c] {
                         needs[nb] = false;

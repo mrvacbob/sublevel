@@ -15,9 +15,9 @@ use glam::Vec3;
 use sl_map::Level;
 use wgpu::util::DeviceExt;
 
-use crate::gi::{self, GiTex, Texel};
+use crate::gi::{self, GiTex, Texel, vec4};
 use crate::mesh::{LevelMesh, Vertex};
-use crate::pt::{self, PtScene, PtStats, vec4};
+use crate::pt::{self, PtScene, PtStats};
 use crate::rt::{self, RayScene};
 use crate::{Camera, DEPTH_FORMAT, HDR_FORMAT, Renderer};
 
@@ -288,19 +288,6 @@ fn texel_words(t: &Texel, chart: u32) -> [[f32; 4]; 2] {
     [vec4(t.pos, f32::from_bits(chart | inner)), [f32::from_bits(t.cell), f32::from_bits(t.index), n[0], n[1]]]
 }
 
-/// Chart of every atlas texel.
-fn chart_map(scene: &PtScene) -> Vec<u32> {
-    let a = &scene.atlas;
-    let mut out = vec![0; (a.width * a.height) as usize];
-    for (k, c) in a.charts.iter().enumerate() {
-        for y in c.off[1]..c.off[1] + c.h {
-            let s = (y * a.width + c.off[0]) as usize;
-            out[s..s + c.w as usize].fill(k as u32);
-        }
-    }
-    out
-}
-
 /// Layouts of bind group 0 of the compute passes, and of group 3 of the raster passes (the same plus
 /// the exposure).
 fn common_bgls(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::BindGroupLayout) {
@@ -459,7 +446,7 @@ impl PtGpu {
             return None;
         }
         let (vbuf, ibuf) = Renderer::geometry_buffers(device, &mesh);
-        let charts = chart_map(&scene);
+        let charts = scene.atlas.chart_map();
         let mut words: Vec<[f32; 4]> = scene.texels.iter().flat_map(|t| texel_words(t, charts[t.index as usize])).collect();
         if words.is_empty() {
             words.resize(2, [0.0; 4]);
@@ -538,7 +525,7 @@ impl PtGpu {
             targets: None,
             bases,
             cell_texels,
-            heights: pt::heights(level),
+            heights: crate::cell_heights(level),
             cursor: 0,
             visible_cursor: 0,
             show: std::env::var("SL_PT_SHOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
@@ -587,16 +574,8 @@ impl PtGpu {
     pub fn set_geometry(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, level: &Level, mut mesh: LevelMesh, gt: &GiTex) {
         self.scene.atlas.assign(&mut mesh);
         (self.vbuf, self.ibuf) = Renderer::geometry_buffers(device, &mesh);
-        let now = pt::heights(level);
-        let mut changed = vec![false; now.len()];
-        for c in 0..now.len() {
-            if self.heights.get(c).is_some_and(|&h| h != now[c]) {
-                changed[c] = true;
-                for nb in pt::neighbors(level, c) {
-                    changed[nb] = true;
-                }
-            }
-        }
+        let now = crate::cell_heights(level);
+        let changed = crate::moved_cells(level, &self.heights);
         self.scene.move_lights(&self.heights, &now);
         let (parts, portals) = self.scene.ray_geometry(level, &mesh);
         if let Some(ray) = rt::build_parts(device, queue, parts) {

@@ -12,6 +12,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use sl_map::{CellId, Level, UNITS};
 
+use crate::lights::lum;
 use crate::mesh::{light_index, map_to_world};
 use crate::textures::{Image, decode_png, linear_to_srgb, srgb_to_linear, unorm8};
 
@@ -86,14 +87,14 @@ fn load_sprite(base: &Path, rel: &str) -> Result<Image, String> {
 }
 
 /// The lit part of a sprite that belongs to a light: bright, or bright and strongly coloured
-/// (the test `sl-import` uses to find lamps). A sprite with hardly any such texels gets its
+/// (looser than the lamp test of `sl-import`, which looks at wall textures). A sprite with hardly any such texels gets its
 /// brightest tenth.
 fn lit_mask(img: &Image) -> Vec<u8> {
     let stats = |p: &[u8]| {
         let [r, g, b] = [p[0], p[1], p[2]].map(|v| v as f32 / 255.0);
         let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
         let sat = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
-        (mx, sat, 0.2126 * r + 0.7152 * g + 0.0722 * b)
+        (mx, sat, lum([r, g, b]))
     };
     let opaque = |p: &[u8]| p[3] >= 128;
     let mut mask: Vec<u8> = img
