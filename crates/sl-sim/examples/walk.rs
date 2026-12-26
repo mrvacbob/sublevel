@@ -7,14 +7,11 @@
 //! stopped. Asserts the walker never leaves its cell, sinks through a floor, or goes NaN.
 use glam::DVec2 as V;
 use sl_map::{Cell, CellId, Level, Platform, SwitchKind, TriggerEffect, UNITS};
-use sl_sim::{CLIMB, EYE, HEIGHT, Input, R, REACH, Rules, SWIM_DEPTH, USE_REACH, Walker, cell_centroid, surface};
+use sl_sim::{CLIMB, EYE, HEIGHT, Input, R, REACH, Rules, SWIM_DEPTH, USE_REACH, Walker, cell_centroid, edge, surface};
 use std::collections::BinaryHeap;
 
 const U: f64 = UNITS as f64;
 
-fn pt(l: &Level, id: u32) -> V {
-    V::from_array(l.vertices[id as usize].map(f64::from))
-}
 fn centroid(l: &Level, c: CellId) -> V {
     cell_centroid(l, &l.cells[c as usize])
 }
@@ -29,15 +26,15 @@ fn leaves_room(c: &Cell, p: &Platform) -> bool {
 /// (a, b, neighbour) for every portal edge of `c`.
 fn portals(l: &Level, c: CellId) -> Vec<(V, V, CellId)> {
     let cell = &l.cells[c as usize];
-    let n = cell.verts.len();
-    (0..n)
+    (0..cell.verts.len())
         .filter_map(|i| {
             let nb = cell.edges[i].neighbor?;
             // `blocks` portals are solid to the walker (see sl_sim::segments).
             if cell.edges[i].blocks {
                 return None;
             }
-            Some((pt(l, cell.verts[i]), pt(l, cell.verts[(i + 1) % n]), nb))
+            let (a, b) = edge(l, cell, i);
+            Some((a, b, nb))
         })
         .collect()
 }
@@ -172,7 +169,6 @@ fn operators(l: &Level, p: Option<CellId>, df: &[f64], tried: &[CellId]) -> Vec<
         {
             out.push(Operator { cell: ci, wall: None, pressing: 0, spent: 0 });
         }
-        let n = c.verts.len();
         for (i, e) in c.edges.iter().enumerate() {
             let Some(sw) = e.switch else { continue };
             let hit = match sw.kind {
@@ -181,7 +177,7 @@ fn operators(l: &Level, p: Option<CellId>, df: &[f64], tried: &[CellId]) -> Vec<
                 _ => false,
             };
             if let (true, Some(stand)) = (hit, stands(ci)) {
-                out.push(Operator { cell: stand, wall: Some((pt(l, c.verts[i]), pt(l, c.verts[(i + 1) % n]))), pressing: 0, spent: 0 });
+                out.push(Operator { cell: stand, wall: Some(edge(l, c, i)), pressing: 0, spent: 0 });
             }
         }
     }
@@ -446,9 +442,8 @@ fn walk(level: &Level, goal: CellId, strict: bool) -> Run {
         let c = &l.cells[w.cell as usize];
         assert!(w.xy.is_finite() && w.feet.is_finite(), "NaN at tick {tick}");
         assert!(w.feet >= c.floor_h as f64 - 1., "below floor in cell {}", w.cell);
-        let n = c.verts.len();
-        for i in 0..n {
-            let (a, b) = (pt(&l, c.verts[i]), pt(&l, c.verts[(i + 1) % n]));
+        for i in 0..c.verts.len() {
+            let (a, b) = edge(&l, c, i);
             let len = a.distance(b);
             if len > 1. {
                 assert!((b - a).perp_dot(w.xy - a) / len > -1., "left cell {} at {:?}", w.cell, w.xy / U);

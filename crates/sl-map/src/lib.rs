@@ -391,6 +391,13 @@ impl Level {
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("level serialises")
     }
+
+    /// The end points of edge `i` of `cell`, in winding order. Panics on an index out of range, which
+    /// a level that passed validation does not have.
+    pub fn edge_points(&self, cell: &Cell, i: usize) -> ([i32; 2], [i32; 2]) {
+        let point = |k: usize| self.vertices[cell.verts[k % cell.verts.len()] as usize];
+        (point(i), point(i + 1))
+    }
 }
 
 impl Cell {

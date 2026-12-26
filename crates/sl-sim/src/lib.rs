@@ -11,8 +11,7 @@ mod tests;
 use glam::DVec2 as V;
 use sl_map::{CellId, Level, LightAnim, UNITS};
 
-use geom::roof;
-pub use geom::{cell_centroid, surface};
+pub use geom::{cell_centroid, edge, roof, surface};
 use platforms::Motor;
 use swim::Climb;
 use switches::Site;

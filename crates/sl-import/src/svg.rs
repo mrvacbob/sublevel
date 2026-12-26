@@ -45,10 +45,9 @@ pub fn to_svg(level: &Level) -> String {
         let _ = writeln!(s, "<polygon points=\"{}\" fill=\"{fill}\" stroke=\"none\"/>", pts.join(" "));
     }
     for c in &level.cells {
-        let n = c.verts.len();
         for (i, e) in c.edges.iter().enumerate() {
-            let (ax, ay) = tx(level.vertices[c.verts[i] as usize]);
-            let (bx, by) = tx(level.vertices[c.verts[(i + 1) % n] as usize]);
+            let (a, b) = level.edge_points(c, i);
+            let ((ax, ay), (bx, by)) = (tx(a), tx(b));
             let (col, wd) = if e.neighbor.is_none() { ("#e8c060", 1.2) } else { ("#335", 0.3) };
             let _ = writeln!(s, "<line x1=\"{ax:.1}\" y1=\"{ay:.1}\" x2=\"{bx:.1}\" y2=\"{by:.1}\" stroke=\"{col}\" stroke-width=\"{wd}\"/>");
         }

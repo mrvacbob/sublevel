@@ -2,7 +2,7 @@
 use glam::DVec2 as V;
 use sl_map::{CellId, Level, Switch, SwitchKind, TriggerEffect};
 
-use crate::geom::{heading, nearest};
+use crate::geom::{heading, nearest, point};
 use crate::platforms::HOLD_SWITCH;
 use crate::{R, Rules, U, Walker};
 
@@ -34,7 +34,7 @@ pub(crate) fn sites(l: &Level) -> (Vec<Site>, Vec<Vec<usize>>) {
                 continue;
             };
             sites_in[ci].push(sites.len());
-            sites.push(Site { cell: ci as CellId, a: V::from_array(a.map(f64::from)), b: V::from_array(b.map(f64::from)), switch, touching: false });
+            sites.push(Site { cell: ci as CellId, a: point(a), b: point(b), switch, touching: false });
         }
     }
     (sites, sites_in)

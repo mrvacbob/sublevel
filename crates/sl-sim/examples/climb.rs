@@ -3,9 +3,8 @@
 //! For every edge from deep liquid to a bank standing above the surface but within climbing
 //! height, starts a swimmer in the pool cell, holds jump while pushing at the bank, and reports
 //! whether it got out.
-use glam::DVec2 as V;
 use sl_map::{Level, UNITS};
-use sl_sim::{CLIMB, DT, EYE, HEIGHT, Input, R, SWIM_DEPTH, Walker, cell_centroid, surface};
+use sl_sim::{CLIMB, DT, EYE, HEIGHT, Input, R, SWIM_DEPTH, Walker, cell_centroid, edge, surface};
 
 const U: f64 = UNITS as f64;
 
@@ -16,13 +15,11 @@ fn main() {
         let (mut out, mut failed, mut rim) = (Vec::new(), Vec::new(), 0);
         for (id, c) in level.cells.iter().enumerate() {
             let Some(water) = surface(&level, c).filter(|s| s - c.floor_h as f64 > SWIM_DEPTH) else { continue };
-            let n = c.verts.len();
             for (i, e) in c.edges.iter().enumerate() {
                 let Some(to) = e.neighbor.filter(|_| !e.blocks) else { continue };
                 let bank = &level.cells[to as usize];
                 let top = bank.floor_h as f64;
-                let pt = |k: usize| V::from_array(level.vertices[c.verts[k % n] as usize].map(f64::from));
-                let (a, b) = (pt(i), pt(i + 1));
+                let (a, b) = edge(&level, c, i);
                 let (lo, hi) = c.opening(bank);
                 // Still platforms only, and an opening a body fits through.
                 if top <= water || top > water + CLIMB || ((hi - lo) as f64) < HEIGHT || a.distance(b) < 2. * R || c.platform.is_some() || bank.platform.is_some() {

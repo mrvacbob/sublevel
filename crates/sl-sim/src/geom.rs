@@ -1,9 +1,16 @@
 //! Small geometry helpers over the level: points in map XY, cell heights and edges.
 use glam::DVec2 as V;
-use sl_map::{Cell, CellId, Level, SurfaceMode, VertexId};
+use sl_map::{Cell, CellId, Level, SurfaceMode};
 
-pub(crate) fn vertex(l: &Level, v: VertexId) -> V {
-    V::from_array(l.vertices[v as usize].map(f64::from))
+/// A map XY position as a vector.
+pub(crate) fn point(p: [i32; 2]) -> V {
+    V::from_array(p.map(f64::from))
+}
+
+/// The end points of edge `i` of `c` (cells wind counter-clockwise).
+pub fn edge(l: &Level, c: &Cell, i: usize) -> (V, V) {
+    let (a, b) = l.edge_points(c, i);
+    (point(a), point(b))
 }
 
 /// Unit vector for a view yaw (0 = +X, toward +Y).
@@ -17,7 +24,7 @@ pub(crate) fn inward(a: V, b: V) -> V {
 }
 
 /// Ceiling height for collision: a sky is no ceiling.
-pub(crate) fn roof(c: &Cell) -> f64 {
+pub fn roof(c: &Cell) -> f64 {
     if c.ceiling.mode == SurfaceMode::Sky {
         f64::INFINITY
     } else {
@@ -27,10 +34,10 @@ pub(crate) fn roof(c: &Cell) -> f64 {
 
 /// The edges of `c` as segments, with the cell one can walk into through each.
 pub(crate) fn segments<'a>(l: &'a Level, c: &'a Cell) -> impl Iterator<Item = (V, V, Option<CellId>)> + 'a {
-    let point = |i: usize| vertex(l, c.verts[i % c.verts.len()]);
     c.edges.iter().enumerate().map(move |(i, e)| {
+        let (a, b) = edge(l, c, i);
         // A `blocks` portal (observation window, forcefield) is see-through but solid.
-        (point(i), point(i + 1), if e.blocks { None } else { e.neighbor })
+        (a, b, if e.blocks { None } else { e.neighbor })
     })
 }
 
@@ -49,5 +56,5 @@ pub(crate) fn nearest(p: V, a: V, b: V) -> V {
 /// Centre of a cell: the mean of its vertices (cells are convex).
 pub fn cell_centroid(l: &Level, c: &Cell) -> V {
     let n = c.verts.len().max(1) as f64;
-    c.verts.iter().filter_map(|&v| l.vertices.get(v as usize)).fold(V::ZERO, |a, p| a + V::from_array(p.map(f64::from))) / n
+    c.verts.iter().filter_map(|&v| l.vertices.get(v as usize)).fold(V::ZERO, |a, &p| a + point(p)) / n
 }

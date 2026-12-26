@@ -1018,10 +1018,8 @@ fn inside(level: &Level, cell: usize, x: i64, y: i64) -> bool {
 /// Point-in-cell with every edge's cross product required to be at least `min`.
 fn inside_by(level: &Level, cell: usize, x: i64, y: i64, min: i64) -> bool {
     let c = &level.cells[cell];
-    let n = c.verts.len();
-    (0..n).all(|i| {
-        let a = level.vertices[c.verts[i] as usize];
-        let b = level.vertices[c.verts[(i + 1) % n] as usize];
+    (0..c.verts.len()).all(|i| {
+        let (a, b) = level.edge_points(c, i);
         (b[0] as i64 - a[0] as i64) * (y - a[1] as i64) - (b[1] as i64 - a[1] as i64) * (x - a[0] as i64) >= min
     })
 }

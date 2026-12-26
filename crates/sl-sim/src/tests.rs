@@ -2,7 +2,7 @@ use glam::DVec2 as V;
 use sl_map::{Cell, CellId, Level, Platform, Switch, SwitchKind, SurfaceMode, TriggerEffect};
 
 use super::*;
-use crate::geom::{segments, vertex};
+use crate::geom::segments;
 fn hangar() -> Level {
     Level::from_json(include_str!("../../../levels/hangar.json")).unwrap()
 }
@@ -204,10 +204,7 @@ fn manual_platform_ignores_stepping_and_obeys_switch_and_trigger() {
     let n = c.edges.len();
     let e = (0..n).find(|&i| c.edges[i].neighbor.is_none()).unwrap();
     c.edges[e].switch = Some(Switch { kind: SwitchKind::Platform, target: id });
-    let (a, b) = {
-        let c = &l.cells[id as usize];
-        (vertex(&l, c.verts[e]), vertex(&l, c.verts[(e + 1) % n]))
-    };
+    let (a, b) = edge(&l, &l.cells[id as usize], e);
     let mid = (a + b) / 2.;
     let mut w = Walker::new(&l, id, [mid.x, mid.y, EYE]);
     w.rules = Rules::Strict;

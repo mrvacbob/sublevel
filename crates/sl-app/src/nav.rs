@@ -3,15 +3,11 @@
 
 use std::collections::VecDeque;
 
-use sl_map::{Cell, CellId, Level, SurfaceMode, UNITS};
+use sl_map::{Cell, CellId, Level, UNITS};
+use sl_sim::roof;
 
 /// Keep the camera this far from floors, ceilings and solid walls (map units).
 pub const MARGIN: f64 = UNITS as f64 * 0.08;
-
-fn vert(level: &Level, id: u32) -> [f64; 2] {
-    let [x, y] = level.vertices[id as usize];
-    [x as f64, y as f64]
-}
 
 fn cross(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
@@ -19,7 +15,8 @@ fn cross(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 
 /// The ends of edge `i` of a cell.
 fn edge(level: &Level, c: &Cell, i: usize) -> ([f64; 2], [f64; 2]) {
-    (vert(level, c.verts[i]), vert(level, c.verts[(i + 1) % c.verts.len()]))
+    let (a, b) = sl_sim::edge(level, c, i);
+    (a.to_array(), b.to_array())
 }
 
 /// Length of a->b, never zero.
@@ -32,18 +29,13 @@ fn side(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
     cross(a, b, p) / length(a, b)
 }
 
-/// For movement, a sky ceiling has no height: the fly camera may rise through it (staying in
-/// the cell's footprint) and cross portals between sky cells up there.
-fn ceiling_for_movement(c: &Cell) -> f64 {
-    if c.ceiling.mode == SurfaceMode::Sky { f64::INFINITY } else { c.ceil_h as f64 }
-}
-
 /// Vertical opening between two cells for movement: `sl_map::Cell::opening`, except that sky
-/// ceilings do not limit it (see `ceiling_for_movement`).
+/// ceilings do not limit it (see `roof`): the fly camera may rise through one (staying in the
+/// cell's footprint) and cross portals between sky cells up there.
 fn opening(level: &Level, a: CellId, b: CellId) -> (f64, f64) {
     let (ca, cb) = (&level.cells[a as usize], &level.cells[b as usize]);
     let (lo, _) = ca.opening(cb);
-    (lo as f64, ceiling_for_movement(ca).min(ceiling_for_movement(cb)))
+    (lo as f64, roof(ca).min(roof(cb)))
 }
 
 /// Whether an eye at height `h` passes from `a` into `b`.
@@ -122,7 +114,7 @@ pub fn fly(level: &Level, cell: CellId, from: [f64; 3], to: [f64; 3]) -> (CellId
 /// Clamp an eye height to a cell's vertical extent.
 pub fn clamp_height(level: &Level, cell: CellId, h: f64) -> f64 {
     let c = &level.cells[cell as usize];
-    let (lo, hi) = (c.floor_h as f64 + MARGIN, ceiling_for_movement(c) - MARGIN);
+    let (lo, hi) = (c.floor_h as f64 + MARGIN, roof(c) - MARGIN);
     if lo > hi { (lo + hi) * 0.5 } else { h.clamp(lo, hi) }
 }
 

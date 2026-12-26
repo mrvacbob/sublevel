@@ -45,9 +45,7 @@ fn f16_to_f32(h: u16) -> f32 {
 }
 
 fn linear_to_srgb8(c: f32) -> u8 {
-    let c = if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 };
-    let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
-    (s * 255.0 + 0.5) as u8
+    if c.is_finite() { sl_render::textures::linear_to_srgb(c) } else { 0 }
 }
 
 pub fn write_png(path: &Path, (w, h): (u32, u32), color: png::ColorType, depth: png::BitDepth, data: &[u8], srgb: bool) -> Result<(), String> {
