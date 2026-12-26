@@ -10,15 +10,7 @@ struct GiLit {
 };
 
 fn gi_light(cell: u32, x: vec3<f32>, ng: vec3<f32>, nm: vec3<f32>, lm: vec2<f32>, dx: vec3<f32>, dy: vec3<f32>, shadows: bool) -> GiLit {
-    var o: GiLit;
-    o.direct = vec3<f32>(0.0);
-    o.indirect = vec3<f32>(0.0);
-    o.key = KEY_DIR;
-    o.key_i = 0.0;
-    o.band_sum = false;
-    o.floor_k = 1.0;
-    return o;
+    return GiLit(vec3<f32>(0.0), vec3<f32>(0.0), KEY_DIR, 0.0, false, 1.0);
 }
 
 const GI_BAND_SOFT: f32 = 0.22;
-// Least light, as a share of the authored light at the same spot.

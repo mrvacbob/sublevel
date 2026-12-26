@@ -24,7 +24,7 @@ struct GiParams {
     offs: vec4<u32>,
     // Scene shader only (scene_gi.wgsl), except w (exposure on the emitters).
     style: vec4<f32>,
-    // Scene shader only: x display exposure, y ambient occlusion on (0/1).
+    // Scene shader only: x display exposure, y ambient occlusion on (0/1), z show it (debug).
     post: vec4<f32>,
 };
 
@@ -55,7 +55,7 @@ struct GiFrame {
 @group(0) @binding(14) var<storage, read_write> acc_n: array<u32>;
 // Emitters (4 vec4), emitter vertices, primitives (2 vec4), charts (3 vec4).
 @group(0) @binding(5) var<storage, read> geo: array<vec4<f32>>;
-// Per cell (first, count, ray mask, sky), then list entries.
+// Per cell (first, count, ray mask, sky | hard count << 8), then list entries.
 @group(0) @binding(6) var<storage, read> lists: array<u32>;
 @group(0) @binding(7) var lm_d: texture_2d<f32>;
 @group(0) @binding(8) var lm_i: texture_2d<f32>;
@@ -69,7 +69,7 @@ struct GiFrame {
 
 const PI: f32 = 3.14159265;
 const MAX_LIST: u32 = 64u;
-// Saturation kept in sky light (`LIGHT_SATURATION` in gi.rs).
+// Saturation kept in sky light.
 const SKY_SATURATION: f32 = 0.12;
 // Bounce hits closer than this (world units) occlude.
 const AO_RADIUS: f32 = 0.8;
@@ -99,6 +99,11 @@ fn rnd() -> f32 {
 
 fn lum3(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// A unit vector perpendicular to `w`.
+fn tangent(w: vec3<f32>) -> vec3<f32> {
+    return normalize(select(cross(w, vec3<f32>(0.0, 1.0, 0.0)), cross(w, vec3<f32>(1.0, 0.0, 0.0)), abs(w.y) > 0.9));
 }
 
 fn shadow(o: vec3<f32>, d: vec3<f32>, tmax: f32, mask: u32) -> f32 {
@@ -199,7 +204,7 @@ fn emitter_point(eb: u32, x: vec3<f32>) -> vec3<f32> {
     if (bits & 15u) == 1u {
         // Disc facing x.
         let w = normalize(x - e0.xyz);
-        let t = normalize(select(cross(w, vec3<f32>(0.0, 1.0, 0.0)), cross(w, vec3<f32>(1.0, 0.0, 0.0)), abs(w.y) > 0.9));
+        let t = tangent(w);
         let b = cross(w, t);
         let r = e3.w * sqrt(r1);
         let ph = 2.0 * PI * r2;
@@ -222,6 +227,16 @@ fn emitter_point(eb: u32, x: vec3<f32>) -> vec3<f32> {
     let b1 = 1.0 - su;
     let b2 = r3 * su;
     return v0 * (1.0 - b1 - b2) + geo[first + k].xyz * b1 + geo[first + k + 1u].xyz * b2;
+}
+
+// Light of luminance `l` in the colour of emitter `eb`, if one shadow ray from `o` to a random
+// point on it (as seen from `x`) gets through.
+fn sampled_light(eb: u32, x: vec3<f32>, o: vec3<f32>, l: f32, mask: u32) -> vec3<f32> {
+    let dv = emitter_point(eb, x) - o;
+    let dist = length(dv);
+    let vis = shadow(o, dv / max(dist, 1e-6), dist - 0.003, mask);
+    let color = geo[eb + 2u].rgb;
+    return color * (l / max(lum3(color), 1e-6)) * vis;
 }
 
 // ---- Sky and lightmap lookups ------------------------------------------------------------------
@@ -297,14 +312,14 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     let x = t0.xyz + ju * (rnd() - 0.5) + jv * (rnd() - 0.5);
     let o = x + n * 0.004;
     let ncell = arrayLength(&lists) / 4u;
-    let ch = lists[min(cell, ncell - 1u) * 4u];
-    let first = ch;
-    let cnt = min(lists[min(cell, ncell - 1u) * 4u + 1u], MAX_LIST);
-    let mask = lists[min(cell, ncell - 1u) * 4u + 2u];
-    let npix = min(lists[min(cell, ncell - 1u) * 4u + 3u] >> 8u, cnt);
+    let cl = min(cell, ncell - 1u) * 4u;
+    let first = lists[cl];
+    let cnt = min(lists[cl + 1u], MAX_LIST);
+    let mask = lists[cl + 2u];
+    let npix = min(lists[cl + 3u] >> 8u, cnt);
 
     // Direct: exact unshadowed light per emitter, visibility sampled.
-    var lumk: array<f32, 64>;
+    var lumk: array<f32, MAX_LIST>;
     var tot = 0.0;
     var head = 0.0;
     for (var i = 0u; i < cnt; i++) {
@@ -321,23 +336,14 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     // Hard emitters: one shadow ray each (they are small, so that is close to exact).
     var hard = vec3<f32>(0.0);
     for (var i = 0u; i < npix; i++) {
-        if lumk[i] <= 0.0 {
-            continue;
+        if lumk[i] > 0.0 {
+            hard += sampled_light(lists[first + i] * 4u, x, o, lumk[i], mask);
         }
-        let eb = lists[first + i] * 4u;
-        let y = emitter_point(eb, x);
-        let dv = y - o;
-        let dist = length(dv);
-        let vis = shadow(o, dv / max(dist, 1e-6), dist - 0.003, mask);
-        let e2 = geo[eb + 2u];
-        hard += e2.rgb * (lumk[i] / max(lum3(e2.rgb), 1e-6)) * vis;
     }
     // Soft emitters: the strongest get one shadow ray each (no selection noise: fully lit texels
-    // come out exact); one more ray samples the rest by their light.
+    // come out exact) and are marked done (-1); one more ray samples the rest by their light.
     var direct = vec3<f32>(0.0);
     if tot > 1e-6 {
-        var used0 = 0u;
-        var used1 = 0u;
         let ns = max(F.ns, 1u);
         let soft = cnt - npix;
         let m = select(ns - 1u, soft, soft <= ns);
@@ -346,8 +352,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
             var bi = 0u;
             var bl = -1.0;
             for (var i = npix; i < cnt; i++) {
-                let bit = select(used0 & (1u << i), used1 & (1u << (i - 32u)), i >= 32u);
-                if bit == 0u && lumk[i] > bl {
+                if lumk[i] > bl {
                     bl = lumk[i];
                     bi = i;
                 }
@@ -355,27 +360,16 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
             if bl <= 0.0 {
                 break;
             }
-            if bi < 32u {
-                used0 |= 1u << bi;
-            } else {
-                used1 |= 1u << (bi - 32u);
-            }
+            lumk[bi] = -1.0;
             rest -= bl;
-            let eb = lists[first + bi] * 4u;
-            let y = emitter_point(eb, x);
-            let dv = y - o;
-            let dist = length(dv);
-            let vis = shadow(o, dv / max(dist, 1e-6), dist - 0.003, mask);
-            let e2 = geo[eb + 2u];
-            direct += e2.rgb * (bl / max(lum3(e2.rgb), 1e-6)) * vis;
+            direct += sampled_light(lists[first + bi] * 4u, x, o, bl, mask);
         }
         if soft > m && rest > 1e-3 * tot {
             var r = rnd() * rest;
             var i = npix;
             var last = npix;
             for (; i < cnt; i++) {
-                let bit = select(used0 & (1u << i), used1 & (1u << (i - 32u)), i >= 32u);
-                if bit != 0u {
+                if lumk[i] < 0.0 {
                     continue;
                 }
                 last = i;
@@ -384,13 +378,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
                 }
                 r -= lumk[i];
             }
-            let eb = lists[first + select(last, i, i < cnt)] * 4u;
-            let y = emitter_point(eb, x);
-            let dv = y - o;
-            let dist = length(dv);
-            let vis = shadow(o, dv / max(dist, 1e-6), dist - 0.003, mask);
-            let e2 = geo[eb + 2u];
-            direct += e2.rgb * (rest / max(lum3(e2.rgb), 1e-6)) * vis;
+            direct += sampled_light(lists[first + select(last, i, i < cnt)] * 4u, x, o, rest, mask);
         }
     }
 
@@ -406,7 +394,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     // Bounce, and ambient occlusion from the bounce rays' hit distances.
     var ind = vec3<f32>(0.0);
     var ao = 0.0;
-    let tb = normalize(select(cross(n, vec3<f32>(0.0, 1.0, 0.0)), cross(n, vec3<f32>(1.0, 0.0, 0.0)), abs(n.y) > 0.9));
+    let tb = tangent(n);
     let bb = cross(n, tb);
     for (var b = 0u; b < F.nb; b++) {
         let r1 = rnd();
@@ -447,7 +435,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     let old_x = unpack4(acc_x[idx]);
     let cnt0 = acc_n[ti];
     let a = max(1.0 / f32(cnt0 + 1u), bitcast<f32>(F.alpha_min));
-    // style.w: exposure on the emitters (see `GiGpu::calibrate`); the per-pixel head stays
+    // style.w: exposure on the emitters (see `GiGpu::calibrate_gain`); the per-pixel head stays
     // unscaled, so the scene shader's visible fraction carries it.
     acc_d[idx] = pack4(mix(old_d, vec4<f32>(direct * P.style.w, sunv), a));
     acc_i[idx] = pack4(mix(old_i, vec4<f32>(ind, head), a));
@@ -505,4 +493,3 @@ fn publish(@builtin(global_invocation_id) gid: vec3<u32>) {
     pub_i[idx] = pack4(si / sw);
     pub_x[idx] = pack4(sx / sw);
 }
-
