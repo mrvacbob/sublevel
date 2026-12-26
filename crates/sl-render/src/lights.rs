@@ -705,10 +705,10 @@ fn base_factor(sky: f32, sun: Option<&Sun>, sky_scale: f32, n: Vec3) -> f32 {
     let mut f = amb * (0.7 + 0.3 * n.dot(Vec3::from(KEY_DIR)));
     if sky > 0.0 {
         f += sky * SKY_K * sky_scale * (0.75 + 0.25 * n.y);
-        if sky >= 0.999 {
-            if let Some(s) = sun {
-                f += SUN_K * sky_scale * n.dot(s.dir).max(0.0);
-            }
+        if sky >= 0.999
+            && let Some(s) = sun
+        {
+            f += SUN_K * sky_scale * n.dot(s.dir).max(0.0);
         }
     }
     f

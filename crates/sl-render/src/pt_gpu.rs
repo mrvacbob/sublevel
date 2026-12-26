@@ -383,7 +383,7 @@ impl PtGpu {
         let ray = rt::build_parts(device, queue, parts)?;
         let (geo, bases) = scene.geo_words(&mesh, gt, &ray.prim_tris, &portals);
         let cell_words = scene.cell_words();
-        let max_bind = lim.max_buffer_size.min(lim.max_storage_buffer_binding_size as u64);
+        let max_bind = lim.max_buffer_size.min(lim.max_storage_buffer_binding_size);
         let atlas_texels = scene.atlas.width as u64 * scene.atlas.height as u64;
         if (geo.len() as u64 * 16).max(cell_words.len() as u64 * 4).max(atlas_texels * 16).max(scene.texels.len() as u64 * 32) > max_bind {
             eprintln!("traced lights off: level data exceeds the device's buffer limits");

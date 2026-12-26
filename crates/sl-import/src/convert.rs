@@ -874,8 +874,7 @@ fn check_poly(raw: &RawLevel, p: &RawPoly) -> Result<bool, String> {
         return Err(format!("{n} vertices (need 3..=8)"));
     }
     let mut pts = Vec::with_capacity(n);
-    for i in 0..n {
-        let ep = p.ep[i];
+    for &ep in &p.ep[..n] {
         let pt = raw
             .points
             .get(usize::try_from(ep).map_err(|_| "negative endpoint index".to_string())?)

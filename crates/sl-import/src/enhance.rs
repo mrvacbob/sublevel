@@ -690,8 +690,8 @@ pub fn add_grain(up: &mut Img, src: &Img, f: usize, gain: f32) {
                 // Multiplicative, so grain keeps the hue and vanishes in black; none on lamps.
                 let l = luma(*o);
                 let k = 1.0 + (d * (1.0 - smoothstep(0.85, 0.97, l)) / l.max(0.12)).clamp(-0.35, 0.35);
-                for ch in 0..3 {
-                    o[ch] = (o[ch] * k).clamp(0.0, 1.0);
+                for c in &mut o[..3] {
+                    *c = (*c * k).clamp(0.0, 1.0);
                 }
             }
         }

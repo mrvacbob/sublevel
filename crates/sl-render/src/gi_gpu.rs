@@ -560,8 +560,8 @@ impl GiGpu {
             if std::env::var("SL_GI_DEBUG").is_ok() {
                 eprintln!("gi exposure: sun and sky x{k:.2} (wanted {:.2})", m.exp());
             }
-            for j in 0..3 {
-                self.params.sun_col[j] *= k;
+            for c in &mut self.params.sun_col[..3] {
+                *c *= k;
             }
             self.params.misc[0] *= k;
             if let Some((_, col)) = &mut self.cal.sun {
