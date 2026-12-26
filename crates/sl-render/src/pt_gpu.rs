@@ -13,13 +13,14 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use sl_map::Level;
-use wgpu::util::DeviceExt;
 
+use crate::gpu::*;
 use crate::gi::{self, GiTex, Texel, vec4};
-use crate::mesh::{LevelMesh, Vertex};
+use crate::mesh::LevelMesh;
 use crate::pt::{self, PtScene, PtStats};
 use crate::rt::{self, RayScene};
-use crate::{Camera, DEPTH_FORMAT, HDR_FORMAT, Renderer};
+use crate::props;
+use crate::{Camera, HDR_FORMAT, LEVEL_VERTICES, Renderer};
 
 const COMMON_WGSL: &str = include_str!("pt_common.wgsl");
 
@@ -227,58 +228,34 @@ const ATROUS: [[f32; 2]; 2] = [[1.5, 4.0], [8.0, 16.0]];
 /// The only pass at low quality (each costs about 2 ms at 1080p).
 const ATROUS_LOW: [f32; 2] = [2.5, 8.0];
 
-fn buffer_entry(binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry { binding, visibility, ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None }
-}
-
-fn texture_entry(binding: u32, visibility: wgpu::ShaderStages, sample_type: wgpu::TextureSampleType, view_dimension: wgpu::TextureViewDimension) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry { binding, visibility, ty: wgpu::BindingType::Texture { sample_type, view_dimension, multisampled: false }, count: None }
-}
-
 /// A screen-sized texture read texel by texel; `uint` for the G-buffer's data.
 fn screen_entry(binding: u32, visibility: wgpu::ShaderStages, uint: bool) -> wgpu::BindGroupLayoutEntry {
-    let sample_type = if uint { wgpu::TextureSampleType::Uint } else { wgpu::TextureSampleType::Float { filterable: false } };
-    texture_entry(binding, visibility, sample_type, wgpu::TextureViewDimension::D2)
+    texture_entry(binding, visibility, if uint { UINT } else { UNFILTERED }, D2)
 }
 
 /// Bind group 1 of the compute passes, by binding number (see `pt.wgsl`).
 fn compute_bgl(device: &wgpu::Device, label: &str, bindings: &[u32]) -> wgpu::BindGroupLayout {
-    let cs = wgpu::ShaderStages::COMPUTE;
-    let ro = wgpu::BufferBindingType::Storage { read_only: true };
-    let rw = wgpu::BufferBindingType::Storage { read_only: false };
     let entries: Vec<_> = bindings
         .iter()
         .map(|&b| match b {
-            0 | 2 => buffer_entry(b, cs, ro),
-            1 | 18 => buffer_entry(b, cs, rw),
-            16 | 19 => buffer_entry(b, cs, wgpu::BufferBindingType::Uniform),
-            13..=15 => wgpu::BindGroupLayoutEntry {
-                binding: b,
-                visibility: cs,
-                ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: HDR_FORMAT, view_dimension: wgpu::TextureViewDimension::D2 },
-                count: None,
-            },
-            _ => screen_entry(b, cs, b == 4 || b == 6),
+            0 | 2 => storage_entry(b, COMPUTE, true),
+            1 | 18 => storage_entry(b, COMPUTE, false),
+            16 | 19 => uniform_entry(b, COMPUTE),
+            13..=15 => layout_entry(b, COMPUTE, wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: HDR_FORMAT, view_dimension: D2 }),
+            _ => screen_entry(b, COMPUTE, b == 4 || b == 6),
         })
         .collect();
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries })
+    bind_group_layout(device, label, &entries)
 }
 
 fn storage(device: &wgpu::Device, label: &str, contents: &[u8]) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST })
+    buffer_with(device, label, contents, STORAGE_DST)
 }
 
-fn view_entry(binding: u32, v: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) }
-}
-
-fn bind_group(device: &wgpu::Device, label: &str, layout: &wgpu::BindGroupLayout, views: &[(u32, &wgpu::TextureView)], bufs: &[(u32, &wgpu::Buffer)]) -> wgpu::BindGroup {
-    let entries: Vec<_> = views
-        .iter()
-        .map(|&(b, v)| view_entry(b, v))
-        .chain(bufs.iter().map(|&(b, x)| wgpu::BindGroupEntry { binding: b, resource: x.as_entire_binding() }))
-        .collect();
-    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries })
+/// A bind group of textures and whole buffers, by binding number.
+fn group_of(device: &wgpu::Device, label: &str, layout: &wgpu::BindGroupLayout, views: &[(u32, &wgpu::TextureView)], bufs: &[(u32, &wgpu::Buffer)]) -> wgpu::BindGroup {
+    let entries: Vec<_> = views.iter().map(|&(b, v)| bind_texture(b, v)).chain(bufs.iter().map(|&(b, x)| bind_buffer(b, x))).collect();
+    bind_group(device, label, layout, &entries)
 }
 
 /// Two vec4 per cache texel, see `texels` in `pt.wgsl`.
@@ -291,24 +268,23 @@ fn texel_words(t: &Texel, chart: u32) -> [[f32; 4]; 2] {
 /// Layouts of bind group 0 of the compute passes, and of group 3 of the raster passes (the same plus
 /// the exposure).
 fn common_bgls(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::BindGroupLayout) {
-    let vis = wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT;
-    let ro = wgpu::BufferBindingType::Storage { read_only: true };
-    let array = |binding| texture_entry(binding, vis, wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D2Array);
+    let vis = COMPUTE | FRAGMENT;
+    let array = |binding| texture_entry(binding, vis, FILTERED, D2_ARRAY);
     let mut entries = vec![
-        buffer_entry(20, vis, wgpu::BufferBindingType::Uniform),
-        wgpu::BindGroupLayoutEntry { binding: 21, visibility: vis, ty: wgpu::BindingType::AccelerationStructure { vertex_return: false }, count: None },
-        buffer_entry(22, vis, ro),
-        buffer_entry(23, vis, ro),
-        buffer_entry(24, vis, ro),
-        buffer_entry(25, vis, wgpu::BufferBindingType::Uniform),
+        uniform_entry(20, vis),
+        rays_entry(21, vis),
+        storage_entry(22, vis, true),
+        storage_entry(23, vis, true),
+        storage_entry(24, vis, true),
+        uniform_entry(25, vis),
         array(26),
         array(27),
         array(28),
-        wgpu::BindGroupLayoutEntry { binding: 29, visibility: vis, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+        sampler_entry(29, vis),
     ];
-    let common = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("pt common"), entries: &entries });
-    entries.push(buffer_entry(30, wgpu::ShaderStages::FRAGMENT, ro));
-    let raster = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("pt raster"), entries: &entries });
+    let common = bind_group_layout(device, "pt common", &entries);
+    entries.push(storage_entry(30, FRAGMENT, true));
+    let raster = bind_group_layout(device, "pt raster", &entries);
     (common, raster)
 }
 
@@ -326,17 +302,7 @@ impl ComputePipes {
             label: Some("pt.wgsl"),
             source: wgpu::ShaderSource::Wgsl(format!("enable wgpu_ray_query;\n{}{}", COMMON_WGSL.replace("PTG", "0"), include_str!("pt.wgsl")).into()),
         });
-        let pipe = |entry: &str, bgl: &wgpu::BindGroupLayout| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(entry), bind_group_layouts: &[Some(common), Some(bgl)], immediate_size: 0 });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let pipe = |entry: &str, bgl: &wgpu::BindGroupLayout| compute_pipeline(device, entry, &[Some(common), Some(bgl)], &module, entry);
         ComputePipes {
             update: pipe("update_cache", &bgls.cache),
             trace: pipe("trace", &bgls.trace),
@@ -372,50 +338,28 @@ impl RasterPipes {
                 .into(),
             ),
         });
-        let layout = |label, groups: [Option<&wgpu::BindGroupLayout>; 4]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &groups, immediate_size: 0 });
-        let attrs = crate::scene_attrs();
-        let level_vb = [Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })];
-        let prop_attrs = crate::props::vertex_attrs();
-        let prop_vb = [Some(wgpu::VertexBufferLayout { array_stride: crate::props::VERTEX_STRIDE, step_mode: wgpu::VertexStepMode::Vertex, attributes: &prop_attrs })];
-        let t = |format, blend| Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL });
-        let gtargets = [t(ALBEDO, None), t(HDR_FORMAT, None), t(NORMAL, None), t(DATA, None)];
-        let blend = Some(wgpu::BlendState {
-            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
-            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-        });
+        let layout = |label, groups: [Option<&wgpu::BindGroupLayout>; 4]| pipeline_layout(device, label, &groups);
+        let gtargets = [ALBEDO, HDR_FORMAT, NORMAL, DATA].map(|format| color_target(format, None));
+        let blended = [color_target(HDR_FORMAT, Some(ALPHA_BLEND))];
         // (label, layout, vertex entry, vertex buffers, fragment entry, targets, cull, depth write; `None`: no depth)
         #[allow(clippy::too_many_arguments)]
         let rpipe = |label: &str, layout: &wgpu::PipelineLayout, vs: &str, buffers: &[Option<wgpu::VertexBufferLayout>], fs: &str, targets: &[Option<wgpu::ColorTargetState>], cull: bool, depth: Option<bool>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState { module: &raster, entry_point: Some(vs), compilation_options: Default::default(), buffers },
-                primitive: wgpu::PrimitiveState { cull_mode: cull.then_some(wgpu::Face::Back), ..Default::default() },
-                depth_stencil: depth.map(|write| wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(write),
-                    // Full-screen passes (no vertices) cover everything.
-                    depth_compare: Some(if buffers.is_empty() { wgpu::CompareFunction::Always } else { wgpu::CompareFunction::Less }),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState { module: &raster, entry_point: Some(fs), compilation_options: Default::default(), targets }),
-                multiview_mask: None,
-                cache: None,
-            })
+            // Full-screen passes (no vertices) cover everything.
+            let compare = if buffers.is_empty() { wgpu::CompareFunction::Always } else { wgpu::CompareFunction::Less };
+            let desc = PipelineDesc { label, layout, shader: &raster, vs, fs, buffers, cull_mode: cull.then_some(wgpu::Face::Back), depth: depth.map(|write| (write, compare)), targets };
+            desc.create(device)
         };
         let g = Some(&ext.globals_bgl);
         let c = Some(&ext.clip_bgl);
         let r = Some(raster_bgl);
         let trans = layout("pt transparent", [g, c, Some(&ext.depth_bgl), r]);
         RasterPipes {
-            gbuffer: rpipe("pt g-buffer", &layout("pt g-buffer", [g, c, None, r]), "vs_main", &level_vb, "fs_gbuffer", &gtargets, true, Some(true)),
-            prop: ext.sprite_bgl.as_ref().map(|s| rpipe("pt props", &layout("pt props", [g, c, Some(s), r]), "vs_prop", &prop_vb, "fs_gprop", &gtargets, false, Some(true))),
-            composite: rpipe("pt composite", &layout("pt composite", [g, Some(composite_bgl), None, r]), "vs_backdrop", &[], "fs_composite", &[t(HDR_FORMAT, None)], false, None),
-            liquid: rpipe("pt liquid", &trans, "vs_main", &level_vb, "fs_liquid_pt", &[t(HDR_FORMAT, blend)], true, Some(false)),
-            underwater: rpipe("pt underwater", &trans, "vs_backdrop", &[], "fs_underwater_pt", &[t(HDR_FORMAT, blend)], false, Some(false)),
-            glass: rpipe("pt glass", &trans, "vs_main", &level_vb, "fs_glass_pt", &[t(HDR_FORMAT, blend)], true, Some(false)),
+            gbuffer: rpipe("pt g-buffer", &layout("pt g-buffer", [g, c, None, r]), "vs_main", &[LEVEL_VERTICES], "fs_gbuffer", &gtargets, true, Some(true)),
+            prop: ext.sprite_bgl.as_ref().map(|s| rpipe("pt props", &layout("pt props", [g, c, Some(s), r]), "vs_prop", &[props::VERTICES], "fs_gprop", &gtargets, false, Some(true))),
+            composite: rpipe("pt composite", &layout("pt composite", [g, Some(composite_bgl), None, r]), "vs_backdrop", &[], "fs_composite", &[color_target(HDR_FORMAT, None)], false, None),
+            liquid: rpipe("pt liquid", &trans, "vs_main", &[LEVEL_VERTICES], "fs_liquid_pt", &blended, true, Some(false)),
+            underwater: rpipe("pt underwater", &trans, "vs_backdrop", &[], "fs_underwater_pt", &blended, false, Some(false)),
+            glass: rpipe("pt glass", &trans, "vs_main", &[LEVEL_VERTICES], "fs_glass_pt", &blended, true, Some(false)),
         }
     }
 }
@@ -457,33 +401,27 @@ impl PtGpu {
         let cells_buf = storage(device, "pt cells", bytemuck::cast_slice(&cell_words));
         let texel_buf = storage(device, "pt cache texels", bytemuck::cast_slice(&words));
         drop(words);
-        let mk = |label, size: u64, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(64), usage, mapped_at_creation: false });
-        let st = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        let un = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
-        let acc_buf = mk("pt cache averages", atlas_texels * 16, st | wgpu::BufferUsages::COPY_SRC);
-        let cache_buf = mk("pt cache", atlas_texels * 16, st);
-        let block_buf = mk("pt cache blocks", (blocks as u64 + 2) * 4, st);
-        let expo_buf = mk("pt exposure", 16, st);
-        let expo_params = mk("pt exposure params", 32, un);
-        let uniform = mk("pt frame", std::mem::size_of::<PtUniform>() as u64, un);
+        let mk = |label, size: u64, usage| buffer(device, label, size.max(64), usage);
+        let acc_buf = mk("pt cache averages", atlas_texels * 16, STORAGE_DST | wgpu::BufferUsages::COPY_SRC);
+        let cache_buf = mk("pt cache", atlas_texels * 16, STORAGE_DST);
+        let block_buf = mk("pt cache blocks", (blocks as u64 + 2) * 4, STORAGE_DST);
+        let expo_buf = mk("pt exposure", 16, STORAGE_DST);
+        let expo_params = mk("pt exposure params", 32, UNIFORM_DST);
+        let uniform = mk("pt frame", std::mem::size_of::<PtUniform>() as u64, UNIFORM_DST);
 
         let (common_bgl, raster_bgl) = common_bgls(device);
-        let ctex = |binding, uint| screen_entry(binding, wgpu::ShaderStages::FRAGMENT, uint);
         let bgls = Bgls {
             cache: compute_bgl(device, "pt cache update", &[0, 1, 2]),
             trace: compute_bgl(device, "pt trace", &[4, 13, 14, 15]),
             temporal: compute_bgl(device, "pt temporal", &[4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
             atrous: compute_bgl(device, "pt filter", &[4, 7, 8, 9, 13, 14, 15, 16]),
             expose: compute_bgl(device, "pt exposure", &[4, 7, 9, 17, 18, 19]),
-            composite: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("pt composite"),
-                entries: &[ctex(1, false), ctex(2, false), ctex(3, false), ctex(4, true), ctex(5, false), ctex(6, false), ctex(7, false)],
-            }),
+            composite: bind_group_layout(device, "pt composite", &[1, 2, 3, 4, 5, 6, 7].map(|b| screen_entry(b, FRAGMENT, b == 4))),
         };
 
         let compute = ComputePipes::new(device, &common_bgl, &bgls);
         let raster = RasterPipes::new(device, &ext, &raster_bgl, &bgls.composite);
-        let cache_bg = bind_group(device, "pt cache update", &bgls.cache, &[], &[(0, &texel_buf), (1, &acc_buf), (2, &block_buf)]);
+        let cache_bg = group_of(device, "pt cache update", &bgls.cache, &[], &[(0, &texel_buf), (1, &acc_buf), (2, &block_buf)]);
         let (common_bg, raster_bg) = Self::common_groups(device, &common_bgl, &raster_bgl, &ext, &ray, &uniform, [&geo_buf, &cells_buf, &cache_buf, &expo_buf]);
         let mut used_lights = vec![false; level.lights.len()];
         for e in &scene.lights {
@@ -551,22 +489,21 @@ impl PtGpu {
         uniform: &wgpu::Buffer,
         [geo, cells, cache, expo]: [&wgpu::Buffer; 4],
     ) -> (wgpu::BindGroup, wgpu::BindGroup) {
-        let e = |binding, resource| wgpu::BindGroupEntry { binding, resource };
         let mut entries = vec![
-            e(20, uniform.as_entire_binding()),
-            e(21, ray.tlas.as_binding()),
-            e(22, geo.as_entire_binding()),
-            e(23, cells.as_entire_binding()),
-            e(24, cache.as_entire_binding()),
-            e(25, ext.lights_buf.as_entire_binding()),
-            view_entry(26, &ext.tex),
-            view_entry(27, &ext.glow),
-            view_entry(28, &ext.sky),
-            e(29, wgpu::BindingResource::Sampler(&ext.sampler)),
+            bind_buffer(20, uniform),
+            bind_rays(21, &ray.tlas),
+            bind_buffer(22, geo),
+            bind_buffer(23, cells),
+            bind_buffer(24, cache),
+            bind_buffer(25, &ext.lights_buf),
+            bind_texture(26, &ext.tex),
+            bind_texture(27, &ext.glow),
+            bind_texture(28, &ext.sky),
+            bind_sampler(29, &ext.sampler),
         ];
-        let c = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("pt common"), layout: common, entries: &entries });
-        entries.push(e(30, expo.as_entire_binding()));
-        let r = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("pt raster"), layout: raster, entries: &entries });
+        let c = bind_group(device, "pt common", common, &entries);
+        entries.push(bind_buffer(30, expo));
+        let r = bind_group(device, "pt raster", raster, &entries);
         (c, r)
     }
 
@@ -646,19 +583,7 @@ impl PtGpu {
         let bytes = std::cell::Cell::new(0u64);
         let tex = |label, format: wgpu::TextureFormat, usage| {
             bytes.set(bytes.get() + w as u64 * h as u64 * format.block_copy_size(None).unwrap_or(16) as u64);
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: usage | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                })
-                .create_view(&Default::default())
+            texture_2d(device, label, (w, h), 1, format, usage | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default())
         };
         let ra = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let sb = wgpu::TextureUsages::STORAGE_BINDING;
@@ -670,7 +595,7 @@ impl PtGpu {
         let light = |label| [tex(label, HDR_FORMAT, sb), tex(label, HDR_FORMAT, sb), tex(label, HDR_FORMAT, sb)];
         let hist = [light("pt history a"), light("pt history b")];
         let tmp = [light("pt filter a"), light("pt filter b")];
-        let group = |label, layout, views: &[(u32, &wgpu::TextureView)], bufs: &[(u32, &wgpu::Buffer)]| bind_group(device, label, layout, views, bufs);
+        let group = |label, layout, views: &[(u32, &wgpu::TextureView)], bufs: &[(u32, &wgpu::Buffer)]| group_of(device, label, layout, views, bufs);
         let trace = [0, 1].map(|k| group("pt trace", &self.bgls.trace, &[(4, &data[k]), (13, &tmp[0][0]), (14, &tmp[0][1]), (15, &tmp[0][2])], &[]));
         let temporal = [0, 1].map(|k| {
             let (t, h, o) = (&tmp[0], &hist[1 - k], &hist[k]);
@@ -680,11 +605,7 @@ impl PtGpu {
         });
         // One pass of the spatial filter; the first also works out the variance.
         let filter = |k: usize, src: &[wgpu::TextureView; 3], dst: &[wgpu::TextureView; 3], [near, far]: [f32; 2], first: bool| {
-            let step = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("pt filter step"),
-                contents: bytemuck::cast_slice(&[near.to_bits(), far.to_bits(), first as u32, 0]),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+            let step = buffer_with(device, "pt filter step", bytemuck::cast_slice(&[near.to_bits(), far.to_bits(), first as u32, 0]), wgpu::BufferUsages::UNIFORM);
             let views = [(4, &data[k]), (7, &src[0]), (8, &src[1]), (9, &src[2]), (13, &dst[0]), (14, &dst[1]), (15, &dst[2])];
             group("pt filter", &self.bgls.atrous, &views, &[(16, &step)])
         };

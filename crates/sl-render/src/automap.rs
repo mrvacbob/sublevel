@@ -22,6 +22,8 @@ use std::collections::BinaryHeap;
 use bytemuck::{Pod, Zeroable};
 use sl_map::{Cell, CellId, Level, SurfaceMode, UNITS};
 
+use crate::gpu::*;
+
 /// Input flags per cell (as `sl_sim::explore`).
 const SEEN: u8 = 1;
 const VISITED: u8 = 2;
@@ -491,52 +493,19 @@ impl Automap {
             (0..level.cells.len()).filter(|&i| level.cells[i].platform.as_ref().is_some_and(|p| !p.is_door)).map(|i| i as CellId).collect();
         let lifts_drawn = floors(level, &lifts);
         let vertices = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
-        let fill_buf = crate::buffer_with(device, "map floors", bytemuck::cast_slice(&fills), vertices);
-        let line_buf = crate::buffer_with(device, "map lines", bytemuck::cast_slice(&lines), vertices);
-        let uniforms = crate::buffer(device, "map uniforms", std::mem::size_of::<Uniforms>() as u64, crate::UNIFORM_DST);
+        let fill_buf = buffer_with(device, "map floors", bytemuck::cast_slice(&fills), vertices);
+        let line_buf = buffer_with(device, "map lines", bytemuck::cast_slice(&lines), vertices);
+        let uniforms = buffer(device, "map uniforms", std::mem::size_of::<Uniforms>() as u64, UNIFORM_DST);
         let rows = (level.cells.len() as u32).div_ceil(STATE_WIDTH).clamp(1, device.limits().max_texture_dimension_2d);
         let sampled = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-        let state_tex = crate::texture_2d(device, "map cell states", (STATE_WIDTH, rows), 1, wgpu::TextureFormat::R8Uint, sampled);
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("map"),
-            entries: &[
-                crate::uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Uint,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("map"),
-            layout: &bgl,
-            entries: &[crate::bind_buffer(0, &uniforms), crate::bind_texture(1, &state_tex.create_view(&Default::default()))],
-        });
+        let state_tex = texture_2d(device, "map cell states", (STATE_WIDTH, rows), 1, wgpu::TextureFormat::R8Uint, sampled);
+        let bgl = bind_group_layout(device, "map", &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT), texture_entry(1, wgpu::ShaderStages::VERTEX, UINT, D2)]);
+        let bind = bind_group(device, "map", &bgl, &[bind_buffer(0, &uniforms), bind_texture(1, &state_tex.create_view(&Default::default()))]);
         let module = device.create_shader_module(wgpu::include_wgsl!("automap.wgsl"));
-        let layout = crate::pipeline_layout(device, "map", &[Some(&bgl)]);
+        let layout = pipeline_layout(device, "map", &[Some(&bgl)]);
         let pipeline = |vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>]| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(vs),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some(vs), compilation_options: Default::default(), buffers },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+            let targets = &[color_target(format, Some(wgpu::BlendState::ALPHA_BLENDING))];
+            PipelineDesc { label: vs, layout: &layout, shader: &module, vs, fs, buffers, cull_mode: None, depth: None, targets }.create(device)
         };
         let fill_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint32, 2 => Float32x4];
         let line_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Uint32, 3 => Uint32, 4 => Uint32];
@@ -665,7 +634,7 @@ impl Automap {
             }
         }
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&self.uniforms_for(view, size)));
-        let mut pass = crate::color_pass(encoder, "map", output, wgpu::LoadOp::Load);
+        let mut pass = color_pass(encoder, "map", output, wgpu::LoadOp::Load);
         pass.set_bind_group(0, &self.bind, &[]);
         pass.set_pipeline(&self.back);
         pass.draw(0..3, 0..1);

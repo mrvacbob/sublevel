@@ -12,6 +12,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use sl_map::{CellId, Level, UNITS};
 
+use crate::gpu;
 use crate::lights::lum;
 use crate::mesh::{light_index, map_to_world};
 use crate::textures::{Image, decode_png, linear_to_srgb, srgb_to_linear, unorm8};
@@ -193,11 +194,13 @@ struct Placed {
     y: f32,
 }
 
-pub(crate) const VERTEX_STRIDE: u64 = std::mem::size_of::<PropVertex>() as u64;
+const VERTEX_STRIDE: u64 = std::mem::size_of::<PropVertex>() as u64;
 
-pub(crate) fn vertex_attrs() -> [wgpu::VertexAttribute; 6] {
-    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint32, 4 => Uint32, 5 => Uint32]
-}
+pub(crate) const VERTICES: Option<wgpu::VertexBufferLayout<'static>> = Some(wgpu::VertexBufferLayout {
+    array_stride: VERTEX_STRIDE,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint32, 4 => Uint32, 5 => Uint32],
+});
 
 /// The quads to draw this frame: (sprite, draw-list index, first vertex).
 pub(crate) type PropDraw = (u32, usize, u32);
@@ -312,30 +315,21 @@ impl Props {
             }
         }
 
-        let sprite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("sprite"),
-            entries: &[
-                crate::texture_entry(1, true, wgpu::TextureViewDimension::D2),
-                crate::texture_entry(2, true, wgpu::TextureViewDimension::D2),
-            ],
-        });
+        let sprite_bgl = gpu::bind_group_layout(device, "sprite", &[1, 2].map(|k| gpu::texture_entry(k, gpu::FRAGMENT, gpu::FILTERED, gpu::D2)));
         let bind_groups = sprites.sprites.iter().map(|s| upload(device, queue, &sprite_bgl, s)).collect();
         let [globals, clip, light] = layouts;
-        let layout = crate::pipeline_layout(device, "props", &[Some(globals), Some(clip), Some(&sprite_bgl), Some(light)]);
-        let attrs = vertex_attrs();
-        let buffers = [Some(wgpu::VertexBufferLayout { array_stride: VERTEX_STRIDE, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })];
+        let layout = gpu::pipeline_layout(device, "props", &[Some(globals), Some(clip), Some(&sprite_bgl), Some(light)]);
         let pipeline_for = |fs: &str| {
-            let desc = crate::ScenePipelineDesc {
+            let desc = gpu::PipelineDesc {
                 label: "props",
                 layout: &layout,
                 shader,
                 vs: "vs_prop",
                 fs,
-                buffers: &buffers,
+                buffers: &[VERTICES],
                 cull_mode: None,
-                depth_write: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                blend: None,
+                depth: Some((true, wgpu::CompareFunction::Less)),
+                targets: &[gpu::color_target(crate::HDR_FORMAT, None)],
             };
             desc.create(device)
         };
@@ -441,7 +435,7 @@ fn push_quad(out: &mut Vec<PropVertex>, p: &Placed, cam: Vec3, right: Vec3, pull
 }
 
 fn vertex_buffer(device: &wgpu::Device, vertices: usize) -> wgpu::Buffer {
-    crate::buffer(device, "prop vertices", vertices as u64 * VERTEX_STRIDE, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST)
+    gpu::buffer(device, "prop vertices", vertices as u64 * VERTEX_STRIDE, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST)
 }
 
 /// One mip level of a sprite.
@@ -539,17 +533,13 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLa
     let mips = sprite_mips(s);
     let tex = |label, format, pick: fn(&SpriteMip) -> &[u8]| {
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-        let t = crate::texture_2d(device, label, (s.image.width, s.image.height), mips.len() as u32, format, usage);
+        let t = gpu::texture_2d(device, label, (s.image.width, s.image.height), mips.len() as u32, format, usage);
         crate::write_mips(queue, &t, 0, mips.iter().map(pick));
         t.create_view(&Default::default())
     };
     let color = tex("sprite", wgpu::TextureFormat::Rgba8UnormSrgb, |m| &m.rgba);
     let mask = tex("sprite mask", wgpu::TextureFormat::R8Unorm, |m| &m.mask);
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("sprite"),
-        layout,
-        entries: &[crate::bind_texture(1, &color), crate::bind_texture(2, &mask)],
-    })
+    gpu::bind_group(device, "sprite", layout, &[gpu::bind_texture(1, &color), gpu::bind_texture(2, &mask)])
 }
 
 #[cfg(test)]
