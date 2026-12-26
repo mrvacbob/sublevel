@@ -1,9 +1,9 @@
-//! Camera cell tracking by portal-edge crossings, and a stand-in visibility walk.
+//! Camera cell tracking by portal-edge crossings, and the `--depth` breadth-first walk.
 //! All positions here are map units (f64).
 
 use std::collections::VecDeque;
 
-use sl_map::{CellId, Level, SurfaceMode, UNITS};
+use sl_map::{Cell, CellId, Level, SurfaceMode, UNITS};
 
 /// Keep the camera this far from floors, ceilings and solid walls (map units).
 pub const MARGIN: f64 = UNITS as f64 * 0.08;
@@ -17,16 +17,24 @@ fn cross(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
 }
 
-/// Signed distance of `p` from edge a->b, positive on the left (inside a CCW cell).
-fn side(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
-    let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt().max(1e-9);
-    cross(a, b, p) / len
+/// The ends of edge `i` of a cell.
+fn edge(level: &Level, c: &Cell, i: usize) -> ([f64; 2], [f64; 2]) {
+    (vert(level, c.verts[i]), vert(level, c.verts[(i + 1) % c.verts.len()]))
 }
 
-/// Vertical opening between two cells, see `sl_map::Cell::opening`.
+/// Length of a->b, never zero.
+fn length(a: [f64; 2], b: [f64; 2]) -> f64 {
+    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt().max(1e-9)
+}
+
+/// Signed distance of `p` from edge a->b, positive on the left (inside a CCW cell).
+fn side(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
+    cross(a, b, p) / length(a, b)
+}
+
 /// For movement, a sky ceiling has no height: the fly camera may rise through it (staying in
 /// the cell's footprint) and cross portals between sky cells up there.
-fn ceiling_for_movement(c: &sl_map::Cell) -> f64 {
+fn ceiling_for_movement(c: &Cell) -> f64 {
     if c.ceiling.mode == SurfaceMode::Sky { f64::INFINITY } else { c.ceil_h as f64 }
 }
 
@@ -38,38 +46,35 @@ fn opening(level: &Level, a: CellId, b: CellId) -> (f64, f64) {
     (lo as f64, ceiling_for_movement(ca).min(ceiling_for_movement(cb)))
 }
 
+/// Whether an eye at height `h` passes from `a` into `b`.
+fn fits(level: &Level, a: CellId, b: CellId, h: f64) -> bool {
+    let (lo, hi) = opening(level, a, b);
+    h > lo + MARGIN && h < hi - MARGIN
+}
+
 /// Move from `from` to `to` at eye height `h`, starting in `cell`. Crossing a portal edge whose
 /// opening contains `h` changes cell; anything else is a wall, and the move slides along it.
 /// Returns the new cell and the (possibly clipped) end position.
 pub fn move_point(level: &Level, mut cell: CellId, from: [f64; 2], mut to: [f64; 2], h: f64) -> (CellId, [f64; 2]) {
-    let p0 = from;
     let mut came_from: Option<CellId> = None;
     for _ in 0..16 {
         let c = &level.cells[cell as usize];
-        let n = c.verts.len();
         // Find the first edge (along the motion) that the segment leaves through. Edges may be
         // collinear (a portal between two solid pieces of the same wall), so a crossing only counts
         // for an edge if the hit point lies within that edge's extent. `any` is a fallback that
         // ignores extents, so numerical corner cases still never let the point escape the cell.
         let mut best: Option<(f64, usize)> = None;
         let mut any: Option<(f64, usize)> = None;
-        for i in 0..n {
-            let a = vert(level, c.verts[i]);
-            let b = vert(level, c.verts[(i + 1) % n]);
-            let s0 = side(a, b, p0);
+        for i in 0..c.verts.len() {
+            let (a, b) = edge(level, c, i);
+            let s0 = side(a, b, from);
             let s1 = side(a, b, to);
             let nb = c.edges.get(i).and_then(|e| e.neighbor);
-            let solid = match nb {
-                Some(nb) => {
-                    let (lo, hi) = opening(level, cell, nb);
-                    !(h > lo + MARGIN && h < hi - MARGIN)
-                }
-                None => true,
-            };
+            let solid = !nb.is_some_and(|nb| fits(level, cell, nb, h));
             // Solid edges are kept MARGIN away; portals are crossed at the line itself.
             let limit = if solid { MARGIN } else { 0.0 };
-            // Skip the portal we just came through (p0 lies behind it).
-            if nb.is_some() && nb == came_from && !solid {
+            // Skip the portal we just came through (`from` lies behind it).
+            if !solid && nb == came_from {
                 continue;
             }
             if s1 >= limit || s0 < s1 {
@@ -79,7 +84,7 @@ pub fn move_point(level: &Level, mut cell: CellId, from: [f64; 2], mut to: [f64;
             if any.is_none_or(|(bt, _)| t < bt) {
                 any = Some((t, i));
             }
-            let hit = [p0[0] + (to[0] - p0[0]) * t, p0[1] + (to[1] - p0[1]) * t];
+            let hit = [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t];
             let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
             let len2 = (ex * ex + ey * ey).max(1e-9);
             let u = ((hit[0] - a[0]) * ex + (hit[1] - a[1]) * ey) / len2;
@@ -90,28 +95,28 @@ pub fn move_point(level: &Level, mut cell: CellId, from: [f64; 2], mut to: [f64;
             }
         }
         let Some((_, i)) = best.or(any) else { return (cell, to) };
-        let a = vert(level, c.verts[i]);
-        let b = vert(level, c.verts[(i + 1) % n]);
-        let nb = c.edges[i].neighbor;
-        let passable = nb.is_some_and(|nb| {
-            let (lo, hi) = opening(level, cell, nb);
-            h > lo + MARGIN && h < hi - MARGIN
-        });
-        if passable {
+        if let Some(nb) = c.edges[i].neighbor.filter(|&nb| fits(level, cell, nb, h)) {
             // Cells are convex, so the edge with the smallest exit parameter is the one actually
             // crossed; the rest of the segment is handled from the neighbour.
             came_from = Some(cell);
-            cell = nb.unwrap();
+            cell = nb;
         } else {
             // Slide: push the end point back inside the wall line.
-            let s1 = side(a, b, to);
-            let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt().max(1e-9);
+            let (a, b) = edge(level, c, i);
+            let len = length(a, b);
             let inward = [-(b[1] - a[1]) / len, (b[0] - a[0]) / len];
-            let push = MARGIN - s1 + 1e-3;
+            let push = MARGIN - side(a, b, to) + 1e-3;
             to = [to[0] + inward[0] * push, to[1] + inward[1] * push];
         }
     }
     (cell, to)
+}
+
+/// Move a fly camera from `from` towards `to` (x, y, eye height). Returns its new cell and position.
+pub fn fly(level: &Level, cell: CellId, from: [f64; 3], to: [f64; 3]) -> (CellId, [f64; 3]) {
+    let h = to[2];
+    let (cell, xy) = move_point(level, cell, [from[0], from[1]], [to[0], to[1]], h);
+    (cell, [xy[0], xy[1], clamp_height(level, cell, h)])
 }
 
 /// Clamp an eye height to a cell's vertical extent.
@@ -122,7 +127,6 @@ pub fn clamp_height(level: &Level, cell: CellId, h: f64) -> f64 {
 }
 
 /// Breadth-first walk over open portals, at most `depth` portals from `start`.
-/// A placeholder for clip-region visibility from sl-vis.
 pub fn bfs_cells(level: &Level, start: CellId, depth: u32) -> Vec<CellId> {
     let mut seen = vec![false; level.cells.len()];
     let mut out = Vec::new();
@@ -154,15 +158,7 @@ pub fn bfs_cells(level: &Level, start: CellId, depth: u32) -> Vec<CellId> {
 
 /// Centroid of a cell's vertices, map units.
 pub fn cell_centroid(level: &Level, cell: CellId) -> [f64; 2] {
-    let c = &level.cells[cell as usize];
-    let mut s = [0.0, 0.0];
-    for &v in &c.verts {
-        let p = vert(level, v);
-        s[0] += p[0];
-        s[1] += p[1];
-    }
-    let n = c.verts.len().max(1) as f64;
-    [s[0] / n, s[1] / n]
+    sl_sim::cell_centroid(level, &level.cells[cell as usize]).to_array()
 }
 
 /// `p` moved toward the cell centroid until it is at least `MARGIN` inside every edge (or as
@@ -170,11 +166,13 @@ pub fn cell_centroid(level: &Level, cell: CellId) -> [f64; 2] {
 /// view straight ahead is degenerate.
 pub fn nudge_inside(level: &Level, cell: CellId, p: [f64; 2]) -> [f64; 2] {
     let c = &level.cells[cell as usize];
-    let n = c.verts.len();
     let centre = cell_centroid(level, cell);
     let depth = |q: [f64; 2]| {
-        (0..n)
-            .map(|i| side(vert(level, c.verts[i]), vert(level, c.verts[(i + 1) % n]), q))
+        (0..c.verts.len())
+            .map(|i| {
+                let (a, b) = edge(level, c, i);
+                side(a, b, q)
+            })
             .fold(f64::INFINITY, f64::min)
     };
     let mut best = (depth(p), p);
@@ -195,8 +193,10 @@ pub fn nudge_inside(level: &Level, cell: CellId, p: [f64; 2]) -> [f64; 2] {
 /// Whether `p` lies inside the cell's polygon (used only to sanity-check a `--pos` without `--cell`).
 pub fn cell_contains(level: &Level, cell: CellId, p: [f64; 2]) -> bool {
     let c = &level.cells[cell as usize];
-    let n = c.verts.len();
-    (0..n).all(|i| side(vert(level, c.verts[i]), vert(level, c.verts[(i + 1) % n]), p) >= 0.0)
+    (0..c.verts.len()).all(|i| {
+        let (a, b) = edge(level, c, i);
+        side(a, b, p) >= 0.0
+    })
 }
 
 #[cfg(test)]

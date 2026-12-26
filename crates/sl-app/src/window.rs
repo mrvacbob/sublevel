@@ -12,8 +12,8 @@
 //! highlights), V props (billboard sprites), O transparent pass (liquids, blended glass, underwater tint), X texture set (original / enhanced / remake, for imported levels; reloads).
 //! Light keys: J authored / inferred / traced, U shadow rays, Y ambient occlusion, / camera fill
 //! (inferred, traced), . ego light and comma sky light (traced).
-//! Map keys: M map off / overlay / full screen; while it is open, I heading-up or north-up,
-//! - and = zoom, 0 reveal everything (see `map.rs`).
+//! Map keys: M map off / overlay / full screen; while it is open, I heading-up or north-up, the
+//! minus and = keys zoom, 0 reveals everything (see `map.rs`).
 //! F12 writes a capture set (final frame plus albedo, emissive, normal, depth and cell-id
 //! images and meta.json) to `captures/shot_<unix time>/`.
 //!
@@ -33,9 +33,9 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use sl_map::{Level, UNITS};
-use sl_render::{LevelTextures, Look, Renderer};
+use sl_render::{DrawCell, LevelTextures, Look, Renderer};
 
-use crate::{Pose, VisMode, draw_list, gpu, look_args, nav, next_bands};
+use crate::{Pose, VisMode, capture, draw_list, gpu, load_textures, look_args, map, nav, next_bands};
 
 const SPEED: f64 = 4.0 * UNITS as f64; // map units per second
 const FAST: f64 = 3.0;
@@ -57,6 +57,7 @@ pub struct Options {
     pub frames: u64,
     pub texset: crate::TexSet,
     pub level_path: String,
+    pub map: map::Options,
 }
 
 struct App {
@@ -72,7 +73,7 @@ struct App {
     headroom_timer: f64,
     pose: Pose,
     vis: VisMode,
-    map: crate::map::MapState,
+    map: map::MapState,
     last_bfs: u32,
     initial_size: (u32, u32),
     display: OwnedDisplayHandle,
@@ -91,7 +92,7 @@ pub fn run(level: Level, textures: LevelTextures, opts: Options, pose: Pose, vis
         VisMode::Bfs(d) => d,
         _ => 8,
     };
-    let map = crate::map::MapState::new(&level);
+    let map = map::MapState::new(opts.map, &level);
     let mut app = App {
         map,
         walker: sl_sim::Walker::new(&level, pose.cell, pose.pos),
@@ -180,44 +181,60 @@ impl App {
         }
     }
 
+    fn held(&self, code: KeyCode) -> bool {
+        self.keys.contains(&code)
+    }
+
+    /// Move the camera by the keys held for `dt` seconds.
     fn update(&mut self, dt: f64) {
-        let k = |c| self.keys.contains(&c);
-        let axis = |pos, neg| (k(pos) as i32 - k(neg) as i32) as f64;
+        let axis = |pos, neg| (self.held(pos) as i32 - self.held(neg) as i32) as f64;
         let fwd = axis(KeyCode::KeyW, KeyCode::KeyS);
         let strafe = axis(KeyCode::KeyD, KeyCode::KeyA);
-        let up = (k(KeyCode::Space) || k(KeyCode::KeyE)) as i32 as f64 - (k(KeyCode::KeyC) || k(KeyCode::KeyQ)) as i32 as f64;
-        let fast = if k(KeyCode::ShiftLeft) || k(KeyCode::ShiftRight) { FAST } else { 1.0 };
-        let step = SPEED * fast * dt;
+        if self.walking {
+            self.walk(dt, fwd, strafe);
+        } else {
+            self.fly(dt, fwd, strafe);
+        }
+    }
 
+    fn running(&self) -> bool {
+        self.held(KeyCode::ShiftLeft) || self.held(KeyCode::ShiftRight)
+    }
+
+    fn walk(&mut self, dt: f64, fwd: f64, strafe: f64) {
         // Map-space basis: yaw 0 faces +X, increasing toward +Y.
         let (sy, cy) = (self.pose.yaw as f64).sin_cos();
-        if self.walking {
-            let direction = glam::DVec2::new(cy * fwd + sy * strafe, sy * fwd - cy * strafe);
-            // Cap catch-up after a hitch so the sim never spirals.
-            self.accumulator = (self.accumulator + dt).min(0.25);
-            let mut dirty = false;
-            while self.accumulator >= sl_sim::DT {
-                // A tap latches until a tick sees it; holding Space does not repeat (the sim
-                // wants a fresh press). E uses a wall panel; walking up to one also works.
-                let input = sl_sim::Input {
-                    direction,
-                    jump: std::mem::take(&mut self.jump) || k(KeyCode::Space),
-                    down: k(KeyCode::KeyC) || k(KeyCode::KeyQ),
-                    run: fast > 1.0,
-                    use_key: k(KeyCode::KeyE),
-                    yaw: Some(self.pose.yaw as f64),
-                    pitch: self.pose.pitch as f64,
-                };
-                dirty |= self.walker.tick_input(&mut self.level, &input);
-                self.accumulator -= sl_sim::DT;
-            }
-            self.pose.cell = self.walker.cell;
-            self.pose.pos = self.walker.eye();
-            if dirty && let Some(g) = &mut self.gfx {
-                g.renderer.refresh_geometry(&g.gpu.device, &self.level);
-            }
-            return;
+        let direction = glam::DVec2::new(cy * fwd + sy * strafe, sy * fwd - cy * strafe);
+        // Cap catch-up after a hitch so the sim never spirals.
+        self.accumulator = (self.accumulator + dt).min(0.25);
+        let mut dirty = false;
+        while self.accumulator >= sl_sim::DT {
+            // A tap latches until a tick sees it; holding Space does not repeat (the sim
+            // wants a fresh press). E uses a wall panel; walking up to one also works.
+            let input = sl_sim::Input {
+                direction,
+                jump: std::mem::take(&mut self.jump) || self.held(KeyCode::Space),
+                down: self.held(KeyCode::KeyC) || self.held(KeyCode::KeyQ),
+                run: self.running(),
+                use_key: self.held(KeyCode::KeyE),
+                yaw: Some(self.pose.yaw as f64),
+                pitch: self.pose.pitch as f64,
+            };
+            dirty |= self.walker.tick_input(&mut self.level, &input);
+            self.accumulator -= sl_sim::DT;
         }
+        self.pose.cell = self.walker.cell;
+        self.pose.pos = self.walker.eye();
+        if dirty && let Some(g) = &mut self.gfx {
+            g.renderer.refresh_geometry(&g.gpu.device, &self.level);
+        }
+    }
+
+    fn fly(&mut self, dt: f64, fwd: f64, strafe: f64) {
+        let up = (self.held(KeyCode::Space) || self.held(KeyCode::KeyE)) as i32 as f64
+            - (self.held(KeyCode::KeyC) || self.held(KeyCode::KeyQ)) as i32 as f64;
+        let step = SPEED * if self.running() { FAST } else { 1.0 } * dt;
+        let (sy, cy) = (self.pose.yaw as f64).sin_cos();
         let (sp, cp) = (self.pose.pitch as f64).sin_cos();
         let f = [cy * cp, sy * cp, sp];
         let r = [sy, -cy, 0.0];
@@ -225,11 +242,40 @@ impl App {
         if d == [0.0; 3] {
             return;
         }
-        let p = self.pose.pos;
-        let h = p[2] + d[2];
-        let (cell, xy) = nav::move_point(&self.level, self.pose.cell, [p[0], p[1]], [p[0] + d[0], p[1] + d[1]], h);
-        self.pose.cell = cell;
-        self.pose.pos = [xy[0], xy[1], nav::clamp_height(&self.level, cell, h)];
+        let from = self.pose.pos;
+        let to = std::array::from_fn(|i| from[i] + d[i]);
+        (self.pose.cell, self.pose.pos) = nav::fly(&self.level, self.pose.cell, from, to);
+    }
+
+    fn title(&self, renderer: &Renderer, draws: usize) -> String {
+        let vis = match self.vis {
+            VisMode::Portal => "portal".to_string(),
+            VisMode::All => "all".to_string(),
+            VisMode::Bfs(d) => format!("bfs {d}"),
+        };
+        let l = &renderer.look;
+        format!(
+            "Sublevel - {} - {} - cell {} - {:.2} ms - {} ({} draws) - pos {:.0},{:.0},{:.0} - bands {} bloom {} desat {} tex {} ({}) shadow {} glow {} mat {} trans {}{}",
+            self.level.name,
+            if self.walking { "walk" } else { "fly" },
+            self.pose.cell,
+            self.frame_ms,
+            vis,
+            draws,
+            self.pose.pos[0],
+            self.pose.pos[1],
+            self.pose.pos[2],
+            l.bands_now(),
+            l.bloom.name(),
+            l.recede_now(),
+            l.textures,
+            self.opts.texset.name(),
+            l.shadow_style,
+            l.glow,
+            l.materials,
+            l.transparent,
+            if renderer.hdr_output() { format!(" - HDR x{:.1}", l.hdr_headroom) } else { String::new() }
+        )
     }
 
     fn redraw(&mut self) {
@@ -254,36 +300,16 @@ impl App {
         self.title_timer += dt;
         if self.title_timer > 0.25 {
             self.title_timer = 0.0;
-            let vis = match self.vis {
-                VisMode::Portal => "portal".to_string(),
-                VisMode::All => "all".to_string(),
-                VisMode::Bfs(d) => format!("bfs {d}"),
-            };
-            let l = &g.renderer.look;
-            g.window.set_title(&format!(
-                "Sublevel - {} - {} - cell {} - {:.2} ms - {} ({} draws) - pos {:.0},{:.0},{:.0} - bands {} bloom {} desat {} tex {} ({}) shadow {} glow {} mat {} trans {}{}",
-                self.level.name,
-                if self.walking { "walk" } else { "fly" },
-                self.pose.cell,
-                self.frame_ms,
-                vis,
-                cells.len(),
-                self.pose.pos[0],
-                self.pose.pos[1],
-                self.pose.pos[2],
-                l.bands_now(),
-                l.bloom.name(),
-                l.recede_now(),
-                l.textures,
-                self.opts.texset.name(),
-                l.shadow_style,
-                l.glow,
-                l.materials,
-                l.transparent,
-                if g.renderer.hdr_output() { format!(" - HDR x{:.1}", l.hdr_headroom) } else { String::new() }
-            ));
+            if let Some(g) = &self.gfx {
+                g.window.set_title(&self.title(&g.renderer, cells.len()));
+            }
         }
+        self.present(&cells);
+    }
 
+    /// Render `cells` and the map to the window.
+    fn present(&mut self, cells: &[DrawCell]) {
+        let Some(g) = &mut self.gfx else { return };
         let frame = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -301,9 +327,9 @@ impl App {
             &view,
             (g.config.width, g.config.height),
             &self.pose.camera(),
-            &cells,
+            cells,
         );
-        self.map.observe(self.walking, self.vis, &self.pose, &cells);
+        self.map.observe(self.walking, self.vis, &self.pose, cells);
         let format = g.renderer.output_format();
         self.map.draw(&g.gpu.device, &g.gpu.queue, &mut enc, &view, (g.config.width, g.config.height), format, &self.level, &self.pose);
         g.gpu.queue.submit([enc.finish()]);
@@ -362,87 +388,70 @@ impl App {
                         self.last_bfs = d;
                         self.vis = VisMode::Bfs(d);
                     }
-                    KeyCode::KeyX => {
-                        self.opts.texset = self.opts.texset.next();
-                        self.textures = crate::load_textures(&self.level, &self.opts.level_path, self.opts.texset);
-                        if let Some(g) = &mut self.gfx {
-                            let look = g.renderer.look;
-                            g.renderer = Renderer::new(&g.gpu.device, &g.gpu.queue, &self.level, &self.textures, g.config.format);
-                            g.renderer.look = look;
-                        }
-                    }
-                    KeyCode::F12 => {
-                        if let Some(g) = &mut self.gfx {
-                            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                            let dir = std::path::PathBuf::from(format!("captures/shot_{secs}"));
-                            let size = (g.config.width, g.config.height);
-                            match crate::capture::write_set(
-                                &g.gpu.device,
-                                &g.gpu.queue,
-                                &mut g.renderer,
-                                &self.level,
-                                &self.opts.level_path,
-                                self.pose,
-                                self.vis,
-                                size,
-                                &dir,
-                            ) {
-                                Ok(()) => eprintln!("wrote capture set {}", dir.display()),
-                                Err(e) => eprintln!("capture failed: {e}"),
-                            }
-                        }
-                    }
+                    KeyCode::KeyX => self.next_texset(),
+                    KeyCode::F12 => self.capture(),
                     KeyCode::KeyP => {
                         let look = self.gfx.as_ref().map_or(self.opts.look, |g| g.renderer.look);
                         println!("{} {}", self.pose.args(), look_args(&look));
                     }
-                    KeyCode::KeyB
-                    | KeyCode::KeyN
-                    | KeyCode::KeyG
-                    | KeyCode::KeyT
-                    | KeyCode::KeyH
-                    | KeyCode::KeyK
-                    | KeyCode::KeyZ
-                    | KeyCode::KeyO
-                    | KeyCode::KeyJ
-                    | KeyCode::KeyU
-                    | KeyCode::KeyY
-                    | KeyCode::Slash
-                    | KeyCode::Period
-                    | KeyCode::Comma
-                    | KeyCode::KeyV
-                    | KeyCode::KeyL => {
+                    KeyCode::KeyM | KeyCode::KeyI | KeyCode::Minus | KeyCode::Equal | KeyCode::Digit0 => self.map.key(code),
+                    _ => {
                         if let Some(g) = &mut self.gfx {
-                            let l = &mut g.renderer.look;
-                            match code {
-                                KeyCode::KeyB => *l.bands_mut() = next_bands(l.bands_now()),
-                                KeyCode::KeyN => l.bloom = l.bloom.next(),
-                                KeyCode::KeyG => *l.recede_mut() = !l.recede_now(),
-                                KeyCode::KeyH => l.bright_bands = !l.bright_bands,
-                                KeyCode::KeyK => l.shadow_style = !l.shadow_style,
-                                KeyCode::KeyL => l.glow = !l.glow,
-                                KeyCode::KeyZ => l.materials = !l.materials,
-                                KeyCode::KeyO => l.transparent = !l.transparent,
-                                KeyCode::KeyJ => l.lights = l.lights.next(),
-                                KeyCode::KeyU => l.shadows = !l.shadows,
-                                KeyCode::KeyY => l.ao = !l.ao,
-                                KeyCode::Slash => l.fill = !l.fill,
-                                KeyCode::Period => l.ego = !l.ego,
-                                KeyCode::Comma => l.sky_light = !l.sky_light,
-                                KeyCode::KeyV => l.props = !l.props,
-                                _ => l.textures = !l.textures,
-                            }
-                            self.opts.look = Look { time: self.opts.look.time, ..*l };
+                            look_key(&mut g.renderer.look, code);
                         }
                     }
-                    KeyCode::KeyM | KeyCode::KeyI | KeyCode::Minus | KeyCode::Equal | KeyCode::Digit0 => self.map.key(code),
-                    _ => {}
                 }
             }
             ElementState::Released => {
                 self.keys.remove(&code);
             }
         }
+    }
+
+    /// X: switch texture sets and rebuild the renderer with the new one.
+    fn next_texset(&mut self) {
+        self.opts.texset = self.opts.texset.next();
+        self.textures = load_textures(&self.level, &self.opts.level_path, self.opts.texset);
+        if let Some(g) = &mut self.gfx {
+            let look = g.renderer.look;
+            g.renderer = Renderer::new(&g.gpu.device, &g.gpu.queue, &self.level, &self.textures, g.config.format);
+            g.renderer.look = look;
+        }
+    }
+
+    /// F12: write a capture set of the current view.
+    fn capture(&mut self) {
+        let Some(g) = &mut self.gfx else { return };
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let dir = std::path::PathBuf::from(format!("captures/shot_{secs}"));
+        let size = (g.config.width, g.config.height);
+        match capture::write_set(&g.gpu, &mut g.renderer, &self.level, &self.opts.level_path, self.pose, self.vis, size, &dir) {
+            Ok(()) => eprintln!("wrote capture set {}", dir.display()),
+            Err(e) => eprintln!("capture failed: {e}"),
+        }
+    }
+}
+
+/// The keys that change the look.
+fn look_key(l: &mut Look, code: KeyCode) {
+    match code {
+        KeyCode::KeyB => *l.bands_mut() = next_bands(l.bands_now()),
+        KeyCode::KeyN => l.bloom = l.bloom.next(),
+        KeyCode::KeyG => *l.recede_mut() = !l.recede_now(),
+        KeyCode::KeyT => l.textures = !l.textures,
+        KeyCode::KeyH => l.bright_bands = !l.bright_bands,
+        KeyCode::KeyK => l.shadow_style = !l.shadow_style,
+        KeyCode::KeyL => l.glow = !l.glow,
+        KeyCode::KeyZ => l.materials = !l.materials,
+        KeyCode::KeyO => l.transparent = !l.transparent,
+        KeyCode::KeyJ => l.lights = l.lights.next(),
+        KeyCode::KeyU => l.shadows = !l.shadows,
+        KeyCode::KeyY => l.ao = !l.ao,
+        KeyCode::Slash => l.fill = !l.fill,
+        KeyCode::Period => l.ego = !l.ego,
+        KeyCode::Comma => l.sky_light = !l.sky_light,
+        KeyCode::KeyV => l.props = !l.props,
+        _ => {}
     }
 }
 

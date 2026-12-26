@@ -1,5 +1,10 @@
-//! Adapter/device setup shared by the window and screenshot paths. Async so a web build can await
-//! it; native callers block on it once at startup.
+//! Adapter/device setup shared by the window and screenshot paths (async so a web build can await
+//! it; native callers block on it once at startup), and the offscreen rendering and readback
+//! shared by screenshots and capture sets.
+
+use sl_render::{DrawCell, Renderer};
+
+use crate::Pose;
 
 pub struct Gpu {
     pub adapter: wgpu::Adapter,
@@ -60,4 +65,71 @@ pub async fn init(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>)
         .await
         .map_err(|e| format!("request_device failed: {e}"))?;
     Ok(Gpu { adapter, device, queue })
+}
+
+/// A device without a window.
+pub fn headless() -> Result<Gpu, String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    pollster::block_on(init(instance, None))
+}
+
+/// A `w`x`h` 2D render target.
+pub fn target(device: &wgpu::Device, label: &str, (w, h): (u32, u32), format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+/// Render `cells` as seen from `pose` into `view` and submit, without waiting.
+pub fn draw_frame(g: &Gpu, renderer: &mut Renderer, view: &wgpu::TextureView, size: (u32, u32), pose: &Pose, cells: &[DrawCell]) {
+    let mut enc = g.device.create_command_encoder(&Default::default());
+    renderer.render(&g.device, &g.queue, &mut enc, view, size, &pose.camera(), cells);
+    g.queue.submit([enc.finish()]);
+}
+
+/// Wait for the GPU to finish what has been submitted.
+pub fn wait(device: &wgpu::Device) -> Result<(), String> {
+    device.poll(wgpu::PollType::wait_indefinitely()).map(drop).map_err(|e| format!("poll: {e}"))
+}
+
+/// Copy `tex` (one mip, `bpp` bytes per texel) to the CPU without row padding, waiting for the GPU.
+pub fn read_texture(g: &Gpu, tex: &wgpu::Texture, (w, h): (u32, u32), bpp: u32) -> Result<Vec<u8>, String> {
+    let row = (w * bpp).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buf = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: (row * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = g.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    g.queue.submit([enc.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    buf.map_async(wgpu::MapMode::Read, .., move |r| {
+        let _ = tx.send(r);
+    });
+    wait(&g.device)?;
+    rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("map: {e}"))?;
+    let mut out = Vec::with_capacity((w * h * bpp) as usize);
+    {
+        let data = buf.get_mapped_range(..).map_err(|e| format!("mapped range: {e}"))?;
+        for y in 0..h {
+            let s = (y * row) as usize;
+            out.extend_from_slice(&data[s..s + (w * bpp) as usize]);
+        }
+    }
+    buf.unmap();
+    Ok(out)
 }
